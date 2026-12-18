@@ -553,6 +553,7 @@ pub async fn remote_connect(
     asking: Asking,
     channel: Channel<InvokeResponseBody>,
 ) -> Result<Connected, Failed> {
+    watch_rest(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let list = Devices::default_path();
         let device = Devices::load(&list)
@@ -1631,8 +1632,6 @@ pub async fn remote_keys(app: AppHandle, window: tauri::WebviewWindow, on: bool,
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::*;
-        // Which window has them: one at a time, the one in front.
-        static HELD: Mutex<Option<String>> = Mutex::new(None);
         let (tx, rx) = mpsc::channel();
         let label = window.label().to_string();
         app.run_on_main_thread(move || {
@@ -1676,6 +1675,66 @@ pub async fn remote_keys(app: AppHandle, window: tauri::WebviewWindow, on: bool,
         let _ = (app, window, on, focused);
         Err("this system's keys stay with it".into())
     }
+}
+
+/// Which window has this computer's keys: one at a time, the one in front.
+#[cfg(target_os = "linux")]
+static HELD: Mutex<Option<String>> = Mutex::new(None);
+
+/// Give this computer's keys back now, whichever window has them (the
+/// computer going to sleep, its screen locking). Waits for it at most a
+/// second, so that a window that no longer answers cannot hold the
+/// sleep back.
+pub fn let_go_keys(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = mpsc::channel();
+        let _ = app.run_on_main_thread(move || {
+            let had = HELD.lock().map(|mut h| h.take().is_some()).unwrap_or(false);
+            if had {
+                if let Some(seat) = gtk::gdk::Display::default().and_then(|d| d.default_seat()) {
+                    use gtk::prelude::*;
+                    seat.ungrab();
+                }
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
+/// From the first session on: when this computer goes to sleep or its
+/// screen locks, the keys come back to it at once, and each session
+/// window is told ("remote-rest": sleeping, woke, locked, unlocked), to
+/// end its session before the sleep and connect again after it, and to
+/// take the keys again only after a click in the picture.
+fn watch_rest(app: &AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        use kagaz_core::rest::Rest;
+        use tauri::Emitter;
+        let app = app.clone();
+        kagaz_core::rest::watch(move |r| {
+            let said = match r {
+                Rest::Sleeping => "sleeping",
+                Rest::Woke => "woke",
+                Rest::Locked => "locked",
+                Rest::Unlocked => "unlocked",
+            };
+            if matches!(r, Rest::Sleeping | Rest::Locked) {
+                let_go_keys(&app);
+            }
+            let _ = app.emit("remote-rest", said);
+            // The windows end their sessions meanwhile.
+            if r == Rest::Sleeping {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
 }
 
 /// Caps Lock, Num Lock and Scroll Lock as they are on this keyboard now.

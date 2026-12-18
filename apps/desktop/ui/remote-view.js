@@ -1577,10 +1577,13 @@ const KagazRemoteView = (() => {
   const keyMode = () => (cur && cur.settings && cur.settings.system_keys) || "full-screen";
   let pointerIn = document.documentElement.matches(":hover");
   let keysSaid = "", keysTurn = Promise.resolve(), keysLater = null, keysLogged = 0;
+  // This computer asleep or locked: the keys stay here; and after either,
+  // they go to the device again only once the picture is clicked.
+  let resting = null, keysAfterClick = false;
   function wantKeys() {
     wantPinch();
     const mode = keyMode();
-    const here = !!cur && cur.session != null && !cur.away && document.activeElement === stage && card.classList.contains("hidden");
+    const here = !resting && !keysAfterClick && !!cur && cur.session != null && !cur.away && document.activeElement === stage && card.classList.contains("hidden");
     const on = here && (mode === "window" ? pointerIn : mode === "full-screen" && full);
     const focused = document.hasFocus();
     const say = `${on}:${focused}`;
@@ -2383,6 +2386,7 @@ const KagazRemoteView = (() => {
   const hear = (name, fn) => (mine ? mine.listen(name, fn) : events.listen(name, fn));
   if (events && events.listen) {
     hear("remote-pinch", (ev) => pinch(ev.payload.scale, ev.payload.begin, ev.payload.end));
+    hear("remote-rest", (ev) => rest(ev.payload));
     hear("remote-send-ready", (ev) => sendReady(ev.payload));
     hear("tauri://drag-enter", (ev) => dragEnter(ev.payload));
     hear("tauri://drag-over", (ev) => dragOver(ev.payload && ev.payload.position));
@@ -2432,7 +2436,58 @@ const KagazRemoteView = (() => {
   // A click on the screen closes an open panel.
   stage.addEventListener("pointerdown", (ev) => {
     if (ev.target === stage) closePop();
+    if (keysAfterClick && !resting) {
+      keysAfterClick = false;
+      wantKeys();
+    }
   });
+
+  // ---------- this computer sleeping, waking, locking ----------
+  // (remote_view.rs's watch_rest.) Before a sleep the session ends here,
+  // cleanly, rather than lie open across it; on waking it is opened again
+  // (a few tries while the network comes back). Locking only gives the
+  // keys back.
+  let pausedFor = null, wakeTries = 0;
+  function pausedCard(d) {
+    showCard(
+      el("h3", "", `Paused while this computer sleeps`),
+      el("p", "muted", `The session with ${d.name} connects again when this computer wakes.`),
+      buttons(button("", leave(), () => close()), button("accent", "Connect again", () => connect())),
+    );
+  }
+  async function connectAfterWake(id) {
+    if (!cur || cur.device.id !== id || cur.session != null || resting === "sleeping") return;
+    await connect();
+    if (cur && cur.device.id === id && cur.session == null && ++wakeTries < 4) setTimeout(() => connectAfterWake(id), 5000);
+  }
+  function rest(what) {
+    log(`this computer ${what === "woke" ? "woke" : "is " + what}`);
+    if (what === "sleeping" || what === "locked") {
+      resting = what;
+      keysAfterClick = true;
+      releaseKeys(cur);
+      wantKeys();
+    }
+    if (what === "sleeping" && cur && cur.session != null) {
+      const state = cur;
+      attempt++;
+      closePipe(state);
+      invoke("remote_disconnect", { session: state.session }).catch(() => {});
+      state.session = null;
+      pausedFor = state.device.id;
+      pausedCard(state.device);
+    }
+    if (what === "woke" || what === "unlocked") {
+      if (resting === "sleeping" || what === "unlocked") resting = null;
+      if (what === "woke" && pausedFor) {
+        const id = pausedFor;
+        pausedFor = null;
+        wakeTries = 0;
+        setTimeout(() => connectAfterWake(id), 3000);
+      }
+      wantKeys();
+    }
+  }
 
   // The device's settings changed (behind the session window's gear, or
   // on its page): where this computer's keys go follows at once; the

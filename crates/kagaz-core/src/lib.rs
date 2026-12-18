@@ -20,6 +20,8 @@ pub mod paths;
 pub mod print;
 pub mod purifiers;
 pub mod remote;
+#[cfg(target_os = "linux")]
+pub mod rest;
 pub mod scan;
 pub mod select;
 pub mod tools;
