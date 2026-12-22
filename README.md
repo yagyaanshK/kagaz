@@ -345,7 +345,9 @@ Linux app list and dock with Kagaz's icon (`--remove` takes it out).
 
 The desktop window (`cargo run -p kagaz-desktop`) shows the same devices,
 the same plain-words explanation and the same scan options; on Linux it
-needs the webkit2gtk and gtk3 development packages to build.
+needs the webkit2gtk and gtk3 development packages to build. On a Mac,
+install `cmake` first (`brew install cmake`): the sound codec (Opus) is
+built with it, for `kagaz-cli` too.
 
 ## The app
 
