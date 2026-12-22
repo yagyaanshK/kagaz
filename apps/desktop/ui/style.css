@@ -1297,6 +1297,9 @@ html[data-viewer] #bar .rc-chip.open svg { color: inherit; }
 .rc-chip svg { width: 15px; height: 15px; }
 #rv-chip-text { display: inline-flex; align-items: center; gap: 6px; }
 .rc-chip-times { display: inline-flex; flex-direction: column; align-items: flex-start; font-size: 11px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+/* The readings change every second: the longest one's width is kept, so
+   the chip and the buttons beside it stay where they are. */
+.rc-chip-times::after { content: "Response ≈ 00.000 s"; height: 0; overflow: hidden; visibility: hidden; }
 @media (max-width: 1000px) { html[data-viewer] .rc-chip-path { display: none; } }
 [data-layout="bar"] .rc-chip-protocol { display: none; }
 @media (max-width: 380px) {
