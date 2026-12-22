@@ -285,6 +285,25 @@ fn the_card_arrives_and_follows_the_ticks() {
 }
 
 #[test]
+fn refresh_sends_a_request_and_keeps_the_existing_connection_usable() {
+    let (w, h) = (160u16, 120u16);
+    let Some(mut server) = serve(w, h) else { return };
+    let session = connect(&server, Some("asha"), Some("sesame"), &Trust::default()).unwrap();
+    assert!(session.info.refresh);
+    let card = pattern::card(w, h, 0);
+    assert!(until(|| apart(&session.screen.snapshot().2, &card) < 12.0));
+    // The synthetic server does not implement full-screen refreshes.
+    // Verify the request leaves the client, then that later updates still
+    // arrive over this same session. Real Windows redraw needs a device test.
+    let sent = session.numbers.read().sent;
+    session.input.send(Input::Refresh);
+    assert!(until(|| session.numbers.read().sent > sent));
+    server.tick(9);
+    let card = pattern::card(w, h, 9);
+    assert!(until(|| apart(&session.screen.snapshot().2, &card) < 12.0));
+}
+
+#[test]
 fn who_signs_in_is_asked_for_and_checked() {
     let Some(server) = serve(64, 64) else { return };
     assert!(matches!(connect(&server, None, None, &Trust::default()), Err(OpenError::NeedsUser)));
@@ -295,9 +314,46 @@ fn who_signs_in_is_asked_for_and_checked() {
     ));
     match connect(&server, Some("asha"), Some("wrong"), &Trust::default()) {
         Err(OpenError::WrongPassword) => {}
+        // This fixture reports a failed NTLM signature as InvalidToken,
+        // without an explicit logon-rejected status. Do not pretend that
+        // every invalid authentication token proves a wrong password.
+        Err(OpenError::Refused(why)) if why.contains("CredSSP InvalidToken, 0x80090308") => {}
         other => panic!("a wrong password gave {:?}", other.err()),
     }
     assert!(connect(&server, Some("asha"), Some("sesame"), &Trust::default()).is_ok());
+}
+
+#[test]
+fn only_rejected_credentials_are_called_a_wrong_password() {
+    use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
+    use ironrdp_connector::sspi::{Error, ErrorKind};
+    for kind in [ErrorKind::LogonDenied, ErrorKind::UnknownCredentials] {
+        let error = ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(Error::new(kind, "not for display")));
+        assert!(matches!(super::refusal(error), OpenError::WrongPassword));
+    }
+    for kind in [ErrorKind::MessageAltered, ErrorKind::BadBindings, ErrorKind::NoCredentials, ErrorKind::UnsupportedFunction] {
+        let error = ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(Error::new(kind, "not for display")));
+        let failure = super::refusal(error);
+        assert!(!matches!(failure, OpenError::WrongPassword));
+        let text = failure.to_string();
+        assert!(text.contains("CredSSP"));
+        assert!(text.contains(&format!("0x{:08X}", kind as u32)));
+        assert!(!text.contains("not for display"));
+    }
+    use ironrdp_connector::sspi::credssp::NStatusCode;
+    for code in [0xC0000064, 0xC000006A, 0xC000006D] {
+        let error = Error::new_with_nstatus(ErrorKind::InvalidToken, "not for display", NStatusCode(code));
+        let error = ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(error));
+        assert!(matches!(super::refusal(error), OpenError::WrongPassword));
+    }
+    for code in [0xC0000072, 0xC000015B, 0xC0000234] {
+        let error = Error::new_with_nstatus(ErrorKind::LogonDenied, "not for display", NStatusCode(code));
+        let error = ConnectorError::new("CredSSP", ConnectorErrorKind::Credssp(error));
+        let failure = super::refusal(error);
+        assert!(matches!(failure, OpenError::Refused(_)));
+        assert!(failure.to_string().contains(&format!("NTSTATUS 0x{code:08X}")));
+        assert!(!failure.to_string().contains("not for display"));
+    }
 }
 
 #[test]
@@ -706,6 +762,40 @@ fn a_picture_copied_on_the_computer_arrives_here() {
     // Text copied there afterwards is text again.
     server.copy("and text again");
     assert!(told.has(&Event::Clipboard("and text again".into())), "told {:?}", told.events.len());
+}
+
+#[test]
+fn a_helper_command_survives_clipboard_sync_until_windows_has_read_it() {
+    let Some(server) = serve(64, 64) else { return };
+    let session = connect(&server, Some("asha"), Some("sesame"), &Trust::default()).unwrap();
+    let input = session.input.clone();
+    let text = "synthetic clipboard contents";
+    session.send(Input::Clipboard(text.into()));
+    let old = format!("Text({text:?})");
+    assert!(until(|| server.heard().contains(&old)), "heard {:?}", server.heard());
+    let before = server.heard().iter().filter(|h| *h == &old).count();
+    let line = helper_run_line();
+    let command = input.hold_clipboard(&line).unwrap();
+    // These are the focus/pointer offers that used to replace the helper
+    // before Windows' Run box pasted it.
+    for _ in 0..20 {
+        session.send(Input::Clipboard(text.into()));
+        session.send(Input::ClipboardPicture { png: card_png(8, 8, 1), text: Some(text.into()) });
+    }
+    assert!(command.wait_read(SOON), "heard {:?}", server.heard());
+    let wanted = format!("Text({line:?})");
+    assert!(until(|| server.heard().contains(&wanted)), "heard {:?}", server.heard());
+    assert_eq!(server.heard().iter().filter(|h| *h == &old).count(), before);
+    assert!(!server.heard().contains(&"PictureOffer".into()));
+    drop(command);
+    // A cancelled Run box can be tried again with exactly the same
+    // command. Windows must get a fresh offer and this handoff's receipt.
+    let retry = input.hold_clipboard(&line).unwrap();
+    assert!(retry.wait_read(SOON), "heard {:?}", server.heard());
+    assert!(until(|| server.heard().iter().filter(|h| *h == &wanted).count() == 2));
+    drop(retry);
+    session.send(Input::Clipboard(text.into()));
+    assert!(until(|| server.heard().iter().filter(|h| *h == &old).count() > before));
 }
 
 #[test]

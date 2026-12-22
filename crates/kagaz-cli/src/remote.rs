@@ -402,6 +402,7 @@ fn nearby(json: bool) -> Result<()> {
                 "name": f.seen.identity.name, "saved_as": known(&f.ip.to_string()).map(|d| d.name.clone()),
             })).collect::<Vec<_>>(),
             "tailscale": match &tailscale {
+                Tailscale::Unavailable => serde_json::json!("device list unavailable"),
                 Tailscale::NotInstalled => serde_json::json!("not installed"),
                 Tailscale::Off => serde_json::json!("off"),
                 Tailscale::On { peers } => peers.iter().map(|p| serde_json::json!({
@@ -423,6 +424,7 @@ fn nearby(json: bool) -> Result<()> {
         println!("  {:<15} {:<16} {}{}", f.ip, f.way.words(), name, mark);
     }
     match &tailscale {
+        Tailscale::Unavailable => println!("The Tailscale device list cannot be read on this platform. Saved Tailscale addresses can still be used."),
         Tailscale::NotInstalled => println!("Tailscale is not on this computer."),
         Tailscale::Off => println!("Tailscale is turned off here."),
         Tailscale::On { peers } => {

@@ -103,6 +103,16 @@ class ListenArgs {
 }
 
 @InvokeArg
+class DoorbellAlertsArgs {
+    var action: String = ""
+}
+
+@InvokeArg
+class TailscaleReaderArgs {
+    var action: String = "status"
+}
+
+@InvokeArg
 class SpeakerArgs {
     var on: Boolean = true
 }
@@ -191,7 +201,6 @@ class KagazPlugin(private val first: Activity) : Plugin(first) {
         activity.runOnUiThread {
             try {
                 if (args.on) {
-                    askOnce()
                     service.putExtra(KagazCallService.EXTRA_FROM_APP, true)
                     ContextCompat.startForegroundService(context, service)
                 } else {
@@ -204,50 +213,77 @@ class KagazPlugin(private val first: Activity) : Plugin(first) {
         }
     }
 
-    /** Notifications (Android 13+), and leaving battery optimisation, asked once. */
-    private fun askOnce() {
-        // Once: the line starts at every launch, and asking again each time
-        // would nag someone who said no (Settings can still turn it on).
-        val prefs = activity.getSharedPreferences("kagaz", Context.MODE_PRIVATE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !prefs.getBoolean("asked_notifications", false)
-        ) {
-            prefs.edit().putBoolean("asked_notifications", true).apply()
-            activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+    /** One setting per deliberate tap, from the doorbell setup checklist.
+     *  Starting the listener must never open competing permission screens. */
+    @Command
+    fun tailscaleReader(invoke: Invoke) {
+        val args = invoke.parseArgs(TailscaleReaderArgs::class.java)
+        activity.runOnUiThread {
+            try { invoke.resolve(JSObject(KagazTailscaleReader.perform(activity, args.action).toString())) }
+            catch (e: Exception) { invoke.reject(e.message ?: "The Tailscale reader could not run.") }
         }
-        val power = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (!power.isIgnoringBatteryOptimizations(activity.packageName) && !prefs.getBoolean("asked_battery", false)) {
-            prefs.edit().putBoolean("asked_battery", true).apply()
-            activity.startActivity(
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + activity.packageName))
-            )
-            return // one question at a time; the next launch asks the next
-        }
-        // "Appear on top": Android lets an app start itself in the
-        // background (after the phone restarts, or Kagaz is updated) only
-        // with it. Without it KagazBoot asks for a tap instead.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            !Settings.canDrawOverlays(activity) && !prefs.getBoolean("asked_overlay", false)
-        ) {
-            prefs.edit().putBoolean("asked_overlay", true).apply()
-            android.app.AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Keep the doorbell after a restart?")
-                .setMessage(
-                    "When the phone restarts or Kagaz is updated, Kagaz can start listening for doorbell calls " +
-                        "again by itself. Android allows that only to apps that may appear on top. Kagaz uses it for " +
-                        "nothing else.\n\nWithout it, a notification asks you to tap to start listening."
-                )
-                .setNegativeButton("Not now", null)
-                .setPositiveButton("Allow") { _, _ ->
-                    try {
-                        activity.startActivity(
-                            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + activity.packageName))
-                        )
-                    } catch (e: Exception) {
+    }
+
+    @Command
+    fun doorbellAlerts(invoke: Invoke) {
+        val args = invoke.parseArgs(DoorbellAlertsArgs::class.java)
+        activity.runOnUiThread {
+            val prefs = activity.getSharedPreferences("kagaz", Context.MODE_PRIVATE)
+            val packageUri = Uri.parse("package:${activity.packageName}")
+            val power = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            KagazCallService.channels(activity)
+            val appInfo = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)
+            val tries = when (args.action) {
+                "", "dismiss" -> emptyList()
+                "notifications" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                        (!prefs.getBoolean("asked_notifications", false) ||
+                            activity.shouldShowRequestPermissionRationale(android.Manifest.permission.POST_NOTIFICATIONS))
+                    ) {
+                        prefs.edit().putBoolean("asked_notifications", true).apply()
+                        activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+                        invoke.resolve()
+                        return@runOnUiThread
                     }
+                    ringSettings(invoke)
+                    return@runOnUiThread
                 }
-                .show()
+                "overlay" -> listOf(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri), appInfo)
+                "battery" -> listOf(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, packageUri),
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appInfo
+                )
+                "fullScreen" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+                    listOf(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri), appInfo)
+                    else emptyList()
+                "appInfo" -> listOf(appInfo)
+                else -> {
+                    invoke.reject("Unknown doorbell alert setting")
+                    return@runOnUiThread
+                }
+            }
+            if (args.action == "dismiss") prefs.edit().putBoolean("doorbell_alerts_dismissed_v1", true).apply()
+            if (tries.isNotEmpty()) {
+                for (intent in tries) {
+                    try {
+                        activity.startActivity(intent)
+                        invoke.resolve()
+                        return@runOnUiThread
+                    } catch (_: Exception) { }
+                }
+                invoke.reject("Could not open Android Settings. Open Settings → Apps → Kagaz manually.")
+                return@runOnUiThread
+            }
+            val ret = JSObject()
+            ret.put("notifications", KagazCallService.ringsShown(activity))
+            ret.put("overlay", Settings.canDrawOverlays(activity))
+            ret.put("battery", power.isIgnoringBatteryOptimizations(activity.packageName))
+            ret.put("fullScreenNeeded", Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            ret.put("fullScreen", Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent())
+            ret.put("dismissed", prefs.getBoolean("doorbell_alerts_dismissed_v1", false))
+            invoke.resolve(ret)
         }
     }
 

@@ -27,6 +27,16 @@ with the commit that closes them.
 
 ## OneTouch doorbells
 
+- [ ] **Android doorbell alert checklist** (2026-11-23): adding a first
+      account/device or local station expands notifications, overlay, battery
+      and (Android 14+) full-screen access setup. Set up later is remembered;
+      each change is user initiated and reread from Android. Blocked-setting
+      help opens App info and explains the optional Allow restricted settings
+      menu. Verify on a real phone: decline/defer, return from each setting,
+      recover a restricted setting if offered, then receive a doorbell call
+      while Kagaz is in the background and after a reboot/update. Enabling
+      overlay access alone is not proof that call notifications arrive.
+
 - [x] **Remember sign-in securely and offer Reconnect** (2026-10-14): desktop
       credentials use the OS vault. Reconnect requires a click, sign-out keeps
       the remembered account, and Forget saved sign-in removes it. Synthetic
@@ -362,6 +372,40 @@ with the commit that closes them.
       under tapo-analysis/ (git-ignored) in case TP-Link changes the relay.
 
 ## Computers & phones (remote connection)
+
+- [ ] **Android Tailscale device discovery** (2026-12-21): the desktop
+      peer list uses the Tailscale CLI. Android has an opt-in experimental
+      Accessibility reader for the phone's signed-in Tailscale device list;
+      no second login or API key. Explicit refresh only, bounded scrolling
+      inside the device list, consecutive-page overlap, stable end check,
+      and no partial result after cancellation or failure. The isolated
+      Android 16 lab collected all 18 synthetic peers plus its own row,
+      including a repeat from the bottom; cancellation retained no rows.
+      Six Kotlin tests and 43 interface tests pass. The Infinix Android 12
+      phone successfully listed five device rows after access was enabled
+      through Android's public Accessibility page. Android 1.3.1 corrects
+      the protected setup shortcut and refreshes permission state on return;
+      completed results are brought into view. See
+      docs/tailscale-android.md for setup and the direct API limitations.
+      An unavailable inventory remains distinct from a missing VPN install.
+      Saved-address connections use the phone's existing VPN independently
+      of the optional reader. Direct background inventory would require a
+      supported cross-app interface; never label a route scan as a full list.
+
+- [ ] **Ubuntu Desktop Sharing / Remote Login** (2026-11-24): explicit
+      connection-mode and RDP-port controls in the device page and sign-in,
+      unreachable and failure cards. Each mode/port keeps separate usernames,
+      certificate pins and OS-vault keys, with migration of the original key.
+      RDP is named in the active toolbar. CredSSP integrity/protocol errors
+      and account restrictions no longer masquerade as rejected passwords.
+      Local profile and UI tests cover switching, custom ports, failures and
+      late connection results. Windows-to-Ubuntu authentication still needs
+      validation when the Windows PC is available. Remote Login handoff
+      remains unsupported, including its encrypted-password/RDSTLS path;
+      opening, active-session and reactivation redirects now report that
+      limitation rather than hanging or silently ignoring it. Do not call
+      this end-to-end Remote Login support. Do not terminate the current
+      Ubuntu session to test it without the owner's explicit permission.
 
 Plan: `docs/remote-connection.md` (agreed 2026-11-16).
 
@@ -803,16 +847,49 @@ Plan: `docs/remote-connection.md` (agreed 2026-11-16).
       the above": a drop zone there, a real drag out of the window,
       copy and paste; where they land a setting per device, "Ask where
       each time" by default, or Downloads, or a folder chosen once).
-      Built, **not yet tried on the PC**: (1) the setting ("Files from
+      Built; the owner confirmed a file dropped onto the Windows strip
+      arrives here (2026-11-23). Other paths still need checking:
+      (1) the setting ("Files from
       it" in the device's Files settings); (2) the drop zone: while
       something is dragged on the PC (left button held and moved), the
-      helper shows a strip at the right side of that screen; files
-      dropped there are copied by Windows onto the Kagaz drive and land
+      dotted target appears as a centered notch extending down from
+      Kagaz's green toolbar over the remote screen, only during a drag.
+      It is a slim centered tab, capped at 180 × 32 CSS pixels, with iPhone-style
+      shoulders and bottom corners, translucent until the helper confirms
+      files and opaque when ready. It keeps the toolbar and remote screen
+      their existing size.
+      Files dropped there are copied by Windows onto the Kagaz drive and land
       here as set, with "Click to show". The Kagaz drive is now
       announced at sign-in in every session (so Kagaz share there starts
       the helper at once); without Kagaz share, the first drag there in
       a session says the helper is not running and a click starts it.
-      To try: both with and without Kagaz share there; each setting.
+      Helper startup fix (2026-11-23): the temporary Run command is held
+      against clipboard sync until the remote clipboard has received it
+      and the paste has had time to finish; unrelated local text could
+      previously take its place. Regression checks use synthetic text
+      and the local RDP test server; the owner confirmed helper startup
+      on real Windows on 2026-11-23. Transfer start/error markers and a
+      persistent result show the full destination and a folder action;
+      copy errors and empty transfers are no longer silently ignored.
+      The owner confirmed a drop onto the earlier Windows-side box after
+      its mouse-release lifetime fix. The replacement in-toolbar target
+      lost the drag when the pointer left the Windows picture (owner,
+      2026-11-23); the notch restores a target over that picture. It
+      prepares the file list on Windows only when
+      the pointer reaches the dotted target and copies only on release
+      there. Ten gesture/geometry checks and four earlier redirected-drive
+      checks pass; a WebKit preview verifies the compact width, centering,
+      dotted boundary, readiness opacity and unchanged screen dimensions.
+      The desktop build passes. The owner confirmed the notch receives
+      files from Windows (2026-11-24); the smaller target still needs a look.
+      Session messages now appear below the toolbar (helper, clipboard,
+      transfer progress and saved-file results), with keyboard access to
+      their actions. The generated session mockup previews both states.
+      Messages are now translucent, sized to their text and always have a
+      separate close button. Four notice behavior checks pass, including
+      dismissal without invoking the action or forwarding keys to Windows.
+      Still to try: folders, large transfers, each destination setting,
+      and startup through Kagaz share instead of the Run box.
       (3) Copy on the PC, paste here: when the PC's clipboard has files of
       its own copy and Kagaz's window loses the focus, Kagaz fetches them
       over Windows' clipboard channel (the list, then 1 MB pieces, one at
@@ -937,6 +1014,20 @@ Plan: `docs/remote-connection.md` (agreed 2026-11-16).
       (2026-11-18): the real window offers whatever is on its person's
       clipboard, and in a real-window run a line of the owner's
       clipboard had reached the test server's output.
+- [x] **Make remote timing honest and readable** (2026-12-12): show Network
+      and Response ≈ separately, explain that the next update may be
+      unrelated to input, and show pending/stale states. Separate resize
+      state from input timestamps and reject late statistics from an old
+      session. Durations of 100 ms or more use seconds (574 ms → 0.574 s).
+      Linux 1.2.1 preserves the previous versioned distribution.
+- [x] **Refresh a remote screen without disconnecting** (2026-12-06):
+      toolbar circular arrow, also in Picture for narrow windows. Republish
+      the decoded screen and request a full RDP/VNC update; negotiate RDP
+      recovery support rather than sending unsupported PDUs. Preserve size
+      and decoder state. A lost Linux picture pipe offers Connect again.
+      Core and synthetic browser checks pass; Linux 1.2.0 is the local
+      candidate. Actual recovery from the reported Windows freeze and its
+      underlying cause remain to be checked on the real connection.
 - [ ] **Step 1, Remote Desktop, what is left**: whole folders, and files
       from the computer to here; a sign-in through a company domain (Kerberos) is refused
       with a reason; decoding on a thread of its own if a real computer

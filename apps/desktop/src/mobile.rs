@@ -546,6 +546,20 @@ pub fn ring_settings(app: &AppHandle) -> Result<(), String> {
     phone(app)?.run_mobile_plugin::<()>("ringSettings", Nothing {}).map_err(|e| e.to_string())
 }
 
+pub fn doorbell_alerts(app: &AppHandle, action: String) -> Result<serde_json::Value, String> {
+    #[derive(Serialize)]
+    struct Args {
+        action: String,
+    }
+    phone(app)?.run_mobile_plugin("doorbellAlerts", Args { action }).map_err(|e| e.to_string())
+}
+
+pub fn tailscale_reader(app: &AppHandle, action: String) -> Result<serde_json::Value, String> {
+    #[derive(Serialize)]
+    struct Args { action: String }
+    phone(app)?.run_mobile_plugin("tailscaleReader", Args { action }).map_err(|e| e.to_string())
+}
+
 /// Where a file the person will save goes first: the cache, then
 /// [`publish`] moves it to Downloads.
 pub fn save_path(name: &str) -> Result<String, String> {

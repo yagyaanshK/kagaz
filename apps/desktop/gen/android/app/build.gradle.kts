@@ -28,9 +28,13 @@ val keyProperties = Properties().apply {
 
 // The commits on HEAD, added to the version's code, so a newer build always
 // has a higher one: Android refuses to install a lower code over a higher.
-val commitCount = runCatching {
-    providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }.standardOutput.asText.get().trim().toInt()
-}.getOrDefault(0)
+val commitCount = providers.environmentVariable("KAGAZ_ANDROID_VERSION_OFFSET").orNull?.toIntOrNull()
+    ?: runCatching {
+        providers.exec {
+            commandLine("git", "rev-list", "--count", "HEAD")
+            isIgnoreExitValue = true // Source archives need not be Git checkouts.
+        }.standardOutput.asText.get().trim().toInt()
+    }.getOrDefault(0)
 
 android {
     compileSdk = 37

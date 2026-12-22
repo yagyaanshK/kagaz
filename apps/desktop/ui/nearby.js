@@ -63,6 +63,7 @@ const KagazNearby = (() => {
     router: ["Router", "device"],
     phone: ["Phone", "mobile"],
     tablet: ["Tablet", "mobile"],
+    mobile: ["Phone or tablet", "mobile"],
     computer: ["Computer", "computer"],
     tv: ["TV or streaming box", "tv"],
     speaker: ["Speaker", "speaker"],
@@ -75,8 +76,9 @@ const KagazNearby = (() => {
     unknown: ["Device", "device"],
   };
   const FORM = { laptop: "Laptop", desktop: "Desktop" };
-  const kindWord = (h) => (h.kind === "computer" && FORM[h.form]) || (KIND[h.kind] || KIND.unknown)[0];
+  const kindWord = (h) => (h.kind === "phone" && h.os === "iOS" ? "iPhone" : h.kind === "tablet" && h.os === "iPadOS" ? "iPad" : "") || (h.kind === "computer" && FORM[h.form]) || (KIND[h.kind] || KIND.unknown)[0];
   const kindIcon = (h) => (KIND[h.kind] || KIND.unknown)[1];
+  const systemWord = (h) => h.os ? (h.os_guessed ? `Likely ${h.os}` : h.os) : (h.kind === "computer" ? "Unknown system" : "");
   // Its own name, else what it is by its maker ("Samsung phone").
   function hostName(h) {
     if (h.this_device) return kindWord(h);
@@ -96,7 +98,7 @@ const KagazNearby = (() => {
     const parts = [];
     if (!h.this_device && (h.name || h.maker)) parts.push(kindWord(h));
     if (h.this_device && !PHONE && FORM[h.form]) parts.push(FORM[h.form]);
-    if (h.os) parts.push(h.os);
+    if (systemWord(h)) parts.push(systemWord(h));
     if (h.name && h.maker) parts.push(h.maker);
     if (h.model && h.model !== "Kagaz" && !(h.name || "").includes(h.model)) parts.push(h.model);
     if (h.private_mac && !h.this_device) parts.push("private address");
@@ -110,7 +112,7 @@ const KagazNearby = (() => {
   // for one service on several ports (web pages on 80 and 8080).
   const SHORT = {
     "web page": "Web page", "web page (https)": "Web page", "VNC screen sharing": "VNC",
-    "Windows file sharing": "File sharing", "Apple file sharing": "File sharing", "NFS file sharing": "File sharing",
+    "SMB file sharing": "File sharing", "Windows file sharing": "File sharing", "Apple file sharing": "File sharing", "NFS file sharing": "File sharing",
     "IPP printing": "Printing", "printing": "Printing", "LPD printing": "Printing",
     "camera video (RTSP)": "Camera video", "ONVIF camera control": "ONVIF", "Google Cast": "Cast",
     "Android debugging (adb)": "adb", "media sharing and control (UPnP)": "UPnP",
@@ -354,7 +356,7 @@ const KagazNearby = (() => {
         key: "computer:" + h.ip, kind: "remote", icon: "computer", ip: h.ip,
         name: hostName(h),
         sub: [
-          kindWord(h), h.os,
+          kindWord(h), systemWord(h),
           peerNamed(h.name) ? BOTH : "",
           (h.open || []).includes(3389) || (h.open || []).includes(5900) ? "" : "Remote Desktop isn't on there",
           h.ip,
@@ -403,8 +405,12 @@ const KagazNearby = (() => {
       // A computer's system from Tailscale, where the network didn't say.
       const TS_OS = { linux: "Linux", windows: "Windows", macos: "macOS" };
       for (const h of hosts) {
-        const p = h.kind === "computer" && !h.os && peerNamed(h.name);
-        if (p && TS_OS[p.os.toLowerCase()]) h.os = TS_OS[p.os.toLowerCase()];
+        const p = h.kind === "computer" && (!h.os || h.os_guessed) && peerNamed(h.name);
+        if (p && TS_OS[p.os.toLowerCase()]) {
+          h.os = TS_OS[p.os.toLowerCase()];
+          h.os_guessed = p.address !== h.ip;
+          h.os_evidence = h.os_guessed ? "A Tailscale device with the same name reports this system; the identity match is a guess" : "Reported by Tailscale";
+        }
       }
       usable = [
         ...found.list,
@@ -563,8 +569,8 @@ const KagazNearby = (() => {
         case "smart-home": case "console": case "storage":
           out.push({ icon: "info", name: "Kagaz doesn't work with this yet", what: `${kindWord(h)}s like this one aren't among the devices Kagaz controls.`, info: true });
           break;
-        case "phone": case "tablet":
-          out.push({ icon: "info", name: "Nothing to connect to", what: "Phones and tablets don't take connections from other devices on the network.", info: true });
+        case "phone": case "tablet": case "mobile":
+          if (!open.has(3389) && !open.has(5900)) out.push({ icon: "info", name: "No screen sharing detected", what: "A screen-sharing service must be enabled on this device before its screen can be viewed here.", info: true });
           break;
       }
     }
@@ -579,7 +585,7 @@ const KagazNearby = (() => {
     if (!closer) {
       const ask = { icon: "search", name: "Ask it what it is", what: "Checks which connections it takes and reads its page", go: () => lookCloser(h) };
       // For a device Kagaz cannot place, the first thing to do.
-      if (["unknown", "smart-home", "phone"].includes(h.kind) && !page) out.unshift(ask); else out.push(ask);
+      if (["unknown", "smart-home", "phone", "tablet", "mobile"].includes(h.kind) && !page) out.unshift(ask); else out.push(ask);
     }
     if (!closer || closer.checked < 65535) {
       out.push({ icon: "search", name: "Check every port", what: "All 65,535, each asked what it is: up to a minute", go: () => lookCloser(h, true) });
@@ -635,8 +641,11 @@ const KagazNearby = (() => {
     return KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet", "nearby-sheet");
       dlg.appendChild(el("h3", "ask-title", hostName(h)));
-      const facts = [kindWord(h), h.os, h.maker, h.model === "Kagaz" ? "" : h.model, h.ip, !PHONE && h.mac && !h.private_mac ? h.mac : ""].filter((x, i, a) => x && a.indexOf(x) === i);
+      const facts = [kindWord(h), systemWord(h), h.maker, h.model === "Kagaz" ? "" : h.model, h.ip, !PHONE && h.mac && !h.private_mac ? h.mac : ""].filter((x, i, a) => x && a.indexOf(x) === i);
       dlg.appendChild(el("p", "tv-sheet-state muted small", facts.join(" · ")));
+      if (h.os_evidence) dlg.appendChild(el("p", "muted small", h.os_evidence + "."));
+      if (h.dns_name && h.dns_name !== h.name) dlg.appendChild(el("p", "muted small", "Network name: " + h.dns_name));
+      if (h.kind === "unknown" && h.private_mac && !h.os) dlg.appendChild(el("p", "muted small", "This device uses a private Wi-Fi address and has not shared an identifiable model or operating system."));
       const tags = tagsEl(h, true);
       if (tags) dlg.appendChild(tags);
       if (closer && !(h.ports || []).length) {

@@ -1,0 +1,100 @@
+# Local app distributions
+
+Distributions stay under the git-ignored `dist/` directory. Nothing in this
+workflow publishes to GitHub, creates tags or starts Actions.
+
+Every new executable includes its app version in the filename, for example
+`kagaz-desktop-windows-x64-1.0.0.exe`. The app's embedded version and Windows
+file properties use the same version. Start at **1.0.0**; a later fix uses
+**1.0.1**, keeping the earlier EXE. The earlier date-based candidate is retained
+as an archive, but new distributions use these explicit versions.
+The connection-mode feature advances the desktop app to **1.1.0**; its
+Ubuntu Remote Login handoff is still an explicitly documented limitation.
+The remote-screen refresh control advances the desktop app to **1.2.0**.
+**1.2.1** distinguishes network timing from estimated input-to-screen timing
+and displays durations of 100 ms or more in seconds.
+**1.3.0** adds the opt-in experimental Android Tailscale device-list reader;
+the phone's Accessibility grant and actual device validation remain explicit.
+**1.3.1** opens the public Android Accessibility settings screen for reader
+setup; some Android versions restrict the direct per-service shortcut.
+**1.3.2** reduces the Android remote-session bars: the header is 48 CSS px
+and the six labelled tools fit a single compact row with 48 CSS px touch
+targets. It preserves the phone's system insets and the ordinary navigation.
+**1.3.3** corrects nearby operating-system identification: shared SMB/NetBIOS
+services do not establish Windows, Mac identifiers include modern models,
+and uncertain labels explicitly say **Likely …** with the evidence available.
+It also distinguishes iPhone/iPad and Android phone/tablet model clues,
+uses mobile network names, and stops labelling anonymous private addresses
+as phones.
+The Add-computer page also gains Reload for its network and Tailscale lists,
+preserving the form while it searches.
+A new build is a **candidate**, even when its
+compile and local tests pass. Only a successful device check can make it
+**confirmed working**, independently for each artifact/platform.
+
+```text
+dist/
+  kagaz-desktop-windows-x64-1.0.0.exe current test candidate
+  channels.json                     candidate and working version per artifact
+  versions/
+    legacy-.../                     preserved older distributions, unverified
+    1.0.0/
+      manifest.json                 checksums, sizes, source revision and status
+      kagaz-desktop-windows-x64-1.0.0.exe
+  last-working/
+    kagaz-desktop-windows-x64-1.0.0.exe  only after explicit confirmation
+```
+
+The archive contains exact copies of artifacts, not screenshots, accounts,
+logs, databases or source transcripts. Older artifacts can contain legacy
+build metadata: preserving them locally does not approve redistribution.
+Review source changes and artifact contents for private information before
+activating or sharing any replacement. In particular, use neutral package
+authors and remap local paths when compiling. Do not put private values into
+build identifiers, artifact filenames or manifests.
+
+Use Python 3.11 or later for the maintenance script. The app itself does not
+need Python. From the project root:
+
+```sh
+# Preserve existing flat distributions without asserting that they work.
+python3 scripts/dist-versions.py snapshot
+
+# Record an audited build. The path is read, but never recorded in the manifest.
+python3 scripts/dist-versions.py stage 1.0.0 \
+  --file kagaz-desktop-windows-x64-1.0.0.exe=path/to/kagaz-desktop.exe
+
+# Make this the flat EXE to try. The previous copy is archived first.
+python3 scripts/dist-versions.py activate 1.0.0
+
+# Only after the user confirms it works on Windows:
+python3 scripts/dist-versions.py confirm 1.0.0
+
+# If it fails instead, leave last-working unchanged:
+python3 scripts/dist-versions.py reject 1.0.0
+python3 scripts/dist-versions.py list
+```
+
+An archive version cannot be overwritten. Use the next build identifier for
+a rebuild. Every activation and confirmation verifies the recorded SHA-256
+checksums. Rollback can select an older verified version with `activate`;
+it does not remove later archives. Keep `dist/` when moving the project:
+Git does not back it up.
+
+Channels group versioned filenames by app/platform, so testing Windows
+1.0.1 does not replace the confirmed-working Windows 1.0.0 or any other app.
+
+Regression checks: `python3 -B -m unittest discover -s scripts/tests`.
+
+## Windows startup correction (2026-11-24)
+
+The TV plugin registered the global-shortcut plugin inside its own setup
+callback on Windows and macOS. Tauri initializes plugins while holding its
+plugin-store mutex; registering another plugin tries to take that same lock.
+Startup therefore hung before displaying the main window. The screenshot
+reported by the user showed multiple unresponsive Kagaz processes.
+
+The shortcut plugin now registers on the app builder, before initialization.
+Startup errors also show a native Windows error dialog instead of only
+panicking into an invisible console. A Windows device check is required
+before promoting the corrected build to last-working.

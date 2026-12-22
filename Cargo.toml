@@ -12,7 +12,7 @@ version = "0.1.0"
 edition = "2021"
 license = "LicenseRef-KGZ-1.2.0"
 repository = "https://github.com/yagyaanshK/kagaz"
-authors = ["Yagyaansh Khaneja"]
+authors = ["Kagaz contributors"]
 
 [profile.dev]
 # Line numbers in panics and backtraces, but no full debug info: with builds

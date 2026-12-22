@@ -16,6 +16,16 @@ use std::time::Duration;
 static LIST: Mutex<()> = Mutex::new(());
 const QUICK: Duration = Duration::from_millis(2500);
 
+/// Experimental, explicit Android screen-reader pass. Never invoked by
+/// background discovery; Android Settings is opened only after a tap.
+#[tauri::command]
+pub async fn remote_tailscale_reader(app: tauri::AppHandle, action: String) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    { blocking(move || super::mobile::tailscale_reader(&app, action)).await }
+    #[cfg(not(target_os = "android"))]
+    { let _ = (app, action); Err("The experimental Tailscale reader is Android only.".into()) }
+}
+
 fn load() -> Result<Devices, String> {
     let _list = LIST.lock().map_err(|e| e.to_string())?;
     Devices::load(&Devices::default_path()).map_err(|e| e.to_string())
@@ -143,7 +153,9 @@ pub async fn remote_check(only: Option<String>) -> Result<Checked, String> {
                 }
                 if let Some(a) = remote::best(d, reports) {
                     all.note_reached(&d.id, a.path, at);
-                    all.note_identity(&d.id, &a.seen.identity);
+                    if all.find(&d.id)?.same_rdp_connection(d) {
+                        all.note_identity(&d.id, &a.seen.identity);
+                    }
                 }
             }
             Ok(())
@@ -176,7 +188,7 @@ pub struct NearPeer {
 pub struct Nearby {
     /// Not saved yet.
     pub network: Vec<Near>,
-    /// "on", "off" or "none" (not installed here).
+    /// "on", "off", "none" (not installed), or "unavailable" (no list API).
     pub tailscale: &'static str,
     /// Tailscale devices not saved yet.
     pub peers: Vec<NearPeer>,
@@ -207,6 +219,7 @@ pub async fn remote_nearby() -> Result<Nearby, String> {
                 })
                 .collect(),
             tailscale: match tailscale {
+                Tailscale::Unavailable => "unavailable",
                 Tailscale::NotInstalled => "none",
                 Tailscale::Off => "off",
                 Tailscale::On { .. } => "on",
@@ -295,7 +308,10 @@ pub fn remote_forget(id: String) -> Result<Devices, String> {
     remote::store::forget_link_secret(&Devices::default_path(), &gone.id);
     // Its password goes with it; a store that cannot be reached now does
     // not keep the device.
-    let _ = super::remote_vault::forget(&gone.id);
+    let mut keys = vec![gone.id.clone(), gone.password_key()];
+    keys.extend(gone.rdp_connections.iter().map(|p| gone.password_key_for(p.mode, p.port)));
+    keys.sort(); keys.dedup();
+    for key in keys { let _ = super::remote_vault::forget(&key); }
     Ok(devices)
 }
 
@@ -320,19 +336,30 @@ pub fn remote_abilities() -> Abilities {
 #[tauri::command]
 pub async fn remote_remember(id: String, on: bool) -> Result<Devices, String> {
     blocking(move || {
-        let (id, devices) = update(|d| {
+        let (key, devices) = update(|d| {
             let id = d.find(&id)?.id.clone();
+            let key = d.find(&id)?.password_key();
             if let Some(dev) = d.devices.iter_mut().find(|x| x.id == id) {
                 dev.remember = on;
             }
-            Ok(id)
+            Ok(key)
         })?;
         if !on {
-            super::remote_vault::forget(&id)?;
+            super::remote_vault::forget(&key)?;
         }
         Ok(devices)
     })
     .await
+}
+
+/// An explicit service selection; a port number alone is never called an
+/// Ubuntu mode. Each mode/port has its own account and certificate metadata.
+#[tauri::command]
+pub fn remote_rdp_mode(id: String, mode: kagaz_core::remote::store::RdpMode, port: Option<u16>) -> Result<Devices, String> {
+    update(|all| {
+        let id = all.find(&id)?.id.clone();
+        all.devices.iter_mut().find(|d| d.id == id).expect("just found").set_rdp_mode(mode, port)
+    }).map(|(_, list)| list)
 }
 
 /// One more way to reach a device; `host` empty for "its hotspot".

@@ -34,6 +34,128 @@ the other kinds: saved devices, Found nearby, Add.
 
 ## Steps
 
+### Reload devices from Add (2026-12-21)
+
+The **Found on this network** card on **Add a computer or phone** has a
+Reload button. It refreshes both local devices and the Tailscale inventory,
+shows progress, and prevents overlapping scans. Results update in place
+without clearing the address, name, protocol or form feedback. Failures are
+shown on the Add page, retain the previous results and allow retry.
+
+### Nearby device identification (2026-12-21)
+
+Nearby devices distinguish a reported system from a guess. SSH greetings
+that explicitly identify an OS and device/Tailscale reports take precedence.
+NetBIOS, SMB, AirPlay and generic OpenSSH alone establish no OS: Macs and
+Linux computers can offer these services too. Missing Bonjour replies are
+not evidence of Windows. SMB's port labels say **SMB file sharing**.
+
+Bonjour name lookup also runs for devices with NetBIOS names. Bounded DNS
+reverse lookups through the local router/resolver can supply a second network
+name; these lookups do not use Kagaz's public DNS fallback. Guesses based on
+names, conventional ports or Mac hardware identifiers display **Likely …**
+in rows, suggestions and the device sheet, with the evidence in the sheet.
+An Apple hardware identifier is a useful Mac clue but does not prove which
+OS is booted. Modern identifiers such as `Mac16,1` are recognised alongside
+`MacBookPro18,3`. The classification does not authenticate a device, and a
+device providing no distinguishing evidence remains **Unknown system**.
+
+Apple mobile model identifiers distinguish iPhone from iPad; Galaxy model
+families distinguish Android phones from tablets. Network names can suggest
+iOS, iPadOS or Android, with **Likely …** labels. Generic Android discovery
+and Apple mobile-sync services do not distinguish phones from tablets, so
+those devices say **Phone or tablet** until better evidence is available.
+Android TV, Pixel Watch and Galaxy Book hints are not treated as phone
+identities. An anonymous private Wi-Fi address, an Apple manufacturer block,
+or a Bonjour hostname alone establishes neither a phone nor a computer.
+
+### Compact Android session bars (2026-12-21)
+
+The active session's green header is 48 CSS px high. Its bottom tool row
+keeps Pointer, Keyboard, Keys, Paste, Picture and Full on one line, with
+48 CSS px touch targets, 22 CSS px icons and single-line labels. The row
+uses 2 CSS px of padding per edge plus the bottom system inset. The Full
+button retains its full-screen accessible name and tooltip. This prevents
+the last label wrapping and making every tool taller or running off-screen.
+The ordinary Home/Tools/Settings navigation is unaffected. Full-screen mode
+continues to hide both session bars in favour of its small floating handle.
+
+### Session timing labels (2026-12-12)
+
+The toolbar shows both **Network** (a recent minimum round-trip estimate)
+and **Response ≈** (input to the next painted update). The tooltip and
+Picture panel distinguish them. The screen update can be unrelated to the
+input: this is an estimate, not a verified application response or a promise
+of responsiveness. Connection-opening time includes authentication and is
+never shown as network latency.
+
+A pending input shows **Waiting ≥** rather than the previous fast sample.
+Slow observations are retained, while completed estimates expire after
+30 seconds. Resize requests use separate state and cannot overwrite input
+timestamps. Size-only packets do not complete a timing sample, and late
+statistics from a previous connection cannot update its replacement.
+All these displayed durations round to milliseconds; values of 100 ms or
+more use seconds with three decimal places (64 ms, 0.100 s, 0.574 s, 1.000 s).
+
+### Refreshing a frozen picture (2026-12-06)
+
+The session toolbar includes **Refresh screen** (the circular arrow),
+also available in **Picture** on a narrow window. It republishes the latest decoded pixels and asks
+the remote device for a full picture without signing in again, resizing,
+or ending the session. RDP uses the server's negotiated Suppress Output
+support, or Refresh Rect when that is the supported option. The control
+is unavailable if neither recovery PDU was negotiated. VNC requests a
+non-incremental full-screen update. Pending video remains in order so its
+decoder can continue after the cached screen is repainted.
+
+The confirmation says the request was sent; it does not claim a fresh
+picture arrived. A broken connection or stalled server can still require
+reconnecting. The reported repeated freeze over Tailscale is not yet
+attributed to network quality or to a particular decoder. Synthetic tests
+cover cached-screen republishing and sending a refresh while keeping RDP
+usable; recovery from an actual Windows freeze still needs a device check.
+If Linux's local picture WebSocket closes after opening, the viewer now
+offers **Connect again** instead of silently leaving the last frame visible.
+The initial native-channel fallback and intentional session closes are
+excluded from this handling.
+
+### Ubuntu connection modes (2026-11-24)
+
+Both Ubuntu services use RDP. Desktop Sharing controls the existing
+logged-in desktop; Remote Login opens a remote login session. Their ports
+and Login Details are separate. When both services are enabled, Ubuntu
+normally uses 3389 for Remote Login and 3390 for Desktop Sharing. The
+port shown in Ubuntu Settings is authoritative; sharing alone can use
+3389. See [Ubuntu's remote desktop guide](https://ubuntu.com/desktop/docs/en/latest/how-to/share-your-desktop-remotely/).
+
+Kagaz offers explicit Standard RDP, Ubuntu — Desktop Sharing and Ubuntu —
+Remote Login profiles, with an editable port, in device settings and the
+connection/sign-in failure flow. It never infers a mode or OS from a port.
+Switching restores the profile's username, certificate pin and Remember
+choice, using a separate OS-vault key for each mode/port. The original
+standard profile retains its existing vault key. Older builds cannot
+autofill that old key into a newly selected profile. Profiles contain no
+passwords. A late connection result updates only its original profile.
+Rediscovery checks the selected service's exact port.
+Explicit Ubuntu profiles also suppress the Windows Run-box helper,
+Windows drag target and Windows graphics-configuration actions, even if
+older discovery metadata identified the device incorrectly. File sending
+to these profiles currently requires the SSH transfer setting.
+
+The sign-in and error cards show protocol and port; the active toolbar
+names RDP or VNC. Only an explicit credential rejection is called a wrong
+password. Integrity failures, other CredSSP exchange errors and account
+restrictions use distinct messages with public numeric codes, without the
+library's free-form descriptions.
+
+**Remaining limit:** the native viewer does not follow RDP server
+redirections. Some GNOME Remote Login versions need this handoff, including
+an encrypted-password/RDSTLS path. Opening, active-session and reactivation
+redirects must report the compatibility limit, rather than hanging or
+claiming a password was rejected. The mode selector is not a claim that
+Remote Login works end to end. Windows-to-Ubuntu verification is pending;
+do not end an existing local session as part of a test without consent.
+
 ### 0. Checks before building
 
 - Try the RDP library (IronRDP, MIT or Apache-2.0) against a real Windows
@@ -89,7 +211,11 @@ the other kinds: saved devices, Found nearby, Add.
   letters; and run by the person's Enter, never pressed blind: the
   Windows key changes the taskbar at once, which passed for the Run box
   on a real PC, and keys pressed before it came went to File Explorer,
-  where Enter opens and Delete deletes), or, where the
+  where Enter opens and Delete deletes). During the paste, focus and
+  pointer clipboard sync is paused for this session, and Kagaz waits for
+  Windows to request and receive the command before saying it is ready;
+  the normal clipboard resumes afterward. This fixes unrelated copied
+  text replacing the helper command (reported 2026-11-23). Or, where the
   person turned on "Files from Kagaz over Remote Desktop" in Kagaz's
   Share page on that computer, `kagaz-share --drops` (started at
   sign-in, idle outside Remote Desktop sessions) starts it from its
@@ -102,8 +228,10 @@ the other kinds: saved devices, Found nearby, Add.
   The other way (the owner, 2026-11-20, "all of the above"): files from
   a Windows computer land where a setting per device says ("Files from
   it": ask where each time, the default; Downloads; a folder chosen
-  once), by its drop zone (the helper shows a strip at the side of its
-  screen while something is dragged there), by copy there and paste
+  once), by the dotted **Drop files here** notch extending down from
+  Kagaz's green toolbar over the remote screen (shown only while dragging,
+  centered as a slim tab, capped at 180 × 32 CSS pixels, without changing the bar's height
+  or the remote screen's size), by copy there and paste
   here (fetched over Windows' clipboard channel when the session's
   window loses the focus, piece by piece to disk, then put on this
   computer's clipboard as copied files), or by a real drag out of the
@@ -115,9 +243,38 @@ the other kinds: saved devices, Found nearby, Add.
   A computer running Kagaz takes the files at once into its person's
   Downloads, beside what is there, with "N files in Downloads" on its
   sign to show them.
-  Lag, measured: the time from a click, key or wheel to the next change
-  shown is logged every five seconds (middle and slowest) and shown in
-  the Picture panel. The owner's PC sent no H.264 at all (its processor
+  At the notch, the helper briefly probes the Windows drag and keeps
+  its paths on Windows; only a count is returned. Release on the dotted
+  target commits the copy through the same incoming-files path; the
+  original Windows drag is cancelled before its mouse is released so
+  the files cannot also drop somewhere else there. Returning to the
+  rest of the remote screen, Escape and closing cancel the prepared copy. A fast
+  release waits for the file list. The request uses `toolbar-ask-<id>.txt`
+  so an older helper cannot mistake it for a save operation; the helper
+  advertises support with `toolbar-ready.txt`. Other viewers retain the
+  Windows-side target. The owner confirmed helper startup and a drop on
+  that earlier target on 2026-11-23. The in-toolbar placement lost the drag
+  when the pointer left the remote picture; the notch restores a target
+  over that picture, with no sensitive area in the toolbar or letterbox.
+  Its iPhone-style shoulders join the bar; it is translucent until the
+  helper confirms files, and only then becomes opaque. Hover alone is
+  not readiness. The owner confirmed the notch receives files from Windows
+  on 2026-11-24. It was subsequently reduced to roughly half its original
+  width and depth because moving a remote window crossed the old target;
+  its actual drop-sensitive area shrinks with the visual shape. Folder
+  transfers, large files and the other destination
+  settings still need checking.
+  Session notices (helper startup, clipboard, progress and received-file
+  results) appear as compact, translucent, text-sized bubbles below the
+  green toolbar, with wrapping for long text. Every notice has a separate
+  dismiss button; action messages have their own button, so closing never
+  starts the helper or opens a folder. Keyboard dismissal consumes both
+  key events before returning focus to the remote screen.
+  Estimated input-to-next-frame delay is logged every five seconds
+  (middle and slowest); the most recent estimate appears separately from
+  network timing in the toolbar and Picture panel. An unrelated screen
+  update can arrive first, so this does not verify an application's
+  response to the input. The owner's PC sent no H.264 at all (its processor
   drew and encoded the screen with Windows' text and progressive
   codecs), so the Picture panel offers "Use it there…": Kagaz starts a
   helper from its drive that turns on Windows' own settings for the
@@ -258,6 +415,13 @@ per device. The phone's fingerprint or PIN before each session. A frugal
 start on mobile data, with the amount used shown. A saved device shared to
 another Kagaz by QR code (its paths, never its passwords): a phone cannot
 read Tailscale's list.
+
+On Android/iOS, lack of access to Tailscale's peer-list API is reported as
+an unavailable list, not as a missing installation or disconnected VPN
+(2026-12-03). It does not prevent connecting to a saved Tailscale name or
+address through the system VPN. Automatic mobile inventory and the planned
+device import still need implementation; the status message alone is not
+discovery support.
 
 Built 2026-11-22, with Remote Desktop sessions on Android (sound through
 AAudio on Android 8.0 and later, none on Android 7): tap, long-press for

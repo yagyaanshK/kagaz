@@ -12,7 +12,7 @@ mod clip;
 mod drives;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use drives::{
-    answer, ask, bring_in, cancel, drop_stale, helper_alive, helper_line, helper_run_line, helper_started_there, stage, take_back, GRAPHICS_SCRIPT,
+    answer, ask, bring_in, cancel, drop_stale, helper_alive, helper_line, helper_run_line, helper_started_there, receive_probe, stage, take_back, GRAPHICS_SCRIPT,
 };
 pub(crate) mod play;
 mod sound;
@@ -83,6 +83,7 @@ fn fitting_scale(scale: u32) -> u32 {
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a read waits before the session looks at its other work.
 const READ_SLICE: Duration = Duration::from_millis(4);
+const HANDOFF_UNSUPPORTED: &str = "The RDP server requested a session handoff, which Kagaz does not support yet. Ubuntu Remote Login can require this after sign-in. This is a client compatibility limit, not a password rejection. Desktop Sharing is a separate service with its own port and Login Details.";
 
 /// The connection, counting what passes.
 struct Counted {
@@ -418,8 +419,34 @@ impl GraphicsPipelineHandler for Watching {
 /// act on.
 fn refusal(e: ironrdp_connector::ConnectorError) -> OpenError {
     match e.kind() {
-        // Network-level sign-in failed: the user name or the password.
-        ConnectorErrorKind::Credssp(_) | ConnectorErrorKind::AccessDenied => OpenError::WrongPassword,
+        ConnectorErrorKind::Credssp(error) => {
+            use ironrdp_connector::sspi::ErrorKind;
+            // A server's explicit NTSTATUS takes precedence over the
+            // library's generic InvalidToken wrapper. Never inspect or
+            // display the free-form description (it can contain data).
+            if let Some(status) = error.nstatus {
+                match status.0 {
+                    0xC0000064 | 0xC000006A | 0xC000006D => return OpenError::WrongPassword,
+                    0xC000006E | 0xC000006F | 0xC0000070 | 0xC0000071 | 0xC0000072 |
+                    0xC000015B | 0xC0000193 | 0xC0000234 => return OpenError::Refused(format!(
+                        "The RDP server restricted this account (NTSTATUS 0x{:08X}). Check account status, password expiry and remote-access permissions.", status.0
+                    )),
+                    _ => {}
+                }
+            }
+            match error.error_type {
+                ErrorKind::LogonDenied | ErrorKind::UnknownCredentials => OpenError::WrongPassword,
+                ErrorKind::MessageAltered | ErrorKind::BadBindings => OpenError::Refused(format!(
+                    "RDP authentication failed an integrity check (CredSSP {:?}, 0x{:08X}). This does not by itself mean the password is wrong. Check the selected service and client compatibility.",
+                    error.error_type, error.error_type as u32
+                )),
+                _ => OpenError::Refused(format!(
+                    "RDP authentication could not complete (CredSSP {:?}, 0x{:08X}). Check the selected service and its sign-in settings.",
+                    error.error_type, error.error_type as u32
+                )),
+            }
+        }
+        ConnectorErrorKind::AccessDenied => OpenError::Refused("the RDP server denied access to this account; check its remote-access permissions".into()),
         ConnectorErrorKind::Negotiation(failure) => OpenError::Refused(failure.to_string()),
         ConnectorErrorKind::Reason(why) => OpenError::Refused(why.clone()),
         _ => {
@@ -552,6 +579,7 @@ fn measured_delay(_connection: &TcpStream) -> Option<u32> {
 
 /// Everything one session's thread holds.
 struct Running {
+    input: InputSender,
     framed: Framed<Tls>,
     /// The same connection, to wait on and to close.
     connection: TcpStream,
@@ -568,6 +596,10 @@ struct Running {
     scale: u32,
     /// The size the viewer has now, until the computer has been asked.
     wanted: Option<(u16, u16)>,
+    /// Coalesce refresh clicks until the session can send the request.
+    refresh_wanted: bool,
+    refresh_rect_support: bool,
+    suppress_output_support: bool,
     buttons: u8,
     /// Something was drawn since the last count.
     drew: bool,
@@ -940,6 +972,7 @@ impl Running {
                     rgba: p.bitmap_data.clone(),
                 })),
                 ActiveStageOutput::Terminate(reason) => return Ok(Next::End(ended_words(&reason.description()))),
+                ActiveStageOutput::ServerRedirection(_) => return Ok(Next::End(HANDOFF_UNSUPPORTED.into())),
                 ActiveStageOutput::DeactivateAll => self.reactivate()?,
                 _ => {}
             }
@@ -968,14 +1001,21 @@ impl Running {
                 let frame = buf[..len].to_vec();
                 self.write(&frame)?;
             }
+            if matches!(sequence.connection_activation_state(), ConnectionActivationState::Redirected { .. }) {
+                return Err(HANDOFF_UNSUPPORTED.into());
+            }
             if let ConnectionActivationState::Finalized {
                 desktop_size,
                 share_id,
                 enable_server_pointer,
                 pointer_software_rendering,
+                refresh_rect_support,
+                suppress_output_support,
                 ..
             } = sequence.connection_activation_state()
             {
+                self.refresh_rect_support = refresh_rect_support;
+                self.suppress_output_support = suppress_output_support;
                 break (desktop_size, share_id, enable_server_pointer, pointer_software_rendering);
             }
         };
@@ -1002,6 +1042,7 @@ impl Running {
             let Some(asked) = self.clip.next() else {
                 return Ok(());
             };
+            let supplied = matches!(asked, clip::Asked::Give(ClipboardFormatId::CF_UNICODETEXT));
             let Some(channel) = self.stage.get_svc_processor_mut::<CliprdrClient>() else {
                 continue;
             };
@@ -1055,6 +1096,7 @@ impl Running {
                     .map_err(|e| carried(&e))?,
                 clip::Asked::FetchPicture(format) => channel.initiate_paste(format).map_err(|e| carried(&e))?,
                 clip::Asked::Picture(png) => {
+                    if self.input.clipboard_held() { continue; }
                     let seen = mark(&png);
                     if self.clip_last_picture != Some(seen) {
                         self.clip_last_picture = Some(seen);
@@ -1066,6 +1108,7 @@ impl Running {
                     continue;
                 }
                 clip::Asked::Text(text) => {
+                    if self.input.clipboard_held() { continue; }
                     self.their_text = Some(text.clone());
                     if self.clip_last.as_deref() != Some(&text) {
                         self.clip_last = Some(text.clone());
@@ -1177,6 +1220,11 @@ impl Running {
             };
             let frame = self.stage.process_svc_processor_messages(messages).map_err(|e| carried(&e))?;
             self.write(&frame)?;
+            if supplied {
+                if let Here::Text(text) = &self.here {
+                    self.input.clipboard_read(text);
+                }
+            }
         }
     }
 
@@ -1244,7 +1292,8 @@ impl Running {
     /// something else is on offer now.
     fn copied_here(&mut self, text: &str, asked: bool) {
         let offered_now = matches!(&self.here, Here::Text(t) if t == text);
-        if self.clip_last.as_deref() == Some(text) && (offered_now || !asked) {
+        let temporary = asked && self.input.clipboard_held();
+        if self.clip_last.as_deref() == Some(text) && (offered_now || !asked) && !temporary {
             return;
         }
         self.step("text copied here took their place");
@@ -1441,6 +1490,7 @@ impl Running {
                     self.wanted = Some(fitting(*width, *height));
                 }
             }
+            Input::Refresh => self.refresh_wanted = true,
             Input::Clipboard(text) => self.copied_here(text, false),
             Input::ClipboardAsked(text) => self.copied_here(text, true),
             Input::ClipboardPicture { png, text } => self.copied_picture(png, text),
@@ -1514,6 +1564,20 @@ fn run(mut s: Running, rx: mpsc::Receiver<Input>, mut waiter: waker::Waiter) -> 
         // channel and the session agree on what is here.
         if let Err(why) = s.clipboard() {
             return why;
+        }
+        if std::mem::take(&mut s.refresh_wanted) {
+            let (width, height) = s.screen.size();
+            if width > 0 && height > 0 {
+                let frames = match s.stage.request_full_redraw(width, height, s.refresh_rect_support, s.suppress_output_support) {
+                    Ok(frames) => frames,
+                    Err(_) => return "a fresh screen could not be requested".into(),
+                };
+                for frame in frames {
+                    if let Err(why) = s.write(&frame) {
+                        return why;
+                    }
+                }
+            }
         }
         if !events.is_empty() {
             let handled = s
@@ -1835,14 +1899,12 @@ pub fn open(
     .map_err(refusal)?;
     let result = match outcome {
         ConnectionOutcome::Connected(result) => result,
-        ConnectionOutcome::Redirected(_) => {
-            return Err(OpenError::Unsupported(
-                "it sends the session on to another computer, which Kagaz does not follow yet".into(),
-            ))
-        }
+        ConnectionOutcome::Redirected(_) => return Err(OpenError::Unsupported(HANDOFF_UNSUPPORTED.into())),
     };
 
     let size = result.desktop_size;
+    let refresh_rect_support = result.refresh_rect_support;
+    let suppress_output_support = result.suppress_output_support;
     screen.resize(size.width, size.height);
     let activation = result.activation_factory;
     let stage = ActiveStageBuilder {
@@ -1858,7 +1920,9 @@ pub fn open(
     .build();
     connection.set_read_timeout(Some(READ_SLICE))?;
     let (tx, rx) = mpsc::channel();
+    let input = InputSender::new(tx, Some(wake));
     let running = Running {
+        input: input.clone(),
         framed,
         connection,
         stage,
@@ -1870,6 +1934,9 @@ pub fn open(
         fits,
         scale,
         wanted: None,
+        refresh_wanted: false,
+        refresh_rect_support,
+        suppress_output_support,
         buttons: 0,
         drew: false,
         clip,
@@ -1920,12 +1987,13 @@ pub fn open(
             monitors: false,
             resizes: fits,
             picture_setting: false,
+            refresh: refresh_rect_support || suppress_output_support,
             identity: Some(identity),
             sent: sent.clone(),
         },
         screen,
         numbers,
-        input: InputSender::new(tx, Some(wake)),
+        input,
     })
 }
 

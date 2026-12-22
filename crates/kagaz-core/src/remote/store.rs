@@ -216,6 +216,39 @@ pub struct WindowSize {
     pub maximized: bool,
 }
 
+/// These are user-selected connection profiles, never inferred from a port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RdpMode {
+    #[default]
+    Standard,
+    DesktopSharing,
+    RemoteLogin,
+}
+
+impl RdpMode {
+    fn is_standard(&self) -> bool { *self == Self::Standard }
+    pub fn port(self) -> u16 {
+        if self == Self::DesktopSharing { 3390 } else { 3389 }
+    }
+    fn key(self) -> &'static str {
+        match self { Self::Standard => "standard", Self::DesktopSharing => "desktop-sharing", Self::RemoteLogin => "remote-login" }
+    }
+}
+
+/// No password is kept here: each service has its own OS-vault key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RdpConnection {
+    pub mode: RdpMode,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember: bool,
+    #[serde(default, skip_serializing_if = "Identity::is_empty")]
+    pub identity: Identity,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     /// Kagaz's own id for it (random; the device knows nothing of it).
@@ -230,6 +263,14 @@ pub struct Device {
     pub system: String,
     #[serde(default)]
     pub ways: Vec<Way>,
+    #[serde(default, skip_serializing_if = "RdpMode::is_standard")]
+    pub rdp_mode: RdpMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp_legacy_port: Option<u16>,
+    /// Other modes/ports retain their account metadata when the live
+    /// fields below switch. Legacy devices keep their original fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdp_connections: Vec<RdpConnection>,
     #[serde(default)]
     pub paths: Vec<PathTo>,
     #[serde(default, skip_serializing_if = "Identity::is_empty")]
@@ -326,6 +367,63 @@ fn settings_default(s: &Settings) -> bool {
 }
 
 impl Device {
+    pub fn rdp_connection(&self) -> Option<RdpConnection> {
+        let way = self.way(Speaks::Rdp)?;
+        Some(RdpConnection { mode: self.rdp_mode, port: way.port, user: self.user.clone(), remember: self.remember, identity: self.identity.clone() })
+    }
+
+    pub fn password_key_for(&self, mode: RdpMode, port: u16) -> String {
+        let legacy = self.rdp_legacy_port.unwrap_or_else(|| self.way(Speaks::Rdp).map_or(3389, |w| w.port));
+        if self.paired || (mode == RdpMode::Standard && port == legacy) {
+            self.id.clone()
+        } else {
+            format!("{}:rdp:{}:{port}", self.id, mode.key())
+        }
+    }
+
+    pub fn password_key(&self) -> String {
+        self.password_key_for(self.rdp_mode, self.way(Speaks::Rdp).map_or(3389, |w| w.port))
+    }
+
+    pub fn same_rdp_connection(&self, other: &Device) -> bool {
+        self.rdp_mode == other.rdp_mode && self.way(Speaks::Rdp) == other.way(Speaks::Rdp)
+    }
+
+    pub fn set_rdp_mode(&mut self, mode: RdpMode, port: Option<u16>) -> Result<(), StoreError> {
+        let previous = self.rdp_connection().filter(|_| !self.paired).ok_or(StoreError::RdpUnavailable)?;
+        if port == Some(0) { return Err(StoreError::InvalidPort); }
+        if mode == previous.mode && port.is_none_or(|p| p == previous.port) { return Ok(()); }
+        self.rdp_legacy_port.get_or_insert(previous.port);
+        self.rdp_connections.retain(|p| p.mode != previous.mode || p.port != previous.port);
+        self.rdp_connections.push(previous);
+        let saved = self.rdp_connections.iter().rev().find(|p| p.mode == mode && port.is_none_or(|v| p.port == v)).cloned();
+        let next = saved.unwrap_or_else(|| RdpConnection { mode, port: port.unwrap_or_else(|| mode.port()), user: None, remember: false, identity: Identity::default() });
+        self.rdp_mode = next.mode;
+        self.user = next.user;
+        self.remember = next.remember;
+        self.identity = next.identity;
+        self.ways.retain(|w| w.speaks != Speaks::Rdp);
+        self.ways.insert(0, Way { speaks: Speaks::Rdp, port: next.port });
+        Ok(())
+    }
+
+    /// A result from an older attempt updates that profile, even when
+    /// another window has since chosen a different mode or port.
+    pub fn update_rdp_connection(&mut self, snapshot: &Device, update: impl FnOnce(&mut RdpConnection)) {
+        let Some(mut state) = snapshot.rdp_connection() else { return };
+        if self.same_rdp_connection(snapshot) {
+            state = self.rdp_connection().expect("same RDP connection");
+            update(&mut state);
+            self.user = state.user;
+            self.remember = state.remember;
+            self.identity = state.identity;
+        } else {
+            if let Some(saved) = self.rdp_connections.iter_mut().find(|p| p.mode == state.mode && p.port == state.port) {
+                update(saved);
+            }
+        }
+    }
+
     /// The password to sign in with, from what the person typed: for a
     /// computer running Kagaz, that is its PIN (empty asks the person
     /// there), joined to the secret made at pairing.
@@ -402,6 +500,10 @@ pub struct Devices {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("connection modes are available for unpaired RDP devices only")]
+    RdpUnavailable,
+    #[error("the RDP port must be between 1 and 65535")]
+    InvalidPort,
     #[error("cannot read or write {path}: {source}")]
     Io {
         path: PathBuf,
@@ -435,7 +537,17 @@ impl Devices {
 
     pub fn load(path: &Path) -> Result<Devices, StoreError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| StoreError::Parse(e.to_string(), path.to_path_buf())),
+            Ok(text) => {
+                let mut list: Devices = toml::from_str(&text).map_err(|e| StoreError::Parse(e.to_string(), path.to_path_buf()))?;
+                for d in &mut list.devices {
+                    if d.password_key() != d.id {
+                        if let Some(p) = d.rdp_connections.iter().find(|p| p.mode == d.rdp_mode && Some(p.port) == d.way(Speaks::Rdp).map(|w| w.port)) {
+                            d.remember = p.remember;
+                        }
+                    }
+                }
+                Ok(list)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Devices::default()),
             Err(source) => Err(StoreError::Io {
                 path: path.to_path_buf(),
@@ -452,7 +564,20 @@ impl Devices {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
-        let text = toml::to_string_pretty(self).map_err(|e| StoreError::Parse(e.to_string(), path.to_path_buf()))?;
+        let mut stored = self.clone();
+        for d in &mut stored.devices {
+            if d.password_key() != d.id {
+                if let Some(current) = d.rdp_connection() {
+                    d.rdp_connections.retain(|p| p.mode != current.mode || p.port != current.port);
+                    d.rdp_connections.push(current);
+                }
+                // Older apps do not understand the profiles and use the
+                // legacy vault key. Never let them auto-send its password
+                // to the currently selected custom endpoint.
+                d.remember = false;
+            }
+        }
+        let text = toml::to_string_pretty(&stored).map_err(|e| StoreError::Parse(e.to_string(), path.to_path_buf()))?;
         std::fs::write(path, text).map_err(io)
     }
 
@@ -669,6 +794,75 @@ impl Devices {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ubuntu_modes_keep_accounts_certificates_and_vault_keys_separate() {
+        let mut d = laptop(); d.id = "example-device".into(); d.user = Some("standard-user".into()); d.remember = true;
+        d.identity.certificate = Some("standard-cert".into());
+        let legacy_key = d.password_key();
+        d.set_rdp_mode(RdpMode::DesktopSharing, None).unwrap();
+        assert_eq!(d.way(Speaks::Rdp).unwrap().port, 3390);
+        assert_eq!(d.user, None); assert!(!d.remember); assert!(d.identity.is_empty());
+        let sharing_key = d.password_key(); assert_ne!(sharing_key, legacy_key);
+        d.user = Some("sharing-user".into()); d.remember = true; d.identity.certificate = Some("sharing-cert".into());
+        d.set_rdp_mode(RdpMode::RemoteLogin, None).unwrap();
+        assert_eq!(d.way(Speaks::Rdp).unwrap().port, 3389);
+        let login_key = d.password_key(); assert_ne!(login_key, legacy_key); assert_ne!(login_key, sharing_key);
+        assert_eq!(d.user, None); assert!(!d.remember); assert!(d.identity.is_empty());
+        d.user = Some("login-user".into()); d.identity.certificate = Some("login-cert".into());
+        d.set_rdp_mode(RdpMode::DesktopSharing, None).unwrap();
+        assert_eq!(d.password_key(), sharing_key); assert_eq!(d.user.as_deref(), Some("sharing-user"));
+        assert_eq!(d.identity.certificate.as_deref(), Some("sharing-cert")); assert!(d.remember);
+        d.set_rdp_mode(RdpMode::Standard, None).unwrap();
+        assert_eq!(d.password_key(), legacy_key); assert_eq!(d.user.as_deref(), Some("standard-user"));
+        assert_eq!(d.identity.certificate.as_deref(), Some("standard-cert")); assert!(d.remember);
+    }
+
+    #[test]
+    fn custom_rdp_ports_have_separate_credentials_and_can_be_restored() {
+        let mut d = laptop(); d.id = "example-device".into(); d.user = Some("original-user".into()); d.remember = true;
+        let key = d.password_key();
+        d.set_rdp_mode(RdpMode::Standard, Some(4400)).unwrap();
+        assert_ne!(d.password_key(), key); assert_eq!(d.user, None); assert!(!d.remember);
+        d.user = Some("other-service-user".into());
+        d.set_rdp_mode(RdpMode::Standard, Some(3389)).unwrap();
+        assert_eq!(d.password_key(), key); assert_eq!(d.user.as_deref(), Some("original-user"));
+        assert!(d.set_rdp_mode(RdpMode::RemoteLogin, Some(0)).is_err());
+        assert_eq!(d.way(Speaks::Rdp).unwrap().port, 3389);
+    }
+
+    #[test]
+    fn a_late_connection_result_cannot_update_the_other_mode() {
+        let mut d = laptop();d.id = "example-device".into();d.user = Some("first-user".into());
+        let connecting = d.clone();
+        d.set_rdp_mode(RdpMode::DesktopSharing, None).unwrap();
+        d.user = Some("sharing-user".into());
+        d.update_rdp_connection(&connecting, |p| {p.user = Some("accepted-standard-user".into());p.remember = true;});
+        assert_eq!(d.user.as_deref(), Some("sharing-user"));assert!(!d.remember);
+        d.set_rdp_mode(RdpMode::Standard, None).unwrap();
+        assert_eq!(d.user.as_deref(), Some("accepted-standard-user"));assert!(d.remember);
+    }
+
+    #[test]
+    fn paired_devices_cannot_be_switched_to_an_ubuntu_profile() {
+        let mut d = laptop();d.paired = true;let before = d.clone();
+        assert!(d.set_rdp_mode(RdpMode::DesktopSharing, None).is_err());assert_eq!(d,before);
+    }
+
+    #[test]
+    fn profile_roundtrip_does_not_enable_the_legacy_vault_key_for_older_apps() {
+        let path = std::env::temp_dir().join(format!("kagaz-rdp-profiles-{}.toml", std::process::id()));
+        let mut d = laptop();d.set_rdp_mode(RdpMode::RemoteLogin,None).unwrap();
+        d.user = Some("login-user".into());d.remember = true;
+        let list = Devices { devices: vec![d], ..Default::default() };
+        list.save(&path).unwrap();
+        let raw: Devices = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!raw.devices[0].remember);
+        let restored = Devices::load(&path).unwrap();
+        assert!(restored.devices[0].remember);assert_eq!(restored.devices[0].user.as_deref(),Some("login-user"));
+        assert_eq!(restored.devices[0].rdp_mode,RdpMode::RemoteLogin);
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn laptop() -> Device {
         Device {
             name: "Study laptop".into(),
@@ -783,6 +977,26 @@ mod tests {
         all.trust_identity(&id, &renewed);
         assert_eq!(all.devices[0].identity, renewed);
         assert!(!all.note_identity(&id, &renewed));
+    }
+
+    #[test]
+    fn a_custom_standard_port_also_blocks_legacy_password_autofill() {
+        let dir = std::env::temp_dir().join(format!("kagaz-profile-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("remote.toml");
+        let mut d = laptop();
+        d.set_rdp_mode(RdpMode::Standard, Some(4444)).unwrap();
+        d.remember = true;
+        let mut all = Devices::default();
+        all.devices.push(d);
+        all.save(&path).unwrap();
+        let raw: Devices = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!raw.devices[0].remember);
+        let mut restored = Devices::load(&path).unwrap().devices.remove(0);
+        assert!(restored.remember);
+        assert_ne!(restored.password_key(), restored.id);
+        restored.set_rdp_mode(RdpMode::Standard, Some(3389)).unwrap();
+        assert_eq!(restored.password_key(), restored.id);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

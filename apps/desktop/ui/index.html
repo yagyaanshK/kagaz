@@ -66,6 +66,7 @@
           <button id="rv-file" type="button" class="bar-btn" aria-label="Send a file" disabled><span class="ic" data-icon="file"></span></button>
           <button id="rv-sound" type="button" class="bar-btn" aria-label="The device's sound" disabled><span class="ic" data-icon="speaker"></span></button>
           <button id="rv-screens" type="button" class="bar-btn" aria-label="Choose a monitor" disabled><span class="ic" data-icon="screens"></span></button>
+          <button id="rv-refresh" type="button" class="bar-btn" title="Refresh remote screen without disconnecting" aria-label="Refresh remote screen" disabled><span class="ic" data-icon="reload"></span></button>
           <button id="rv-picture" type="button" class="bar-btn" aria-haspopup="true" aria-expanded="false" title="Picture: sharper or smoother, and its size" aria-label="Picture"><span class="ic" data-icon="picture"></span></button>
           <button id="rv-full" type="button" class="bar-btn" title="Full screen" aria-label="Full screen"><span class="ic" data-icon="full"></span></button>
         </span>
@@ -241,6 +242,7 @@
         <h3 id="remote-found-head" class="list-head">Found nearby</h3>
         <p id="remote-found-note" class="muted" role="status"></p>
         <ul id="remote-found" class="rc-rows"></ul>
+        <section id="remote-tailscale-reader" class="set-section hidden"></section>
       </div>
       <div id="remote-add-view" class="rc-add hidden">
         <!-- Sharing this computer is its own choice (share.js), shown only
@@ -251,13 +253,16 @@
           <div class="rc-buttons start"><button id="remote-add-share-go" type="button">Set up sharing</button></div>
         </section>
         <section class="set-section">
-          <h3>Found on this network</h3>
-          <p id="remote-add-network-note" class="muted"></p>
+          <div class="rc-discovery-head">
+            <h3>Found on this network</h3>
+            <button id="remote-add-reload" type="button" title="Reload devices on this network and in Tailscale"><span class="ic" data-icon="reload"></span><span id="remote-add-reload-label">Reload</span></button>
+          </div>
+          <p id="remote-add-network-note" class="muted" role="status"></p>
           <ul id="remote-add-network" class="rc-rows"></ul>
         </section>
         <section class="set-section">
           <h3>In your Tailscale</h3>
-          <p id="remote-add-peers-note" class="muted"></p>
+          <p id="remote-add-peers-note" class="muted" role="status"></p>
           <ul id="remote-add-peers" class="rc-rows"></ul>
         </section>
         <section class="set-section">
@@ -311,7 +316,7 @@
           <button type="button" data-tool="rv-keys"><span class="ic" data-icon="grid"></span><span>Keys</span></button>
           <button type="button" data-tool="rv-clip"><span class="ic" data-icon="clipboard"></span><span>Paste</span></button>
           <button type="button" data-tool="rv-picture"><span class="ic" data-icon="picture"></span><span>Picture</span></button>
-          <button type="button" data-tool="rv-full"><span class="ic" data-icon="full"></span><span>Full screen</span></button>
+          <button type="button" data-tool="rv-full" aria-label="Full screen" title="Full screen"><span class="ic" data-icon="full"></span><span>Full</span></button>
         </div>
       </div>
     </section>
@@ -413,6 +418,24 @@
         <span class="rings-off-text"><strong>Doorbell rings won't show</strong><span>Kagaz's notifications are turned off on this phone.</span></span>
         <button id="door-rings-on" type="button">Turn on</button>
       </div>
+      <section id="door-alert-setup" class="set-section hidden" aria-labelledby="door-alert-title">
+        <div class="actions">
+          <h3 id="door-alert-title">Doorbell alerts</h3>
+          <button id="door-alert-open" type="button" aria-expanded="false" aria-controls="door-alert-checklist">Set up alerts</button>
+        </div>
+        <div id="door-alert-checklist" class="hidden">
+          <p class="muted small">Choose how this phone receives doorbell calls. You can finish these steps later.</p>
+          <div class="actions"><button id="door-alert-later" type="button">Set up later</button></div>
+          <div id="door-alert-rows"></div>
+          <details id="door-alert-help">
+            <summary>Setting blocked or unavailable?</summary>
+            <p class="small">If Android says “Restricted setting”, open Kagaz’s App info, tap the ⋮ menu, then <strong>Allow restricted settings</strong> and confirm. Return here and try the setting again. Only do this for a Kagaz installation you trust. This menu may be absent on your phone.</p>
+            <button id="door-alert-app-info" type="button">Open Kagaz App info</button>
+            <p class="small muted">Some phones call overlay access “Appear on top” or “Floating windows”. If calls still stop, check App info → Battery for background activity, and your phone’s auto-start settings. Names vary by manufacturer.</p>
+          </details>
+          <p id="door-alert-message" class="small" role="status" aria-live="polite"></p>
+        </div>
+      </section>
       <!-- Doorbell settings (settings.js): what applies to every doorbell,
            then each kind's own (OneTouch, stations on this network; other
            brands add theirs). Shown instead of the rest of the page. -->
@@ -578,7 +601,7 @@
             <input id="door-station-name" type="text" placeholder="Front door">
           </label>
           <label>Address
-            <input id="door-station-address" type="text" placeholder="192.168.1.20" inputmode="decimal">
+            <input id="door-station-address" type="text" placeholder="192.0.2.20" inputmode="decimal">
           </label>
           <label>SIP port
             <input id="door-station-port" type="number" min="1" max="65535" value="5060">
@@ -1013,6 +1036,7 @@
   <script src="bench.js"></script>
   <script src="idscan.js"></script>
   <script src="app.js"></script>
+  <script src="doorbell-alerts.js"></script>
   <script src="campage.js"></script>
   <script src="printing.js"></script>
   <script src="tools.js"></script>
@@ -1025,9 +1049,14 @@
   <script src="purifiers.js"></script>
   <script src="tvs.js"></script>
   <script src="society.js"></script>
+  <script src="remote-receive.js"></script>
+  <script src="remote-notice.js"></script>
+  <script src="remote-modes.js"></script>
+  <script src="remote-timing.js"></script>
   <script src="remote-view.js"></script>
   <script src="remote-settings.js"></script>
   <script src="share.js"></script>
+  <script src="remote-tailscale.js"></script>
   <script src="remote.js"></script>
   <script src="history.js"></script>
   <script src="settings.js"></script>

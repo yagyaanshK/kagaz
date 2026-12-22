@@ -479,11 +479,17 @@ fn hosts(ip: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
 /// router gave it a new address, and what "Found nearby" lists. Only this
 /// device's own networks, one connection attempt per address and port.
 pub fn search(timeout: Duration) -> Vec<Found> {
-    let mut targets: Vec<(Ipv4Addr, Speaks)> = Vec::new();
+    search_ways(timeout, &[Way::new(Speaks::Rdp), Way::new(Speaks::Vnc)])
+}
+
+/// Rediscover a selected service on its exact port, including custom RDP
+/// ports. The other service on the same computer must not replace it.
+pub(super) fn search_ways(timeout: Duration, ways: &[Way]) -> Vec<Found> {
+    let mut targets: Vec<(Ipv4Addr, Way)> = Vec::new();
     for (ip, prefix) in local_networks() {
         for host in hosts(ip, prefix) {
-            for speaks in [Speaks::Rdp, Speaks::Vnc] {
-                targets.push((host, speaks));
+            for &way in ways {
+                targets.push((host, way));
             }
         }
     }
@@ -495,14 +501,13 @@ pub fn search(timeout: Duration) -> Vec<Found> {
         let (targets, tx) = (targets.clone(), tx.clone());
         std::thread::spawn(move || loop {
             let next = targets.lock().ok().and_then(|mut t| t.pop());
-            let Some((host, speaks)) = next else { break };
-            let way = Way::new(speaks);
+            let Some((host, way)) = next else { break };
             let addr = SocketAddr::new(IpAddr::V4(host), way.port);
             // The quick knock first; the longer look only where a port is open.
             if TcpStream::connect_timeout(&addr, timeout).is_err() {
                 continue;
             }
-            if let Ok((_, seen)) = look(addr, speaks, timeout.max(Duration::from_millis(1500))) {
+            if let Ok((_, seen)) = look(addr, way.speaks, timeout.max(Duration::from_millis(1500))) {
                 let _ = tx.send(Found {
                     ip: IpAddr::V4(host),
                     way,

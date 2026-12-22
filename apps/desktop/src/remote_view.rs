@@ -520,6 +520,10 @@ fn forward(app: AppHandle, id: u64, session: remote::Session, channel: Channel<I
 /// What the page says when it asks for a session.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Asking {
+    #[serde(default)]
+    pub rdp_mode: Option<kagaz_core::remote::store::RdpMode>,
+    #[serde(default)]
+    pub rdp_port: Option<u16>,
     /// Typed by the person, when the device asked.
     #[serde(default)]
     pub user: Option<String>,
@@ -559,22 +563,30 @@ pub async fn remote_connect(
         let device = Devices::load(&list)
             .and_then(|d| d.find(&id).cloned())
             .map_err(Failed::other)?;
+        if asking.rdp_mode.is_some_and(|mode| mode != device.rdp_mode) ||
+            asking.rdp_port.is_some_and(|port| device.way(remote::Speaks::Rdp).is_none_or(|w| w.port != port)) {
+            return Err(Failed::other("The connection mode changed. Connect again using the selected mode."));
+        }
         let Some(way) = session::way_for(&device) else {
             return Err(Failed::other(format!(
                 "{} has no way in that shows its screen (Remote Desktop or VNC)",
                 device.name
             )));
         };
-        let (device, answer) = match remote::locate(&list, &device.id, way.speaks, Duration::from_millis(2500)) {
+        let before_locate = device;
+        let (device, answer) = match remote::locate(&list, &before_locate.id, way.speaks, Duration::from_millis(2500)) {
             Ok(found) => found,
             Err(LocateError::NotReached(n)) => {
                 return Err(Failed::Unreachable {
-                    paths: path_states(&device, &n.reports),
+                    paths: path_states(&before_locate, &n.reports),
                     why: n.why,
                 })
             }
             Err(e) => return Err(Failed::other(e)),
         };
+        if way.speaks == remote::Speaks::Rdp && !device.same_rdp_connection(&before_locate) {
+            return Err(Failed::other("The connection mode changed. Connect again using the selected mode."));
+        }
         let Asking {
             user,
             password,
@@ -582,7 +594,10 @@ pub async fn remote_connect(
             accept_certificate,
             view,
             video,
+            rdp_mode: _,
+            rdp_port: _,
         } = asking;
+        let password_key = if way.speaks == remote::Speaks::Rdp { device.password_key() } else { device.id.clone() };
         // A computer running Kagaz takes a PIN, and an empty one too (the
         // person there is asked); its user is its id there, from pairing.
         let paired = device.paired;
@@ -591,7 +606,7 @@ pub async fn remote_connect(
         // Nothing typed: the remembered one, if the person asked for that
         // and the store can be reached.
         let kept = match &typed {
-            None if device.remember => vault::get(&device.id).ok().flatten(),
+            None if device.remember => vault::get(&password_key).ok().flatten(),
             _ => None,
         };
         let remembered = kept.is_some();
@@ -626,26 +641,33 @@ pub async fn remote_connect(
         let seen = session.info.identity.clone();
         if typed_user.is_some() || seen.is_some() {
             let _ = Devices::update(&list, |d| {
-                if let Some(seen) = &seen {
-                    if accept_certificate {
-                        d.trust_identity(&device.id, seen);
-                    } else {
-                        d.note_identity(&device.id, seen);
+                if let Some(dev) = d.devices.iter_mut().find(|x| x.id == device.id) {
+                    if way.speaks != remote::Speaks::Rdp {
+                        if let Some(user) = &typed_user { dev.user = Some(user.clone()); }
+                        return Ok(());
                     }
-                }
-                if let (Some(user), Some(dev)) = (&typed_user, d.devices.iter_mut().find(|x| x.id == device.id)) {
-                    dev.user = Some(user.clone());
+                    dev.update_rdp_connection(&device, |profile| {
+                        if let Some(seen) = &seen {
+                            let changed = matches!((&profile.identity.certificate, &seen.certificate), (Some(a), Some(b)) if a != b);
+                            if !seen.is_empty() && (accept_certificate || !changed) { profile.identity = seen.clone(); }
+                        }
+                        if let Some(user) = &typed_user { profile.user = Some(user.clone()); }
+                    });
                 }
                 Ok(())
             });
         }
         // It was accepted: keep it, or stop keeping one, as asked.
         if let (Some(password), Some(keep)) = (typed.as_ref().filter(|p| !p.is_empty()), remember) {
-            let stored = if keep { vault::set(&device.id, password) } else { vault::forget(&device.id) };
+            let stored = if keep { vault::set(&password_key, password) } else { vault::forget(&password_key) };
             if stored.is_ok() && device.remember != keep {
                 let _ = Devices::update(&list, |d| {
                     if let Some(dev) = d.devices.iter_mut().find(|x| x.id == device.id) {
-                        dev.remember = keep;
+                        if way.speaks == remote::Speaks::Rdp {
+                            dev.update_rdp_connection(&device, |profile| profile.remember = keep);
+                        } else {
+                            dev.remember = keep;
+                        }
                     }
                     Ok(())
                 });
@@ -742,6 +764,15 @@ pub fn remote_input(viewers: tauri::State<'_, Viewers>, session: u64, did: Vec<D
                 Did::Resize { width, height } => Input::Resize { width, height },
             });
         }
+    })
+}
+
+/// Republish the latest decoded pixels and ask the device for a fresh screen.
+#[tauri::command]
+pub fn remote_refresh(viewers: tauri::State<'_, Viewers>, session: u64) -> Result<(), String> {
+    viewers.with(session, |open| {
+        open.screen.redraw();
+        open.input.send(Input::Refresh);
     })
 }
 
@@ -1021,6 +1052,7 @@ fn helper_started(
 /// of this computer, so looking costs nothing on the way.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn watch_arrivals(app: AppHandle, session: u64, sent: std::path::PathBuf) {
+    use tauri::Emitter;
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(400));
         let Ok((device, window)) = app.state::<Viewers>().with(session, |o| (o.device.clone(), o.window.clone())) else {
@@ -1028,15 +1060,49 @@ fn watch_arrivals(app: AppHandle, session: u64, sent: std::path::PathBuf) {
         };
         let dir = sent.join(".kagaz");
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
+        // Start notices before results, even when a small transfer has
+        // finished between two checks.
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| match incoming_marker(&e.file_name().to_string_lossy()) {
+            Some((Incoming::Started, _)) => 0,
+            _ => 1,
+        });
+        for e in entries {
             let name = e.file_name().to_string_lossy().to_string();
-            let Some(id) = name.strip_prefix("in-").and_then(|n| n.strip_suffix(".txt")) else { continue };
+            let Some((kind, id)) = incoming_marker(&name) else { continue };
+            if kind == Incoming::Started {
+                let _ = std::fs::remove_file(e.path());
+                let _ = app.emit_to(&window, "remote-receiving", ());
+                continue;
+            }
+            if kind == Incoming::Failed {
+                // Only the helper's error text, never file contents.
+                let why = std::fs::read_to_string(e.path()).unwrap_or_else(|_| "Windows could not copy the files to this device. Try again.".into());
+                let _ = std::fs::remove_file(e.path());
+                let _ = app.emit_to(&window, "remote-received", serde_json::json!({ "count": 0, "kept": false, "why": why.trim() }));
+                continue;
+            }
             let lot = dir.join(format!("in-{id}"));
             let _ = std::fs::remove_file(e.path());
             arrived(&app, &window, &device, &lot);
             let _ = std::fs::remove_dir_all(&lot);
         }
     });
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Incoming { Started, Ready, Failed }
+
+/// Marker names come from the redirected drive. An id must stay one
+/// path component, as the helper's decimal timestamp is.
+fn incoming_marker(name: &str) -> Option<(Incoming, &str)> {
+    let name = name.strip_suffix(".txt")?;
+    let (kind, id) = if let Some(id) = name.strip_prefix("receiving-") {
+        (Incoming::Started, id)
+    } else if let Some(id) = name.strip_prefix("receive-error-") {
+        (Incoming::Failed, id)
+    } else { (Incoming::Ready, name.strip_prefix("in-")?) };
+    (!id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())).then_some((kind, id))
 }
 
 /// A lot of files from the computer, moved where its device's setting
@@ -1047,6 +1113,7 @@ fn arrived(app: &AppHandle, window: &str, device_id: &str, lot: &std::path::Path
     use tauri::Emitter;
     let count = std::fs::read_dir(lot).map(|e| e.count()).unwrap_or(0);
     if count == 0 {
+        let _ = app.emit_to(window, "remote-received", serde_json::json!({ "count": 0, "kept": false, "why": "Windows reported a completed transfer, but no files arrived. Drop them again and check the message on Windows." }));
         return;
     }
     let device = Devices::load(&Devices::default_path()).ok().and_then(|d| d.find(device_id).ok().cloned());
@@ -1060,6 +1127,9 @@ fn arrived(app: &AppHandle, window: &str, device_id: &str, lot: &std::path::Path
             use tauri_plugin_dialog::DialogExt;
             let what = if count == 1 { "a file".to_string() } else { format!("{count} files") };
             let mut chooser = app.dialog().file().set_title(format!("Where to save {what} from {name}"));
+            if let Some(owner) = app.get_webview_window(window) {
+                chooser = chooser.set_parent(&owner);
+            }
             if let Some(d) = &downloads {
                 chooser = chooser.set_directory(d);
             }
@@ -1195,6 +1265,91 @@ fn file_uri(path: &str) -> String {
         }
     }
     out
+}
+
+/// The viewer owns the drop target; the helper must not show its own box.
+#[tauri::command]
+pub fn remote_receive_enable(app: AppHandle, session: u64) -> Result<bool, String> {
+    if let Some(sent) = app.state::<Viewers>().with(session, |o| o.sent.clone())? {
+        let dir = sent.join(".kagaz");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("toolbar-drop.txt"), b"1\n").map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// One toolbar gesture at a time per session. The helper keeps its file
+/// paths privately on Windows; only a count and this nonce come here.
+static RECEIVES: Mutex<Vec<(u64, std::path::PathBuf, String)>> = Mutex::new(Vec::new());
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn receive_take(session: u64, id: &str) -> Option<std::path::PathBuf> {
+    let mut list = RECEIVES.lock().unwrap_or_else(|e| e.into_inner());
+    let at = list.iter().position(|(s, _, i)| *s == session && i == id)?;
+    Some(list.remove(at).1)
+}
+
+/// At the toolbar, ask the Windows helper for this drag's file list. It
+/// briefly probes the drag and then gets out of its way; no copy yet.
+#[tauri::command]
+pub async fn remote_receive_begin(app: AppHandle, session: u64) -> Result<Option<String>, String> {
+    blocking(move || {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use kagaz_core::remote::rdp::{answer, cancel, helper_alive, receive_probe};
+            use tauri::Emitter;
+            let (sent, window) = app.state::<Viewers>().with(session, |o| (o.sent.clone(), o.window.clone()))?;
+            let Some(sent) = sent.filter(|s| helper_alive(s)) else { return Ok(None) };
+            if !sent.join(".kagaz").join("toolbar-ready.txt").is_file() {
+                return Err("The Windows helper needs restarting to receive files in the toolbar.".into());
+            }
+            let id = receive_probe(&sent)?;
+            {
+                let mut list = RECEIVES.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, dir, old) in list.iter().filter(|(s, _, _)| *s == session) { cancel(dir, old); }
+                list.retain(|(s, _, _)| *s != session);
+                list.push((session, sent.clone(), id.clone()));
+            }
+            let probe = id.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_secs(4);
+                loop {
+                    if !RECEIVES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(s, _, i)| *s == session && i == &probe) { return; }
+                    if let Some(count) = answer(&sent, "caught", &probe) {
+                        let _ = app.emit_to(&window, "remote-receive-ready", serde_json::json!({ "session": session, "id": probe, "count": count.max(0) }));
+                        return;
+                    }
+                    if answer(&sent, "done", &probe).is_some() || std::time::Instant::now() >= until {
+                        if receive_take(session, &probe).is_some() { cancel(&sent, &probe); }
+                        let _ = app.emit_to(&window, "remote-receive-ready", serde_json::json!({ "session": session, "id": probe, "count": 0 }));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            });
+            Ok(Some(id))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        { let _ = (app, session); Ok(None) }
+    }).await
+}
+
+/// Only a release on the toolbar commits the copy. Leaving it or
+/// cancelling the gesture discards the helper's prepared list.
+#[tauri::command]
+pub fn remote_receive_end(session: u64, id: String, keep: bool) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(sent) = receive_take(session, &id) {
+        if keep {
+            std::fs::write(sent.join(".kagaz").join(format!("keep-{id}.txt")), b"1\n").map_err(|e| e.to_string())?;
+        } else {
+            kagaz_core::remote::rdp::cancel(&sent, &id);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (session, id, keep);
+    Ok(())
 }
 
 /// Whether Kagaz's helper runs on the computer (for files from it: its
@@ -1366,7 +1521,8 @@ pub async fn remote_drag_end(app: AppHandle, session: u64, id: String, pressed: 
 /// ran before, and in doing so set itself back to the first letters,
 /// losing those typed meanwhile ("power" and the line's end, on a real
 /// computer). The line goes on its clipboard for the paste; this
-/// computer's clipboard is offered there again after.
+/// computer's clipboard is offered there again after. Focus and pointer
+/// events cannot replace the temporary clipboard during this handoff.
 ///
 /// Not run by Kagaz: what has the focus there cannot be seen from here,
 /// and the Run box can take a second or more to come (the Windows key
@@ -1377,8 +1533,8 @@ pub async fn remote_drag_end(app: AppHandle, session: u64, id: String, pressed: 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_there(app: &AppHandle, window: &str, input: &kagaz_core::remote::InputSender, numbers: &Numbers, line: &str) -> Result<(), String> {
     use tauri::Emitter;
+    let clipboard = input.hold_clipboard(line)?;
     input.send(Input::ShowSent);
-    input.send(Input::Clipboard(line.to_string()));
     std::thread::sleep(Duration::from_millis(300));
     let key = |key: &str, code: &str, down: bool| Input::Key { key: key.into(), code: code.into(), down };
     // Windows + R: the Run box.
@@ -1414,10 +1570,14 @@ fn run_there(app: &AppHandle, window: &str, input: &kagaz_core::remote::InputSen
     input.send(key("v", "KeyV", true));
     input.send(key("v", "KeyV", false));
     input.send(key("Control", "ControlLeft", false));
+    if !clipboard.wait_read(Duration::from_secs(8)) {
+        return Err("Windows did not receive the helper command. Close the Run box and try again.".into());
+    }
     let _ = app.emit_to(window, "remote-run-box", ());
     // This computer's clipboard there again, in the line's place, once
     // the paste has had it.
     std::thread::sleep(Duration::from_millis(1500));
+    drop(clipboard);
     let again = match clipboard_now(app) {
         Copied { png: Some(png), text } => Some(Input::ClipboardPicture { png, text }),
         Copied { text: Some(text), .. } => Some(Input::Clipboard(text)),
@@ -1908,6 +2068,16 @@ pub fn remote_disconnect(viewers: tauri::State<'_, Viewers>, session: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_transfers_report_start_success_and_failure_without_accepting_paths() {
+        assert_eq!(incoming_marker("receiving-638991234567890000.txt"), Some((Incoming::Started, "638991234567890000")));
+        assert_eq!(incoming_marker("in-638991234567890000.txt"), Some((Incoming::Ready, "638991234567890000")));
+        assert_eq!(incoming_marker("receive-error-638991234567890000.txt"), Some((Incoming::Failed, "638991234567890000")));
+        for name in ["in-.txt", "in-../other.txt", "in-12/34.txt", "in-123.part", "helper-alive.txt", "receive-error-x.txt"] {
+            assert_eq!(incoming_marker(name), None);
+        }
+    }
 
     /// The pipe: the page with its address gets the WebSocket's answer
     /// and each message whole and in order; anyone without the key gets

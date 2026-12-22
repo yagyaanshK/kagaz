@@ -4,6 +4,8 @@
 //           &name=Study laptop&desk=windows|ubuntu     (a session window: whose, and what its screen looks like)
 //           &ask=close|again|quit                      (a question on top)
 //           &ring=1                                    (a call at the door, in a session window)
+//           &drop=1|ready                              (the toolbar's translucent/ready drop notch)
+//           &notice=helper|received                    (a session message in the same place)
 (() => {
   const q = new URLSearchParams(location.search);
   const root = document.documentElement;
@@ -60,9 +62,37 @@
     }
     const view = el("div", "rc-viewer");
     const stage = el("div", "rc-stage");
+    stage.tabIndex = 0;
     const desk = el("div", "desk " + (q.get("desk") || "windows"));
     desk.append(el("div", "desk-top"), el("div", "desk-win one"), el("div", "desk-win two"), el("div", "desk-bar"));
+    if (q.get("drop")) {
+      const bar = $("bar");
+      const notch = el("div", "rc-receive-notch" + (q.get("drop") === "ready" ? " over ready" : ""));
+      const target = el("div", "rc-receive-target", "Drop files here");
+      target.setAttribute("role", "status");
+      notch.append(target);
+      stage.append(notch);
+      stage.classList.add("rc-receive-active");
+      const place = () => {
+        const b = KagazReceive.notchBounds(bar.getBoundingClientRect(), stage.getBoundingClientRect(), desk.getBoundingClientRect());
+        if (!b) return;
+        notch.style.left = `${b.left}px`;
+        notch.style.width = `${b.width}px`;
+        notch.style.height = `${b.height}px`;
+        target.style.height = `${b.targetHeight}px`;
+      };
+      requestAnimationFrame(place);
+      window.addEventListener("resize", place);
+    }
     stage.append(desk);
+    if (q.get("notice")) {
+      const text = q.get("notice") === "helper"
+        ? `On ${name}, press Enter in the Run box to start the helper.`
+        : q.get("notice") === "short" ? "Files received." : `A file from ${name} saved in Downloads. Click to open the folder.`;
+      const notice = el("p", "rc-toast hidden");
+      stage.append(notice);
+      KagazNotice.create(notice).show(text, 0, q.get("notice") === "received" ? () => {} : null);
+    }
     view.append(stage);
     $("remote").append(view);
     if (q.get("ring")) {

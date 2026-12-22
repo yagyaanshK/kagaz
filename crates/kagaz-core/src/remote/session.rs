@@ -6,7 +6,7 @@ use super::screen::Screen;
 use super::{Device, Identity, Settings, Speaks, Way};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Which mouse buttons are held, as bits.
@@ -64,6 +64,8 @@ pub enum Input {
     /// The viewer is this size now, in pixels: a device that can redraws
     /// its screen to fit.
     Resize { width: u16, height: u16 },
+    /// Ask the device for a fresh picture without closing the session.
+    Refresh,
     /// The viewer has shown what it last took from the screen (see
     /// [`super::Screen::shown`]): a session holding the device back for it
     /// may let it go on.
@@ -75,21 +77,94 @@ pub enum Input {
 #[derive(Clone)]
 pub struct InputSender {
     tx: mpsc::Sender<Input>,
+    clipboard: Arc<(Mutex<ClipboardUse>, Condvar)>,
     /// Rouses a session that waits on its connection, not on this.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+#[derive(Default)]
+struct ClipboardUse {
+    text: Option<String>,
+    read: bool,
+}
+
+/// Keeps a temporary command on the session's clipboard while it is pasted.
+/// Focus and pointer events can otherwise offer the local clipboard over it.
+pub struct ClipboardGuard {
+    input: InputSender,
+}
+
+impl ClipboardGuard {
+    /// Whether the remote clipboard has requested and been sent the text.
+    /// This confirms the handoff, not that a program there ran the command.
+    pub fn wait_read(&self, within: Duration) -> bool {
+        let (lock, changed) = &*self.input.clipboard;
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = changed.wait_timeout_while(state, within, |s| !s.read)
+            .unwrap_or_else(|e| e.into_inner());
+        state.read
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let (lock, _) = &*self.input.clipboard;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = ClipboardUse::default();
+    }
+}
+
 impl InputSender {
     pub(crate) fn new(tx: mpsc::Sender<Input>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> InputSender {
-        InputSender { tx, wake }
+        InputSender { tx, wake, clipboard: Arc::default() }
+    }
+
+    /// Offers command text even on a retry of the same command. Until the
+    /// guard goes, clipboard sync from any clone of this sender is paused.
+    pub fn hold_clipboard(&self, text: &str) -> Result<ClipboardGuard, &'static str> {
+        let (lock, _) = &*self.clipboard;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.text.is_some() {
+            return Err("Another command is being pasted on this device. Try again in a moment.");
+        }
+        self.tx.send(Input::ClipboardAsked(text.into())).map_err(|_| "This session has ended.")?;
+        state.text = Some(text.into());
+        state.read = false;
+        drop(state);
+        self.wake();
+        Ok(ClipboardGuard { input: self.clone() })
+    }
+
+    pub(crate) fn clipboard_held(&self) -> bool {
+        self.clipboard.0.lock().unwrap_or_else(|e| e.into_inner()).text.is_some()
+    }
+
+    pub(crate) fn clipboard_read(&self, text: &str) {
+        let (lock, changed) = &*self.clipboard;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.text.as_deref() == Some(text) {
+            state.read = true;
+            changed.notify_all();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
+        }
     }
 
     /// Hand something on to the device; quietly nothing once it has ended.
     pub fn send(&self, input: Input) {
-        let _ = self.tx.send(input);
-        if let Some(wake) = &self.wake {
-            wake();
+        // Keep the check and enqueue together: a focus sync already in
+        // flight must not be queued after the temporary command.
+        let clipboard = matches!(input, Input::Clipboard(_) | Input::ClipboardAsked(_) | Input::ClipboardPicture { .. } | Input::Files(_));
+        let state = clipboard.then(|| self.clipboard.0.lock().unwrap_or_else(|e| e.into_inner()));
+        if state.as_ref().is_some_and(|s| s.text.is_some()) {
+            return;
         }
+        let _ = self.tx.send(input);
+        drop(state);
+        self.wake();
     }
 }
 
@@ -201,6 +276,8 @@ pub struct Info {
     pub resizes: bool,
     /// Sharper or smoother can be chosen here (else the device decides).
     pub picture_setting: bool,
+    /// The device supports requesting a fresh picture in this session.
+    pub refresh: bool,
     /// Who the device's certificate says it is, where the session has one:
     /// to remember, and to compare the next time.
     #[serde(skip)]
@@ -392,6 +469,38 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_keeps_the_clipboard_across_focus_sync_and_releases_on_failure() {
+        let (tx, rx) = mpsc::channel();
+        let input = InputSender::new(tx, None);
+        let focus = input.clone();
+        let command = input.hold_clipboard("synthetic helper command").unwrap();
+        assert_eq!(rx.recv().unwrap(), Input::ClipboardAsked("synthetic helper command".into()));
+        focus.send(Input::Clipboard("unrelated local text".into()));
+        focus.send(Input::ClipboardAsked("explicit paste".into()));
+        focus.send(Input::ClipboardPicture { png: vec![1], text: None });
+        focus.send(Input::Files(Vec::new()));
+        assert!(rx.try_recv().is_err());
+        // Other input still goes through, and overlapping commands fail
+        // instead of replacing the one already prepared.
+        focus.send(Input::Shown);
+        assert_eq!(rx.recv().unwrap(), Input::Shown);
+        assert!(focus.hold_clipboard("another command").is_err());
+        input.clipboard_read("wrong text");
+        assert!(!command.wait_read(Duration::from_millis(1)));
+        input.clipboard_read("synthetic helper command");
+        assert!(command.wait_read(Duration::ZERO));
+        drop(command);
+        focus.send(Input::Clipboard("unrelated local text".into()));
+        assert_eq!(rx.recv().unwrap(), Input::Clipboard("unrelated local text".into()));
+        // An early return drops the guard too, and a retry is forced.
+        let retry = input.hold_clipboard("synthetic helper command").unwrap();
+        assert!(!retry.wait_read(Duration::ZERO));
+        assert_eq!(rx.recv().unwrap(), Input::ClipboardAsked("synthetic helper command".into()));
+        drop(retry);
+        assert!(!input.clipboard_held());
+    }
 
     #[test]
     fn left_stays_left() {

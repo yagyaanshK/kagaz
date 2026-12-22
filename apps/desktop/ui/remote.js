@@ -13,11 +13,24 @@ const KagazRemote = (() => {
   let near = null; // { network, tailscale, peers }, the last look around
   let checking = false;
   let looking = false;
+  let lookError = "";
   let lastLook = 0;
   let openId = null; // the device whose page is open
   let viewId = null; // the device whose screen is shown
   let canRemember = false; // this system has a password store Kagaz can use
   let canRdp = false; // this build opens Remote Desktop sessions
+  const tailscaleReader = KagazTailscaleReader.create({
+    root: $("remote-tailscale-reader"), android: window.__KAGAZ_OS__ === 'android', invoke,
+    confirm: (...args) => KagazAsk.confirm(...args),
+    add: peer => addHost(peer.address, peer.name), saved: () => data.devices,
+  });
+  window.addEventListener('focus', () => {
+    if (typeof currentView !== 'undefined' && currentView === 'remote') tailscaleReader.check();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && typeof currentView !== 'undefined' && currentView === 'remote') tailscaleReader.check();
+  });
+  window.addEventListener('beforeunload', () => tailscaleReader.dispose());
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -268,6 +281,11 @@ const KagazRemote = (() => {
       note.textContent = "Nothing else that shows its screen on this network"
         + (near.tailscale === "on" ? " or in your Tailscale." : near.tailscale === "off" ? "; Tailscale is turned off on this device." : ".");
     }
+    if (!looking && near?.tailscale === 'unavailable') {
+      note.textContent += window.__KAGAZ_OS__ === 'android'
+        ? ' Use the Tailscale reader below to list devices from the signed-in phone app, or add a device by its Tailscale name or address.'
+        : ' Add a device using its Tailscale name or address; automatic Tailscale inventory is unavailable on this device.';
+    }
     if (openId) renderDevice();
   }
 
@@ -293,17 +311,22 @@ const KagazRemote = (() => {
   async function look() {
     if (looking) return;
     looking = true;
+    if (lookError) $("remote-note").textContent = "";
+    lookError = "";
     $("remote-rescan").disabled = true;
     renderList();
+    renderAddNearby();
     try {
       near = await invoke("remote_nearby");
       lastLook = Date.now();
     } catch (e) {
+      lookError = String(e);
       $("remote-note").textContent = "Could not look around: " + e;
     }
     looking = false;
     $("remote-rescan").disabled = false;
     renderList();
+    renderAddNearby();
   }
 
   function rescan() {
@@ -383,20 +406,33 @@ const KagazRemote = (() => {
     $("remote-add-host").value = host || "";
     $("remote-add-name").value = name || "";
     $("remote-add-speaks").value = "";
-    const net = near ? near.network : [];
-    const peers = near ? near.peers : [];
-    $("remote-add-network").replaceChildren(...net.map((n) =>
-      foundRow(n.way.speaks === "vnc" ? "mobile" : "computer", n.name || `A ${n.words} device`, `${n.name ? n.words + " · " : ""}${n.address}`, false, () => addHost(n.address))));
-    $("remote-add-network-note").textContent = looking ? "Looking…" : net.length ? "" : "Nothing that shows its screen was found on this network.";
-    $("remote-add-peers").replaceChildren(...peers.map((p) =>
-      foundRow(peerIcon(p.os), p.name, `${SYSTEM[p.os] || p.os || "Device"} · ${p.online ? "online" : "offline"}`, !p.online, () => addHost(p.address, p.name))));
-    $("remote-add-peers-note").textContent = !near ? "" : near.tailscale === "none" ? "Tailscale is not on this device."
-      : near.tailscale === "off" ? "Tailscale is turned off on this device."
-        : peers.length ? "Read from Tailscale on this device. Nothing is changed there." : "Every device in your Tailscale is already added.";
+    renderAddNearby();
     if (viewIs("add")) return;
     showView("add");
     KagazNav.push("remote-add", () => showView("list"));
     if (host) $("remote-add-host").focus();
+  }
+
+  // Refresh discovery without resetting the address, name, protocol or
+  // form feedback the person is currently entering.
+  function renderAddNearby() {
+    $("remote-add-reload").disabled = looking;
+    $("remote-add-reload-label").textContent = looking ? "Reloading…" : "Reload";
+    $("remote-add-network").setAttribute("aria-busy", String(looking));
+    $("remote-add-peers").setAttribute("aria-busy", String(looking));
+    const net = near ? near.network : [];
+    const peers = near ? near.peers : [];
+    $("remote-add-network").replaceChildren(...net.map((n) =>
+      foundRow(n.way.speaks === "vnc" ? "mobile" : "computer", n.name || `A ${n.words} device`, `${n.name ? n.words + " · " : ""}${n.address}`, false, () => addHost(n.address))));
+    $("remote-add-network-note").textContent = looking ? "Looking on this network…" : lookError ? "Could not reload devices: " + lookError + (near ? ". Previous results are shown." : "") : net.length ? "" : "Nothing that shows its screen was found on this network.";
+    $("remote-add-peers").replaceChildren(...peers.map((p) =>
+      foundRow(peerIcon(p.os), p.name, `${SYSTEM[p.os] || p.os || "Device"} · ${p.online ? "online" : "offline"}`, !p.online, () => addHost(p.address, p.name))));
+    $("remote-add-peers-note").textContent = looking ? "Refreshing Tailscale devices…" : !near ? "" : near.tailscale === "none" ? "Tailscale is not on this device."
+      : near.tailscale === "unavailable" ? (window.__KAGAZ_OS__ === 'android'
+        ? 'Use the Tailscale reader on the Computers & phones page, or enter a Tailscale name or address below. Keep Tailscale connected for Kagaz.'
+        : 'Automatic Tailscale inventory is unavailable on this device. Enter a Tailscale name or address below.')
+      : near.tailscale === "off" ? "Tailscale is turned off on this device."
+        : peers.length ? "Read from Tailscale on this device. Nothing is changed there." : "Every device in your Tailscale is already added.";
   }
   function closeAdd() {
     if (viewIs("add")) {
@@ -513,6 +549,11 @@ const KagazRemote = (() => {
 
     const soon = el("p", "muted small", canConnect(d) ? "" : whyNot(d));
     soon.classList.toggle("hidden", canConnect(d));
+    const connection = overRdp(d) && !d.paired ? KagazRdpModes.create(d, async (mode, port) => {
+      data = await invoke('remote_rdp_mode', { id: d.id, mode, port });
+      renderList(); check(d.id);
+      return data.devices.find(x => x.id === d.id);
+    }) : el('div', '', 'hidden');
 
     // How its screen is shown and driven, and its sign-in: drawn as in a
     // session's own window (remote-settings.js). What is saved is read
@@ -582,7 +623,7 @@ const KagazRemote = (() => {
     note.setAttribute("role", "status");
     // Keep what is being typed when a check finishes under the person.
     const typing = document.activeElement && document.activeElement.id === "remote-user" ? document.activeElement.value : null;
-    box.replaceChildren(head, soon, note, paths, screen, mouse, keys, files, signIn, about, forget);
+    box.replaceChildren(head, soon, note, connection, paths, screen, mouse, keys, files, signIn, about, forget);
     if (typing !== null) {
       const again = $("remote-user");
       again.value = typing;
@@ -590,9 +631,8 @@ const KagazRemote = (() => {
     }
   }
   const wayWords = (w) => {
-    const name = { rdp: "Remote Desktop", vnc: "VNC", ssh: "SSH" }[w.speaks] || w.speaks;
-    const usual = { rdp: 3389, vnc: 5900, ssh: 22 }[w.speaks];
-    return w.port === usual ? name : `${name} on port ${w.port}`;
+    const name = { rdp: "RDP", vnc: "VNC", ssh: "SSH" }[w.speaks] || w.speaks;
+    return `${name} · port ${w.port}`;
   };
 
   // ---------- this kind's own settings ----------
@@ -672,6 +712,7 @@ const KagazRemote = (() => {
 
   // ---------- the page ----------
   async function show() {
+    tailscaleReader.check();
     invoke("remote_abilities").then((can) => {
       const changed = canRdp !== !!can.rdp;
       canRemember = !!can.remember;
@@ -811,6 +852,7 @@ const KagazRemote = (() => {
   $("remote-pair-no").addEventListener("click", () => pairFinish(false));
 
   $("remote-rescan").addEventListener("click", rescan);
+  $("remote-add-reload").addEventListener("click", look);
   $("remote-add").addEventListener("click", () => openAdd());
   $("remote-empty-add").addEventListener("click", () => openAdd());
   $("remote-add-form").addEventListener("submit", (ev) => {

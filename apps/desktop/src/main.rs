@@ -367,6 +367,20 @@ fn rings_shown(app: AppHandle) -> Result<Option<bool>, String> {
     }
 }
 
+/// Android's doorbell alert checklist; permission changes are user initiated.
+#[tauri::command]
+fn doorbell_alerts(app: AppHandle, action: String) -> Result<Option<serde_json::Value>, String> {
+    #[cfg(target_os = "android")]
+    {
+        mobile::doorbell_alerts(&app, action).map(Some)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, action);
+        Ok(None)
+    }
+}
+
 /// On a phone: open the system page where that switch is.
 #[tauri::command]
 fn ring_dnd_settings(app: AppHandle) -> Result<(), String> {
@@ -1990,7 +2004,7 @@ fn follow_dark_style() {
 pub fn run() {
     #[cfg(target_os = "linux")]
     own_app_scope();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Closing a window that shows a session ends it; closing the
         // main one with sessions in windows of their own ends them all,
         // or leaves them (remote_windows.rs): the person is asked.
@@ -2013,8 +2027,10 @@ pub fn run() {
         .manage(xiaomi::XiaomiState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(phone_plugin())
-        .plugin(os_plugin())
-        .plugin(tvs::init())
+        .plugin(os_plugin());
+    #[cfg(any(windows, target_os = "macos"))]
+    let builder = builder.plugin(tvs::shortcuts());
+    builder.plugin(tvs::init())
         .setup(|app| {
             #[cfg(target_os = "linux")]
             follow_dark_style();
@@ -2066,6 +2082,7 @@ pub fn run() {
             phone_call_mic,
             ring_in_dnd,
             rings_shown,
+            doorbell_alerts,
             ring_dnd_settings,
             camera_talk_stop,
             media::camera_record_start,
@@ -2154,6 +2171,7 @@ pub fn run() {
             remote::remote_saved,
             remote::remote_check,
             remote::remote_nearby,
+            remote::remote_tailscale_reader,
             remote::remote_describe,
             remote::remote_add,
             remote::remote_rename,
@@ -2162,10 +2180,12 @@ pub fn run() {
             remote::remote_path_remove,
             remote::remote_settings,
             remote::remote_remember,
+            remote::remote_rdp_mode,
             remote::remote_abilities,
             remote_view::remote_connect,
             remote_view::remote_input,
             remote_view::remote_painted,
+            remote_view::remote_refresh,
             remote_view::remote_video_off,
             remote_view::remote_numbers,
             remote_view::remote_clipboard_push,
@@ -2180,6 +2200,9 @@ pub fn run() {
             remote_view::remote_drag_end,
             remote_view::remote_helper_running,
             remote_view::remote_helper_start,
+            remote_view::remote_receive_enable,
+            remote_view::remote_receive_begin,
+            remote_view::remote_receive_end,
             remote_view::remote_fetch_their_files,
             remote_view::remote_drag_out,
             remote_view::remote_close_window,
@@ -2271,7 +2294,26 @@ pub fn run() {
             onetouch::onetouch_recording_media
         ])
         .build(tauri::generate_context!())
-        .expect("error while building the Kagaz window")
+        .unwrap_or_else(|error| {
+            // A release Windows app has no console: a startup panic used
+            // to look like nothing happened. Show the actual error locally
+            // before exiting; do not write or upload a diagnostic log.
+            #[cfg(windows)]
+            {
+                use windows::core::{w, PCWSTR};
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+                let text = format!(
+                    "Kagaz could not start.\n\n{error}\n\nIf the error mentions WebView2, install or repair Microsoft Edge WebView2 Runtime, then try again."
+                );
+                let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Kagaz could not start"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+                }
+                std::process::exit(1);
+            }
+            #[cfg(not(windows))]
+            panic!("error while building the Kagaz window: {error}");
+        })
         .run(|app, event| {
             // Android: the window was closed; keep the doorbell line.
             #[cfg(target_os = "android")]

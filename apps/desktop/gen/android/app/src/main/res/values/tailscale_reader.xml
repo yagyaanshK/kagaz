@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tailscale_reader_label">Kagaz experimental Tailscale reader</string>
+    <string name="tailscale_reader_description">Only when you request a refresh in Kagaz, reads device names and addresses from Tailscale’s device list and scrolls that list. Briefly opens Tailscale, then returns to Kagaz. Does not read other apps, sign-in screens, passwords or screenshots. Does not change Tailscale settings. Access can be turned off here at any time.</string>
+</resources>

@@ -530,6 +530,10 @@ fn write_loop(rx: mpsc::Receiver<Input>, link: &Link, settings: &Settings) {
                 })),
                 Input::ShowSent | Input::TheirFiles { .. } => {}
                 Input::Picture(p) => picture = *p,
+                Input::Refresh => {
+                    let (width, height) = link.screen.size();
+                    out.extend_from_slice(&update_request(false, Rect::new(0, 0, width, height)));
+                }
                 Input::SwappedButtons(now) => swapped = *now,
                 // A VNC server's screen is the size it is, and it sends
                 // no sound.
@@ -649,6 +653,7 @@ pub fn open(addr: SocketAddr, sign_in: &SignIn, settings: &Settings, timeout: Du
             monitors: false,
             resizes: false,
             picture_setting: true,
+            refresh: true,
             identity: None,
         },
         screen,

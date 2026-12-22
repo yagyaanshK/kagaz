@@ -17,11 +17,18 @@
 #                            drive, and out-<id>.txt says they are there;
 #                            nothing caught, done-<id>.txt says 0
 #   cancel-<id>.txt  stop holding that drag (or catching)
+#   toolbar-ask-<id>.txt  "receive": probe a Windows drag at the toolbar,
+#                    keep the paths privately here, say caught-<id>.txt;
+#   keep-<id>.txt     the person released on Kagaz's toolbar: copy them
+#                    through the incoming-files path. Cancel copies none.
 #
 # The other way, files from here to Kagaz: while something is dragged
-# here (the left button held and moved), a strip at the side of the
-# screen takes files dropped on it; Windows copies them to the drive's
-# in-<id> folder and in-<id>.txt says they are all there. name.txt holds
+# here (the left button held and moved), a compatible viewer may show its
+# own toolbar target; otherwise the side strip takes the drop.
+# Windows copies them to the drive's
+# in-<id> folder: receiving-<id>.txt says it started, in-<id>.txt says
+# they are all there, receive-error-<id>.txt reports a failed copy.
+# name.txt holds
 # the name of Kagaz's computer, for the strip to say.
 #
 # and it answers ready-<id>.txt (the drag is held) and done-<id>.txt (how
@@ -207,32 +214,63 @@ public static class Kagaz {
     return new int[] { c.X, c.Y };
   }
 
-  // The drop zone: a strip at the side of the screen the pointer is on,
-  // shown while something is dragged, taking files dropped on it.
+  // Fallback for viewers without a toolbar target. Kagaz's own viewer
+  // disables this visible box and receives on its own toolbar instead.
   public class Zone : Form {
-    static readonly Color Dark = Color.FromArgb(32, 33, 36);
-    static readonly Color Green = Color.FromArgb(46, 125, 80);
+    Color bar = Color.FromArgb(47, 111, 78);
+    Color hover = Color.FromArgb(42, 100, 70);
+    Color ink = Color.White;
     readonly string words;
+    string status;
     string[] dropped;
+    bool dragInside;
+    DateTime hideAfter;
+    // Counts only: diagnosing a missing drop never records file names.
+    public int EnterCount, LeaveCount, DropCount;
+    public string DropError;
     public Zone(string to) {
-      words = "Drop files here\nto send them to\n" + to;
+      words = "Drop files here\nto save them on\n" + to;
       FormBorderStyle = FormBorderStyle.None;
       ShowInTaskbar = false;
       TopMost = true;
       StartPosition = FormStartPosition.Manual;
       AllowDrop = true;
-      BackColor = Dark;
-      ForeColor = Color.White;
-      Opacity = 0.94;
+      BackColor = bar;
+      ForeColor = ink;
+      Opacity = 1;
       DragEnter += (s, e) => {
+        EnterCount++;
+        status = null;
+        ForeColor = ink;
         bool files = e.Data.GetDataPresent(DataFormats.FileDrop);
+        dragInside = files;
         e.Effect = files ? DragDropEffects.Copy : DragDropEffects.None;
-        if (files) { BackColor = Green; Invalidate(); }
+        if (files) { BackColor = hover; Invalidate(); }
       };
-      DragLeave += (s, e) => { BackColor = Dark; Invalidate(); };
+      DragOver += (s, e) => {
+        dragInside = e.Data.GetDataPresent(DataFormats.FileDrop);
+        e.Effect = dragInside ? DragDropEffects.Copy : DragDropEffects.None;
+      };
+      DragLeave += (s, e) => {
+        LeaveCount++;
+        dragInside = false;
+        hideAfter = DateTime.UtcNow.AddSeconds(1);
+        BackColor = bar;
+        Invalidate();
+      };
       DragDrop += (s, e) => {
-        dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
-        BackColor = Dark;
+        DropCount++;
+        dragInside = false;
+        hideAfter = DateTime.UtcNow.AddSeconds(1);
+        status = "Preparing files...";
+        Invalidate();
+        Update();
+        try {
+          dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
+          if (dropped == null || dropped.Length == 0) DropError = "Windows did not supply any files. Drag files from File Explorer and try again.";
+          e.Effect = dropped != null && dropped.Length > 0 ? DragDropEffects.Copy : DragDropEffects.None;
+        } catch (Exception ex) { DropError = ex.Message; e.Effect = DragDropEffects.None; }
+        BackColor = bar;
         Invalidate();
       };
     }
@@ -249,11 +287,12 @@ public static class Kagaz {
       using (var f = new Font("Segoe UI", 11f))
       using (var b = new SolidBrush(ForeColor)) {
         var at = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        e.Graphics.DrawString(words, f, b, ClientRectangle, at);
+        e.Graphics.DrawString(status ?? words, f, b, ClientRectangle, at);
       }
     }
-    // At the right side of the screen the pointer is on, halfway down.
+    // Compatibility target for other viewers, on the pointer's screen.
     public void Come() {
+      hideAfter = DateTime.UtcNow.AddSeconds(1);
       if (Visible) return;
       Spot c;
       GetCursorPos(out c);
@@ -262,10 +301,29 @@ public static class Kagaz {
       if (k <= 0) k = 1;
       Size = new Size((int)(200 * k), (int)(130 * k));
       Location = new Point(area.Right - Width - (int)(12 * k), area.Top + (area.Height - Height) / 2);
-      BackColor = Dark;
+      BackColor = bar;
+      ForeColor = ink;
       Show();
     }
-    public void Go() { if (Visible) Hide(); }
+    public void Go() {
+      // Mouse release is observed independently of OLE's Drop callback.
+      // Hiding here first revokes its target and loses the drop entirely.
+      // Let OLE finish, and let PowerShell take the accepted files first.
+      var now = DateTime.UtcNow;
+      if (dropped != null || DropError != null || now < hideAfter) return;
+      if (dragInside && now < hideAfter.AddSeconds(4)) return;
+      // A cancelled drag whose Leave was lost must eventually go too.
+      dragInside = false;
+      if (Visible) Hide();
+    }
+    public void Report(string text, bool failed) {
+      Come();
+      status = text;
+      BackColor = failed ? Color.FromArgb(150, 40, 40) : bar;
+      ForeColor = failed ? Color.White : ink;
+      Invalidate();
+      Update();
+    }
     public string[] Take() { var d = dropped; dropped = null; return d; }
   }
 
@@ -275,7 +333,8 @@ public static class Kagaz {
   public class Net : Form {
     public string[] Caught;
     public string[] Dropped;
-    public Net() {
+    public Net() : this(160) {}
+    public Net(int size) {
       FormBorderStyle = FormBorderStyle.None;
       ShowInTaskbar = false;
       TopMost = true;
@@ -285,8 +344,8 @@ public static class Kagaz {
       AllowDrop = true;
       Spot c;
       GetCursorPos(out c);
-      Size = new Size(160, 160);
-      Location = new Point(c.X - 80, c.Y - 80);
+      Size = new Size(size, size);
+      Location = new Point(c.X - size / 2, c.Y - size / 2);
       DragEnter += (s, e) => {
         var files = e.Data.GetData(DataFormats.FileDrop) as string[];
         if (files != null && files.Length > 0) { Caught = files; e.Effect = DragDropEffects.Copy; }
@@ -312,7 +371,7 @@ $shell = New-Object -ComObject Shell.Application
 function Test-Folder($path) { $path -and [System.IO.Path]::IsPathRooted($path) -and (Test-Path -LiteralPath $path -PathType Container) }
 # An answer: a number, which Kagaz reads once it is whole.
 function Write-Answer($name, $value) {
-  Set-Content -LiteralPath (Join-Path $dir $name) -Value $value
+  [System.IO.File]::WriteAllText((Join-Path $dir $name), ([string]$value))
 }
 
 # Where a batch let go at `$At` ("x,y") goes, as Windows does with a
@@ -402,17 +461,22 @@ function Save-Batch($src, $items, $At) {
 
 # Files dropped on the zone: copied to the drive by Windows (its own
 # progress), then said to be there.
-function Send-Dropped($paths) {
-  $id = [DateTime]::UtcNow.Ticks
-  Copy-Out $paths (Join-Path $dir "in-$id")
-  Write-Answer "in-$id.txt" $paths.Count
+function Send-Dropped($paths, $id = ([DateTime]::UtcNow.Ticks)) {
+  try {
+    Write-Answer "receiving-$id.txt" $paths.Count
+    Copy-Out $paths (Join-Path $dir "in-$id")
+    Write-Answer "in-$id.txt" $paths.Count
+  } catch {
+    try { Write-Answer "receive-error-$id.txt" $_.Exception.Message } catch {}
+    throw
+  }
 }
 
 # Files copied by Windows into a folder of the drive, then said to be there.
 function Copy-Out($paths, $to) {
   New-Item -ItemType Directory -Path $to -Force | Out-Null
   $ui = [Microsoft.VisualBasic.FileIO.UIOption]::AllDialogs
-  $no = [Microsoft.VisualBasic.FileIO.UICancelOption]::DoNothing
+  $no = [Microsoft.VisualBasic.FileIO.UICancelOption]::ThrowException
   foreach ($p in $paths) {
     $name = Split-Path -Leaf $p
     if (Test-Path -LiteralPath $p -PathType Container) {
@@ -427,25 +491,48 @@ $here = 'Kagaz'
 try { $here = (Get-Content -LiteralPath (Join-Path $dir 'name.txt') -TotalCount 1).Trim() } catch {}
 # A drag being caught (see "catch"): its id, its window, until when.
 $catching = $null
+$receiving = $null
 $zone = New-Object 'Kagaz+Zone' -ArgumentList $here
+$toolbarDrop = Test-Path -LiteralPath (Join-Path $dir 'toolbar-drop.txt')
 $pressed = $null
 $beat = [DateTime]::MinValue
 $looked = [DateTime]::MinValue
+$noticeUntil = [DateTime]::MinValue
+$zoneState = ''
 while ($true) {
   # The zone's window and drops are Windows messages: taken here.
   [System.Windows.Forms.Application]::DoEvents()
+  $state = "$($zone.EnterCount),$($zone.LeaveCount),$($zone.DropCount)"
+  if ($state -ne $zoneState) {
+    try { Write-Answer 'zone-events.txt' $state; $zoneState = $state } catch {}
+  }
   # Something dragged: the left button held a moment and moved.
-  if ([Kagaz]::Held()) {
+  if (-not $toolbarDrop -and [Kagaz]::Held()) {
     $now = [Kagaz]::Pointer()
     if (-not $pressed) { $pressed = @{ At = Get-Date; X = $now[0]; Y = $now[1] } }
     elseif (((Get-Date) - $pressed.At).TotalMilliseconds -gt 300 -and ([Math]::Abs($now[0] - $pressed.X) + [Math]::Abs($now[1] - $pressed.Y)) -gt 24) { $zone.Come() }
   } else {
     $pressed = $null
-    $zone.Go()
+    if ((Get-Date) -ge $noticeUntil) { $zone.Go() }
   }
   $paths = $zone.Take()
   if ($paths) {
-    try { Send-Dropped $paths } catch {}
+    $zone.Report('Sending files...', $false)
+    try {
+      Send-Dropped $paths
+      $zone.Report("Files sent to $here. See Kagaz for their save location.", $false)
+    } catch {
+      $zone.Report('Could not send the files. Try again.', $true)
+      (New-Object -ComObject WScript.Shell).Popup("The files could not be sent: $($_.Exception.Message)", 0, 'Kagaz', 16) | Out-Null
+    }
+    $noticeUntil = (Get-Date).AddSeconds(8)
+  }
+  if ($zone.DropError) {
+    $why = $zone.DropError
+    $zone.DropError = $null
+    $zone.Report($why, $true)
+    $noticeUntil = (Get-Date).AddSeconds(8)
+    try { Write-Answer "receive-error-$([DateTime]::UtcNow.Ticks).txt" $why } catch {}
   }
   # A drag caught as it left Kagaz's window: said once its files are
   # known; let go on, copied to the drive; else, after a while or when
@@ -453,11 +540,25 @@ while ($true) {
   if ($catching) {
     $c = $catching
     try {
-      if ($c.Net.Caught -and -not $c.Told) {
-        Write-Answer "caught-$($c.Id).txt" $c.Net.Caught.Count
-        $c.Told = $true
+      if ($c.Net.Caught -and -not $c.Told -and ($c.Mode -ne 'receive' -or -not (Test-Path -LiteralPath (Join-Path $dir "cancel-$($c.Id).txt")))) {
+        if ($c.Mode -eq 'receive') {
+          # The local toolbar receives the user's release. Keep the file
+          # list here, and remove the probe so Windows' drag can continue.
+          $receiving = @{ Id = $c.Id; Paths = @($c.Net.Caught); Until = (Get-Date).AddMinutes(2) }
+          $c.Net.Close()
+          $catching = $null
+          Write-Answer "caught-$($c.Id).txt" $receiving.Paths.Count
+        } else {
+          Write-Answer "caught-$($c.Id).txt" $c.Net.Caught.Count
+          $c.Told = $true
+        }
       }
-      if ($c.Net.Dropped) {
+      if ($c.Mode -eq 'receive') {
+        if ($catching -and ((Get-Date) -gt $c.Until -or (Test-Path -LiteralPath (Join-Path $dir "cancel-$($c.Id).txt")))) {
+          $c.Net.Close(); $catching = $null
+          Write-Answer "done-$($c.Id).txt" 0
+        }
+      } elseif ($c.Net.Dropped) {
         $paths = $c.Net.Dropped
         $c.Net.Close()
         $catching = $null
@@ -470,11 +571,29 @@ while ($true) {
       }
     } catch { $catching = $null }
   }
+  if ($receiving) {
+    $r = $receiving
+    $cancelled = Join-Path $dir "cancel-$($r.Id).txt"
+    $keep = Join-Path $dir "keep-$($r.Id).txt"
+    if ((Get-Date) -gt $r.Until -or (Test-Path -LiteralPath $cancelled)) {
+      $receiving = $null
+      try { Remove-Item -LiteralPath $cancelled -Force -ErrorAction SilentlyContinue } catch {}
+    } elseif (Test-Path -LiteralPath $keep) {
+      $receiving = $null
+      try {
+        Remove-Item -LiteralPath $keep -Force
+        Send-Dropped $r.Paths $r.Id
+      } catch {
+        # Send-Dropped reports the error to Kagaz's top message strip.
+      }
+    }
+  }
   if (((Get-Date) - $looked).TotalMilliseconds -lt 200) {
     Start-Sleep -Milliseconds 30
     continue
   }
   $looked = Get-Date
+  if (-not $toolbarDrop) { $toolbarDrop = Test-Path -LiteralPath (Join-Path $dir 'toolbar-drop.txt') }
   if (-not (Test-Path -LiteralPath $dir)) {
     # The drive is gone: the session ended, or Kagaz there was closed.
     break
@@ -482,23 +601,25 @@ while ($true) {
   $asks = @()
   try {
     if (((Get-Date) - $beat).TotalSeconds -ge 2) {
+      Write-Answer 'toolbar-ready.txt' 1
       Write-Answer 'helper-alive.txt' $PID
       $beat = Get-Date
     }
-    $asks = @(Get-ChildItem -LiteralPath $dir -Filter 'ask-*.txt' | Sort-Object LastWriteTime)
+    $asks = @(@(Get-ChildItem -LiteralPath $dir -Filter 'ask-*.txt') + @(Get-ChildItem -LiteralPath $dir -Filter 'toolbar-ask-*.txt') | Sort-Object LastWriteTime)
   } catch {}
   foreach ($a in $asks) {
-    $id = $a.BaseName.Substring(4)
+    $id = $a.BaseName -replace '^(toolbar-)?ask-', ''
     $done = 0
     try {
       $lines = @(Get-Content -LiteralPath $a.FullName)
       Remove-Item -LiteralPath $a.FullName -Force
       $what = $lines[0]; $batch = $lines[1]; $at = if ($lines.Count -gt 2) { $lines[2] } else { '' }
-      if ($what -eq 'catch') {
+      if ($what -eq 'catch' -or $what -eq 'receive') {
+        if (Test-Path -LiteralPath (Join-Path $dir "cancel-$id.txt")) { continue }
         if ($catching) { $catching.Net.Close() }
-        $net = New-Object 'Kagaz+Net'
+        $net = if ($what -eq 'receive') { New-Object 'Kagaz+Net' -ArgumentList 24 } else { New-Object 'Kagaz+Net' }
         $net.Show()
-        $catching = @{ Id = $id; Net = $net; Until = (Get-Date).AddSeconds(8); Told = $false }
+        $catching = @{ Id = $id; Net = $net; Until = (Get-Date).AddSeconds(8); Told = $false; Mode = $what }
         continue
       }
       $src = Join-Path $drive $batch

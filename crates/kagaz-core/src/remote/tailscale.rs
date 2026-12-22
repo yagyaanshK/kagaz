@@ -25,6 +25,9 @@ pub struct Peer {
 /// Tailscale as it is on this computer now.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum Tailscale {
+    /// This platform cannot read the other app's device list. This says
+    /// nothing about whether its VPN is installed, connected or usable.
+    Unavailable,
     /// The `tailscale` command is not here.
     NotInstalled,
     /// Installed, but not connected (signed out, or switched off).
@@ -105,7 +108,7 @@ pub fn parse(json: &str) -> Option<Tailscale> {
 /// Ask the `tailscale` command on this computer.
 pub fn status() -> Tailscale {
     if cfg!(any(target_os = "android", target_os = "ios")) {
-        return Tailscale::NotInstalled;
+        return Tailscale::Unavailable;
     }
     let out = Command::new("tailscale")
         .args(["status", "--json"])

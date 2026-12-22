@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.tailscale.ipn" />
+    </queries>
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Discovery: printers and scanners answer on the local network by
          multicast (mDNS, WS-Discovery), which Android drops without the
@@ -72,6 +75,19 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Experimental, opt-in and package scoped; no gestures or
+             screenshots. Every window read requires a fresh in-app refresh. -->
+        <service
+            android:name=".KagazTailscaleAccess"
+            android:label="@string/tailscale_reader_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/tailscale_reader" />
+        </service>
 
         <service
             android:name=".KagazCallService"

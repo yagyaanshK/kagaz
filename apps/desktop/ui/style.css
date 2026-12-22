@@ -792,6 +792,9 @@ button.link { background: none; border: none; color: var(--accent); padding: 4px
 .set-section > p { margin: 0 0 6px; }
 .set-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
 .set-label { display: flex; flex-direction: column; gap: 2px; color: var(--text); font-size: 14px; flex: 1 1 220px; min-width: 0; }
+#door-alert-help summary { min-height: 48px; display: flex; align-items: center; cursor: pointer; text-decoration: underline; }
+#door-alert-help { margin-top: 8px; }
+#door-alert-setup h3 { margin: 0; }
 .set-control { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .set-control select { max-width: 220px; }
 .set-control input[type="range"] { width: 180px; accent-color: var(--accent); }
@@ -1220,6 +1223,9 @@ dialog.ask.member-form { width: min(460px, calc(100vw - 32px)); max-height: calc
 .rc-buttons { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 4px; }
 .rc-buttons.start { justify-content: flex-start; margin-top: 10px; }
 .rc-add .set-section:first-of-type { margin-top: 0; }
+.rc-discovery-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+.rc-discovery-head h3 { flex: 1; min-width: 0; margin-bottom: 0; }
+.rc-discovery-head button { flex-shrink: 0; }
 .rc-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
 .rc-head-text { flex: 1 1 220px; min-width: 0; }
 .rc-head-text .rc-name { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
@@ -1261,13 +1267,23 @@ dialog.ask.member-form { width: min(460px, calc(100vw - 32px)); max-height: calc
 [data-viewer] #main > #remote { padding: 0; }
 /* The viewer's bar is Kagaz's green: told apart at a glance from the
    device's own screen under it, in full screen above all. */
-html[data-viewer] #bar { background: var(--accent); color: var(--accent-text); }
+html[data-viewer] #bar { background: var(--accent); color: var(--accent-text); border-bottom: 0; box-shadow: none; }
 html[data-viewer] #bar .bar-btn, [data-viewer] #bar .bar-back { color: inherit; background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 html[data-viewer] #bar .bar-btn:hover:not([disabled]), [data-viewer] #bar .bar-back:hover, [data-viewer] #bar .bar-btn[aria-expanded="true"] { background: rgba(0, 0, 0, 0.16); color: inherit; }
 html[data-viewer] #bar .bar-btn:focus-visible, [data-viewer] #bar .bar-back:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 html[data-viewer] #bar .rc-chip { color: inherit; border-color: currentColor; }
 @supports (color: color-mix(in srgb, red 50%, blue)) { html[data-viewer] #bar .rc-chip { border-color: color-mix(in srgb, currentColor 45%, transparent); } }
 html[data-viewer] #bar .rc-chip.open svg { color: inherit; }
+/* A small iPhone-shaped extension of the green bar, over the picture:
+   Windows must keep the drag inside its screen until the file probe is
+   ready. Neither the toolbar nor the remote screen changes size. */
+.rc-receive-notch { position: absolute; top: 0; left: 50%; width: 180px; height: 32px; z-index: 8; display: flex; align-items: flex-end; padding: 4px 8px; border-radius: 0 0 12px 12px; background: var(--accent); color: var(--accent-text); opacity: 0.68; pointer-events: none; transition: opacity 140ms ease; }
+.rc-receive-notch::before, .rc-receive-notch::after { content: ""; position: absolute; top: 0; width: 10px; height: 10px; pointer-events: none; }
+.rc-receive-notch::before { left: -10px; background: radial-gradient(circle at 0 100%, transparent 9.5px, var(--accent) 10px); }
+.rc-receive-notch::after { right: -10px; background: radial-gradient(circle at 100% 100%, transparent 9.5px, var(--accent) 10px); }
+.rc-receive-notch.ready { opacity: 1; }
+.rc-receive-target { width: 100%; height: 24px; display: flex; align-items: center; justify-content: center; box-sizing: border-box; border: 2px dotted currentColor; border-radius: 6px 6px 8px 8px; font-size: 12px; line-height: 1.2; font-weight: 600; color: inherit; pointer-events: none; text-align: center; }
+.rc-stage.rc-receive-active > .rc-toast { visibility: hidden; }
 .rc-viewer { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .rc-stage { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #16181a; outline: none; }
 .rc-stage.own-size { overflow: auto; align-items: flex-start; justify-content: flex-start; }
@@ -1279,6 +1295,14 @@ html[data-viewer] #bar .rc-chip.open svg { color: inherit; }
 .bar-remote { display: inline-flex; align-items: center; gap: 4px; }
 .rc-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 10px; margin-right: 4px; border-radius: 999px; border: 1px solid var(--line); font-size: var(--small, 13px); color: var(--muted); white-space: nowrap; }
 .rc-chip svg { width: 15px; height: 15px; }
+#rv-chip-text { display: inline-flex; align-items: center; gap: 6px; }
+.rc-chip-times { display: inline-flex; flex-direction: column; align-items: flex-start; font-size: 11px; line-height: 1.2; font-variant-numeric: tabular-nums; }
+@media (max-width: 1000px) { html[data-viewer] .rc-chip-path { display: none; } }
+[data-layout="bar"] .rc-chip-protocol { display: none; }
+@media (max-width: 380px) {
+  html[data-viewer] .rc-chip { padding-inline: 6px; margin-right: 0; gap: 4px; }
+  html[data-viewer] #rv-chip-icon { display: none; }
+}
 .rc-chip.open svg { color: var(--warn); }
 .bar-btn[disabled] { opacity: 0.35; }
 .bar-btn[aria-expanded="true"] { background: var(--accent-soft, rgba(47, 111, 78, 0.14)); color: var(--accent); }
@@ -1314,6 +1338,9 @@ html #rv-stage .rc-float button:disabled { opacity: 0.35; }
 .rc-screen:not(.hidden) ~ .rc-card { position: absolute; }
 .rc-card h3 { margin: 0 0 8px; font-size: 17px; }
 .rc-card p { margin: 0 0 8px; }
+.rc-connection select { min-width: 0; max-width: 100%; }
+.rc-connection input[type="number"] { width: 7em; min-width: 0; }
+.rc-connection .set-row { flex-wrap: wrap; }
 .rc-paths { list-style: none; margin: 0 0 8px; padding: 0; }
 .rc-paths li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); font-size: var(--small, 13px); }
 .rc-spin { display: inline-block; width: 12px; height: 12px; margin-right: 4px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; vertical-align: -2px; animation: rc-spin 0.9s linear infinite; }
@@ -1327,9 +1354,16 @@ html #rv-stage .rc-float button:disabled { opacity: 0.35; }
 .rc-pop p { margin: 2px 0 0; font-size: 12px; }
 .rc-pop .switch { white-space: normal; }
 [data-layout="bar"] .rc-pop { top: auto; bottom: 8px; left: 12px; right: 12px; }
-.rc-toast { position: absolute; left: 50%; bottom: 16px; z-index: 6; transform: translateX(-50%); max-width: calc(100% - 32px); margin: 0; padding: 8px 14px; border-radius: 999px; background: rgba(20, 22, 24, 0.88); color: #fff; font-size: var(--small, 13px); text-align: center; pointer-events: none; }
+.rc-toast { position: absolute; top: 6px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(560px, calc(100% - 24px)); z-index: 6; display: flex; align-items: flex-start; gap: 8px; box-sizing: border-box; margin: 0; padding: 6px 8px; border-radius: 12px; background: rgba(47, 111, 78, 0.78); color: var(--accent-text); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16); font-size: var(--small, 13px); line-height: 1.4; text-align: left; overflow-wrap: anywhere; pointer-events: auto; }
+@supports (color: color-mix(in srgb, red 50%, transparent)) { .rc-toast { background: color-mix(in srgb, var(--accent) 78%, transparent); } }
+.rc-toast .rc-toast-message { display: block; flex: 0 1 auto; min-width: 0; margin: 0; padding: 4px 2px; font-size: inherit; line-height: inherit; color: inherit; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+html .rc-toast button.rc-toast-message { min-height: 0; border: 0; border-radius: 4px; background: none; box-shadow: none; }
+.rc-toast .rc-toast-action { cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+html .rc-toast button.rc-toast-close { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 28px; width: 28px; min-width: 28px; height: 28px; min-height: 28px; margin: 0; padding: 0; border: 0; border-radius: 50%; background: none; box-shadow: none; color: inherit; font-size: 20px; line-height: 1; }
+html .rc-toast button:hover { background: rgba(255, 255, 255, 0.12); color: inherit; }
+.rc-toast button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+@media (pointer: coarse) { html .rc-toast button.rc-toast-close { flex-basis: 48px; width: 48px; min-width: 48px; height: 48px; min-height: 48px; } }
 /* A toast that does something when clicked (show files that arrived). */
-.rc-toast.rc-toast-act { pointer-events: auto; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
 .rc-head .accent { min-height: 40px; padding: 0 22px; font-weight: 600; }
 .rc-wrong { color: var(--bad); }
 

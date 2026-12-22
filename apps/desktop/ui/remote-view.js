@@ -40,6 +40,61 @@ const KagazRemoteView = (() => {
     b.addEventListener("click", onClick);
     return b;
   }
+  const receiveBar = $('bar');
+  const receiveNotch = el('div', 'rc-receive-notch hidden');
+  const receiveTarget = el('div', 'rc-receive-target hidden', 'Drop files here');
+  receiveTarget.setAttribute('role', 'status');
+  receiveNotch.append(receiveTarget);
+  stage.append(receiveNotch);
+  const receiver = KagazReceive.create({
+    session: () => cur && !cur.away && cur.info?.speaks === 'rdp' && KagazRdpModes.windowsHelpers(cur.device) ? cur.session : null,
+    invoke,
+    hit: ev => {
+      const r = receiveTarget.getBoundingClientRect();
+      const screen = canvas.getBoundingClientRect();
+      return ev.clientX >= r.left && ev.clientX < r.right && ev.clientY >= r.top && ev.clientY < r.bottom &&
+        ev.clientX >= screen.left && ev.clientX < screen.right && ev.clientY >= screen.top && ev.clientY < screen.bottom;
+    },
+    outside: ev => {
+      const r = canvas.getBoundingClientRect();
+      return ev.clientX < r.left || ev.clientX >= r.right || ev.clientY < r.top || ev.clientY >= r.bottom;
+    },
+    show: (visible, over, ready) => {
+      if (visible) {
+        const bar = receiveBar.getBoundingClientRect();
+        const area = stage.getBoundingClientRect();
+        const screen = canvas.getBoundingClientRect();
+        const bounds = KagazReceive.notchBounds(bar, area, screen);
+        if (!bounds) visible = false;
+        else {
+          receiveNotch.style.left = `${bounds.left + stage.scrollLeft}px`;
+          receiveNotch.style.top = `${stage.scrollTop}px`;
+          receiveNotch.style.width = `${bounds.width}px`;
+          // Letterboxing or scroll never leaves the actual drop target
+          // outside Windows' picture. The notch still joins the top bar.
+          receiveNotch.style.height = `${bounds.height}px`;
+          receiveTarget.style.height = `${bounds.targetHeight}px`;
+        }
+      }
+      stage.classList.toggle('rc-receive-active', visible);
+      receiveNotch.classList.toggle('hidden', !visible);
+      receiveTarget.classList.toggle('hidden', !visible);
+      receiveNotch.classList.toggle('over', !!over);
+      receiveNotch.classList.toggle('ready', !!ready);
+      receiveTarget.textContent = over && !ready ? 'Checking files…' : 'Drop files here';
+    },
+    pointer: (p, buttons) => did({ t: 'pointer', x: p.x, y: p.y, buttons }, true),
+    release: p => {
+      if (!cur || cur.session == null) return;
+      p = p || cur.point || { x: 0, y: 0 };
+      did({ t: 'key', key: 'Escape', code: 'Escape', down: true }, true);
+      did({ t: 'key', key: 'Escape', code: 'Escape', down: false }, true);
+      cur.buttons = 0;
+      did({ t: 'pointer', x: p.x, y: p.y, buttons: 0 }, true);
+    },
+    notice: text => toast(text, 0),
+    unavailable: () => helperNotice(),
+  });
   const setIcon = (holder, name) => (holder.innerHTML = KagazIcons.svg(name));
   const low = (label) => (label === "Tailscale" ? label : label.charAt(0).toLowerCase() + label.slice(1));
   const log = (line) => invoke("page_log", { line: "remote: " + line }).catch(() => {});
@@ -70,7 +125,7 @@ const KagazRemoteView = (() => {
     const status = el("p", "muted", asking ? `Waiting for someone at ${d.name} to allow it. No answer in 30 seconds means no.`
       : d.paths.some((p) => p.kind === "far") ? "Every way nearby is tried at once, then from afar." : "Every way is tried at once; the first to answer is used.");
     status.setAttribute("role", "status");
-    showCard(el("h3", "", asking ? `Asking ${d.name}` : `Connecting to ${d.name}`), list, status, buttons(button("", "Cancel", () => close())));
+    showCard(el("h3", "", asking ? `Asking ${d.name}` : `Connecting to ${d.name}`), connectionDetail(d), list, status, buttons(button("", "Cancel", () => close())));
   }
   const PATH = { address: "Local network", name: "Name", tailscale: "Tailscale", gateway: "Its hotspot", far: "From afar" };
   // Leaving the viewer goes back to the page it came from, or closes the
@@ -86,8 +141,10 @@ const KagazRemoteView = (() => {
     }
     showCard(
       el("h3", "", `${d.name} is out of reach`),
+      connectionDetail(d),
       el("p", "", failed.why),
       list,
+      connectionMode(d),
       buttons(
         button("", "Edit its addresses", () => (hooks.edit ? hooks.edit() : close())),
         button("accent", "Try again", () => connect()),
@@ -98,7 +155,9 @@ const KagazRemoteView = (() => {
   function failedCard(d, why) {
     showCard(
       el("h3", "", `Could not connect to ${d.name}`),
+      connectionDetail(d),
       el("p", "", why),
+      connectionMode(d),
       buttons(button("", leave(), () => close()), button("accent", "Try again", () => connect())),
     );
   }
@@ -106,6 +165,7 @@ const KagazRemoteView = (() => {
   function endedCard(d, why) {
     showCard(
       el("h3", "", `The session with ${d.name} ended`),
+      connectionDetail(d),
       el("p", "", why.charAt(0).toUpperCase() + why.slice(1) + "."),
       buttons(button("", leave(), () => close()), button("accent", "Connect again", () => connect())),
     );
@@ -114,6 +174,17 @@ const KagazRemoteView = (() => {
   // A session with this device goes over Remote Desktop where it speaks
   // that and this build has it, else over VNC (as the core chooses).
   const overRdp = (d) => !!hooks.canRdp && d.ways.some((w) => w.speaks === "rdp");
+  const connectionDetail = d => el('p', 'muted small', KagazRdpModes.describe(d, overRdp(d) ? 'rdp' : 'vnc'));
+  function connectionMode(d) {
+    if (!overRdp(d) || d.paired) return el('div', 'hidden');
+    return KagazRdpModes.create(d, async (mode, port) => {
+      const state = cur;
+      const saved = await invoke('remote_rdp_mode', { id: d.id, mode, port });
+      const next = saved.devices.find(x => x.id === d.id);
+      if (cur === state && next) { state.device = next; state.last = {}; await connect(); }
+      return next;
+    });
+  }
 
   // `wrong`: false the first time, "typed" or "remembered" after a
   // password that the device did not accept.
@@ -138,7 +209,7 @@ const KagazRemoteView = (() => {
     input.setAttribute("aria-describedby", "rv-pass-hint");
     label.append(input);
     const hint = el("small", "muted", vnc ? "A VNC password: only its first eight letters count."
-      : "The account on that computer, as you sign in to it there.");
+      : "The sign-in for this remote-desktop service, which may differ from the computer’s usual login. On Ubuntu, use Login Details from the matching Remote Desktop tab.");
     hint.id = "rv-pass-hint";
     // Kept in the system's password store, never in Kagaz's own files.
     const keepLabel = el("label", "switch wrap");
@@ -162,7 +233,7 @@ const KagazRemoteView = (() => {
       : wrong ? (vnc ? "The device did not accept that password." : "The computer did not accept that user name and password.")
         : vnc ? `${d.name} asks for a password.` : `${d.name} asks who signs in.`);
     say.setAttribute("role", "status");
-    showCard(el("h3", "", `Sign in to ${d.name}`), say, form);
+    showCard(el("h3", "", `Sign in to ${d.name}`), connectionDetail(d), say, connectionMode(d), form);
     (!vnc && !user.value ? user : input).focus();
   }
 
@@ -217,7 +288,7 @@ const KagazRemoteView = (() => {
   function open(device, h) {
     hooks = h || {};
     pointerWay = keptWay(device.id);
-    cur = { device, session: null, owed: 0, width: 0, height: 0, held: new Map(), buttons: 0, frames: 0, paintMs: 0, bytes: 0, told: null, ownSize: false, asked: null, responses: [], lastResponse: null, size: keptSize(device.id), ptr: null, shape: null };
+    cur = { device, session: null, owed: 0, width: 0, height: 0, held: new Map(), buttons: 0, frames: 0, paintMs: 0, bytes: 0, told: null, ownSize: false, askedView: null, responses: [], timing: KagazRemoteTiming.create(), networkDelay: null, size: keptSize(device.id), ptr: null, shape: null };
     document.documentElement.dataset.viewer = "on";
     $("bar-remote").classList.remove("hidden");
     canvas.classList.add("hidden");
@@ -292,10 +363,15 @@ const KagazRemoteView = (() => {
   // `accept_certificate` after they took a changed certificate.
   async function connect(asking) {
     if (!cur) return;
+    receiver.disable();
     asking = asking || {};
     cur.last = asking;
     const mine = ++attempt;
     const state = cur;
+    state.timing.reset();
+    state.responses = [];
+    state.networkDelay = null;
+    lastReading = null;
     if (state.session != null) {
       invoke("remote_disconnect", { session: state.session }).catch(() => {});
       state.session = null;
@@ -314,6 +390,8 @@ const KagazRemoteView = (() => {
       connected = await invoke("remote_connect", {
         id: state.device.id,
         asking: {
+          rdp_mode: overRdp(state.device) && !state.device.paired ? state.device.rdp_mode || 'standard' : null,
+          rdp_port: overRdp(state.device) && !state.device.paired ? state.device.ways.find(w => w.speaks === 'rdp').port : null,
           user: asking.user || null,
           // An empty PIN is an answer too: the person there is asked.
           password: asking.password == null ? null : asking.password,
@@ -344,6 +422,7 @@ const KagazRemoteView = (() => {
     }
     state.session = connected.session;
     state.info = connected.info;
+    receiver.enable();
     // Linux: the pictures come down a WebSocket on this computer (much
     // quicker there than the channel for a large picture); Kagaz waits a
     // moment for it, then uses the channel.
@@ -351,8 +430,24 @@ const KagazRemoteView = (() => {
       try {
         const ws = new WebSocket(connected.pipe);
         ws.binaryType = "arraybuffer";
+        let opened = false;
+        ws.onopen = () => { opened = true; };
         ws.onmessage = (m) => {
           if (cur === state && attempt === mine) feed(m.data);
+        };
+        ws.onclose = () => {
+          // A pipe that never opened can use the native channel fallback.
+          // Once opened, losing it must not leave a frozen, apparently
+          // connected desktop. Let queued updates (including Ended) finish
+          // before deciding whether this session still needs an explanation.
+          if (!opened) return;
+          applying = applying.then(() => {
+            if (cur !== state || attempt !== mine || state.ws !== ws || state.session == null) return;
+            const session = state.session;
+            closePipe(state);
+            invoke("remote_disconnect", { session }).catch(() => {});
+            ended("the picture connection was interrupted; connect again to restore the screen");
+          }).catch(() => log("the picture connection closed"));
         };
         state.ws = ws;
       } catch (e) {
@@ -364,7 +459,7 @@ const KagazRemoteView = (() => {
     state.settings = connected.settings || {};
     state.since = performance.now();
     state.last = null; // nothing typed is kept once it has been used
-    state.asked = view();
+    state.askedView = view();
     for (; state.owed > 0; state.owed--) invoke("remote_painted", { session: state.session }).catch(() => {});
     if (state.videoOffOwed) {
       state.videoOffOwed = false;
@@ -376,7 +471,8 @@ const KagazRemoteView = (() => {
     else hideCard();
     $("rv-banner").classList.toggle("hidden", connected.protected);
     setTools(connected.info);
-    setChip(connected.millis);
+    // Opening includes TLS and authentication; it is not network latency.
+    setChip(null);
     stage.focus();
     wantKeys();
     askLocks();
@@ -400,6 +496,7 @@ const KagazRemoteView = (() => {
 
   function close() {
     if (!cur) return;
+    receiver.disable();
     const state = cur;
     cur = null;
     attempt++;
@@ -429,6 +526,7 @@ const KagazRemoteView = (() => {
     if (!cur || on === !cur.away) return;
     cur.away = !on;
     if (on) {
+      receiver.enable();
       document.documentElement.dataset.viewer = "on";
       $("bar-remote").classList.remove("hidden");
       stageResized();
@@ -438,6 +536,8 @@ const KagazRemoteView = (() => {
       log("back on screen");
       wantKeys();
     } else {
+      cur.timing.reset();
+      receiver.disable();
       releaseKeys(cur);
       closePop();
       // Its sound waits too: a call at the door is not talked over.
@@ -451,18 +551,24 @@ const KagazRemoteView = (() => {
   }
 
   // ---------- the bar's chip and tools ----------
-  function setChip(millis) {
+  function setChip(millis = cur?.networkDelay ?? null) {
     const chip = $("rv-chip");
     chip.classList.toggle("hidden", !cur || cur.session == null);
     if (!cur || cur.session == null) return;
+    cur.networkDelay = millis;
     setIcon($("rv-chip-icon"), cur.protected ? "lock" : "unlock");
     chip.classList.toggle("open", !cur.protected);
     // The path's name gives way first where the bar is short.
-    $("rv-chip-path").textContent = millis != null ? `${cur.path} ·` : cur.path;
-    $("rv-chip-text").textContent = millis != null ? `${millis} ms` : "";
+    $("rv-chip-path").textContent = `${cur.path} ·`;
+    const protocol = (cur.info?.speaks || '').toUpperCase();
+    const timing = KagazRemoteTiming.labels(millis, cur.timing.read());
+    const readings = el('span', 'rc-chip-times');
+    readings.append(el('span', 'rc-chip-network', timing.network), el('span', 'rc-chip-response', timing.response));
+    $("rv-chip-text").replaceChildren(el('span', 'rc-chip-protocol', `${protocol} ·`), readings);
     chip.title = (cur.protected ? "How this session travels. Nobody in between can read it."
       : "How this session travels. It is not encrypted on this network.")
-      + (cur.lastResponse != null ? ` The last click or key showed on the screen after ${Math.round(cur.lastResponse)} ms.` : "");
+      + ` ${KagazRdpModes.describe(cur.device, cur.info?.speaks)}.`
+      + ` ${timing.explanation}`;
   }
 
   function setTools(info) {
@@ -475,7 +581,10 @@ const KagazRemoteView = (() => {
       $(id).disabled = !(on && has);
       $(id).title = on && !has ? without : title;
     };
-    set("rv-file", info && info.files, "Send files to the device", not("Sending files"));
+    set("rv-refresh", info && info.refresh, "Refresh remote screen without disconnecting", "This device does not support refreshing its screen in this session");
+    const fileSupport = info && info.files && (cur.device.paired || KagazRdpModes.windowsHelpers(cur.device) || cur.settings.send_files === 'ssh');
+    set("rv-file", fileSupport, "Send files to the device", info?.files && !fileSupport
+      ? 'The file-transfer helper supports Windows hosts. This host needs file transfer over SSH.' : not("Sending files"));
     // The device's sound plays here unless its page says not to; the
     // button turns it off and on for the moment.
     const noSound = info && info.speaks === "rdp" ? "Its sound is turned off for this computer on its page"
@@ -515,18 +624,8 @@ const KagazRemoteView = (() => {
     b.setAttribute("aria-pressed", off ? "true" : "false");
   }
 
-  let toastTimer = 0;
-  // A toast says something for a while; with `clicked`, a click on it
-  // does that (and it says so by its pointer).
-  function toast(text, stays, clicked) {
-    const t = $("rv-toast");
-    t.textContent = text;
-    t.onclick = clicked || null;
-    t.classList.toggle("rc-toast-act", !!clicked);
-    t.classList.remove("hidden");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.add("hidden"), stays || 3500);
-  }
+  const notices = KagazNotice.create($("rv-toast"));
+  const toast = (text, stays, clicked) => notices.show(text, stays, clicked);
   const sentence = (e) => String(e).replace(/^./, (c) => c.toUpperCase()).replace(/\.?$/, ".");
 
   // ---------- the device's H.264, decoded here ----------
@@ -662,6 +761,7 @@ const KagazRemoteView = (() => {
       const began = performance.now();
       cur.bytes += u8.length;
       const count = dv.getUint32(8, true);
+      let painted = false;
       let at = 12;
       for (let i = 0; i < count; i++) {
         const kind = u8[at];
@@ -673,8 +773,12 @@ const KagazRemoteView = (() => {
         else if (kind === 2) {
           const len = w * h * 4;
           ctx.putImageData(new ImageData(new Uint8ClampedArray(u8.buffer, u8.byteOffset + at, len), w, h), x, y);
+          painted ||= w > 0 && h > 0;
           at += len;
-        } else if (kind === 3) ctx.drawImage(canvas, fx, fy, w, h, x, y, w, h);
+        } else if (kind === 3) {
+          ctx.drawImage(canvas, fx, fy, w, h, x, y, w, h);
+          painted ||= w > 0 && h > 0;
+        }
         else if (kind === 4) {
           const flags = u8[at - 15];
           const len = dv.getUint32(at, true);
@@ -695,6 +799,7 @@ const KagazRemoteView = (() => {
               for (const [ax, ay, aw, ah] of areas) ctx.rect(ax, ay, aw, ah);
               ctx.clip();
               ctx.drawImage(frame, x, y);
+              painted ||= areas.some(([, , width, height]) => width > 0 && height > 0);
               ctx.restore();
             }
             frame.close();
@@ -707,14 +812,13 @@ const KagazRemoteView = (() => {
         hideCard();
       }
       cur.paintMs += performance.now() - began;
-      // The first change shown after a click or key: its response. One
-      // longer than three seconds was not an answer to it.
-      if (cur.asked != null) {
-        const took = performance.now() - cur.asked;
-        cur.asked = null;
-        if (took < 3000) {
+      // Input to the next painted update is an estimate, not proof that
+      // the remote app responded. Preserve slow observations too.
+      if (painted && !cur.away) {
+        const took = cur.timing.frame();
+        if (took != null) {
           cur.responses.push(took);
-          cur.lastResponse = took;
+          setChip();
         }
       }
       if (cur.session != null) invoke("remote_painted", { session: cur.session }).catch(() => {});
@@ -785,10 +889,10 @@ const KagazRemoteView = (() => {
     resizing = setTimeout(() => {
       if (!cur || cur.session == null || !cur.info || !cur.info.resizes || typing()) return;
       const now = view();
-      if (cur.asked && now[0] === cur.asked[0] && now[1] === cur.asked[1]) return;
+      if (cur.askedView && now[0] === cur.askedView[0] && now[1] === cur.askedView[1]) return;
       if (now[0] < 200 || now[1] < 200) return;
       fullScreenNow();
-      cur.asked = now;
+      cur.askedView = now;
       log(`asked for ${now[0]}x${now[1]}`);
       did({ t: "resize", width: now[0], height: now[1] }, true);
     }, 350);
@@ -816,6 +920,7 @@ const KagazRemoteView = (() => {
 
   function ended(why) {
     if (!cur) return;
+    receiver.disable();
     const state = cur;
     log(`ended: ${why}`);
     releaseKeys(state, true);
@@ -849,13 +954,14 @@ const KagazRemoteView = (() => {
   // second at most, each the latest; presses and keys go at once.
   function did(d, now) {
     if (!cur || cur.session == null) return;
-    // A click, a key or the wheel: the time until the screen next changes
-    // is the session's response, all of it (the way there and back, the
-    // device itself, its picture made, sent and shown). Moves are not
-    // counted: one follows another.
+    // Estimate input to the next displayed update. An unrelated update
+    // can arrive first, so this is never labelled an exact response.
     const acting = (d.t === "key" && d.down) || d.t === "wheel" || (d.t === "pointer" && d.buttons & ~cur.buttonsSaid);
     if (d.t === "pointer") cur.buttonsSaid = d.buttons;
-    if (acting && cur.asked == null) cur.asked = performance.now();
+    if (acting && !cur.watching && !cur.away) {
+      cur.timing.input();
+      setChip();
+    }
     outbox.push(d);
     if (now) {
       clearTimeout(flushing);
@@ -919,7 +1025,7 @@ const KagazRemoteView = (() => {
   // Kagaz's helper there shows. Where it is not running, the person is
   // told once a session, and can start it.
   function draggedThere(p) {
-    if (!cur || cur.helperTold || !cur.info || cur.info.speaks !== "rdp" || cur.device.paired) return;
+    if (!cur || cur.helperTold || !cur.info || cur.info.speaks !== "rdp" || !KagazRdpModes.windowsHelpers(cur.device)) return;
     if (!(cur.buttons & LEFT)) {
       cur.pressedAt = null;
       return;
@@ -934,10 +1040,15 @@ const KagazRemoteView = (() => {
     const state = cur;
     invoke("remote_helper_running", { session: cur.session }).then((running) => {
       if (running || cur !== state) return;
-      toast(`To send files from ${cur.device.name} here, Kagaz's helper has to run there. Click to start it (once a session), then drag them onto the strip at the side of its screen.`, 12000, () => {
-        invoke("remote_helper_start", { session: state.session }).catch((e) => toast(sentence(e), 6000));
-      });
+      helperNotice();
     }).catch(() => {});
+  }
+  function helperNotice() {
+    if (!cur || cur.session == null || !KagazRdpModes.windowsHelpers(cur.device)) return;
+    const state = cur;
+    toast(`Start Kagaz's helper on ${state.device.name} to receive files. Click here to start it.`, 12000, () => {
+      if (cur === state) invoke('remote_helper_start', { session: state.session }).catch(e => toast(sentence(e), 6000));
+    });
   }
 
   // A drag made on a Windows computer's screen, leaving this window with
@@ -948,10 +1059,12 @@ const KagazRemoteView = (() => {
   // pointer there is nudged a pixel at a time, for Windows' drag to see
   // the helper's window come under it.
   function draggedOut(ev) {
-    if (!cur || cur.dragOut || !(cur.buttons & LEFT) || !cur.info || cur.info.speaks !== "rdp" || cur.device.paired) return false;
-    const r = canvas.getBoundingClientRect();
-    const outside = ev.clientX < r.left || ev.clientX >= r.right || ev.clientY < r.top || ev.clientY >= r.bottom;
+    if (!cur || cur.dragOut || !(cur.buttons & LEFT) || !cur.info || cur.info.speaks !== "rdp" || !KagazRdpModes.windowsHelpers(cur.device)) return false;
+    // The notch stays over the remote screen. An operating-system drag
+    // begins only after leaving the window, not on entering the notch.
+    const outside = ev.clientX < 0 || ev.clientX >= window.innerWidth || ev.clientY < 0 || ev.clientY >= window.innerHeight;
     if (!outside) return false;
+    receiver.cancel(false);
     const state = cur;
     const d = { nudged: 0 };
     cur.dragOut = d;
@@ -990,6 +1103,7 @@ const KagazRemoteView = (() => {
     cur.point = p;
     cur.buttons = held(ev);
     draggedThere(p);
+    if (receiver.move(ev, p, cur.buttons)) return;
     // Out of the window with a drag there: the drag is handed over (the
     // pointer there stays at the edge meanwhile). A letting go always
     // goes there, whatever became of it.
@@ -1509,6 +1623,11 @@ const KagazRemoteView = (() => {
     if (!cur || cur.session == null || ev.isComposing) return;
     ev.preventDefault();
     ev.stopPropagation();
+    if (ev.code === 'Escape' && !ev.ctrlKey && !ev.altKey && !ev.metaKey && (cur.keptReceiveEsc || receiver.active())) {
+      cur.keptReceiveEsc = down;
+      if (down) receiver.cancel(true);
+      return;
+    }
     // Ctrl + Esc leaves full screen: the one press Kagaz keeps for
     // itself there, where every other key is the device's. (In a window
     // it is the device's too.)
@@ -1554,6 +1673,7 @@ const KagazRemoteView = (() => {
     askLocks();
   });
   window.addEventListener("blur", () => {
+    receiver.blur();
     // Keys held when the window lost the focus are let go there by
     // whatever took it; the device is told the same.
     releaseKeys(cur);
@@ -1718,6 +1838,10 @@ const KagazRemoteView = (() => {
   // with the point they were let go at (`point`).
   async function sendFiles(paths, point) {
     if (!cur || cur.session == null) return;
+    if (!cur.device.paired && !KagazRdpModes.windowsHelpers(cur.device) && cur.settings.send_files !== 'ssh') {
+      toast('The file-transfer helper supports Windows hosts. Choose SSH file transfer in this device’s settings.', 8000);
+      return;
+    }
     closePop();
     const there = cur.device.name;
     try {
@@ -1793,6 +1917,7 @@ const KagazRemoteView = (() => {
   }
   async function dragEnter(payload) {
     if (!cur || cur.session == null || cur.away) return;
+    if (!cur.device.paired && !KagazRdpModes.windowsHelpers(cur.device)) return;
     const paths = (payload && payload.paths) || [];
     if (!paths.length || cur.drag) return;
     const d = { paths, id: null, ready: false, pressed: false, over: dragAt(payload.position), state: cur };
@@ -2008,6 +2133,30 @@ const KagazRemoteView = (() => {
 
   $("rv-file").addEventListener("click", () => sendFiles());
 
+  async function refreshScreen() {
+    if (!cur || cur.session == null || !cur.info?.refresh || cur.refreshing) return;
+    const state = cur, session = state.session;
+    closePop();
+    state.refreshing = true;
+    $("rv-refresh").disabled = true;
+    try {
+      await invoke("remote_refresh", { session });
+      if (cur === state && state.session === session) {
+        log("fresh screen requested");
+        toast("Fresh screen requested. If it stays frozen, reconnect to the computer.", 5000);
+      }
+    } catch (_) {
+      if (cur === state && state.session === session) toast("Could not request a fresh screen. Reconnect to the computer.", 5000);
+    } finally {
+      state.refreshing = false;
+      if (cur === state && state.session === session) {
+        $("rv-refresh").disabled = !state.info?.refresh;
+        stage.focus();
+      }
+    }
+  }
+  $("rv-refresh").addEventListener("click", refreshScreen);
+
   $("rv-sound").addEventListener("click", () => {
     if (!cur || cur.session == null) return;
     closePop();
@@ -2031,13 +2180,12 @@ const KagazRemoteView = (() => {
     return out;
   }
   function numbersLine(r) {
-    const parts = [r.delay != null ? `${r.delay} ms delay` : "delay not measured yet"];
+    const timing = KagazRemoteTiming.labels(r.delay, cur.timing.read());
+    const parts = [timing.network, timing.response];
     if (lastReading && r.seconds > lastReading.seconds) {
       const rate = ((r.received - lastReading.received) * 8) / (r.seconds - lastReading.seconds) / 1e6;
       parts.push(`${rate.toFixed(rate >= 10 ? 0 : 1)} Mbit/s now`);
     }
-    const answer = response(false);
-    if (answer) parts.push(`${answer.middle} ms from a click to the screen`);
     parts.push(`${megabytes(r.received + r.sent)} this session`);
     return parts.join(" · ");
   }
@@ -2095,7 +2243,7 @@ const KagazRemoteView = (() => {
     // A Windows computer reached over Remote Desktop can draw and encode
     // its screen with its graphics chip (H.264): Windows' own settings,
     // which Kagaz can turn on there (Windows asks for an administrator).
-    const windows = cur.info && cur.info.speaks === "rdp" && !cur.device.paired && (!cur.device.system || cur.device.system === "windows");
+    const windows = cur.info && cur.info.speaks === "rdp" && KagazRdpModes.windowsHelpers(cur.device);
     if (windows) {
       const chip = el("div", "rv-chip-gpu");
       const drawChip = () => {
@@ -2133,7 +2281,10 @@ const KagazRemoteView = (() => {
       drawChip();
       parts.push(chip);
     }
-    if (openPop("rv-picture", "picture", [el("strong", "", "Picture"), ...parts, line, note])) {
+    const refresh = button("", "Refresh screen", refreshScreen);
+    refresh.disabled = !cur.info?.refresh || !!cur.refreshing;
+    refresh.title = $("rv-refresh").title;
+    if (openPop("rv-picture", "picture", [el("strong", "", "Picture"), refresh, ...parts, line, note])) {
       pop.removeAttribute("role");
       pop._show = show;
     }
@@ -2142,10 +2293,11 @@ const KagazRemoteView = (() => {
   // The delay in the chip and the numbers in the picture panel, each second.
   async function readNumbers() {
     if (!cur || cur.session == null) return;
+    const state = cur, session = state.session;
     try {
-      const r = await invoke("remote_numbers", { session: cur.session });
-      if (!cur || cur.session == null) return;
-      if (r.delay != null) setChip(r.delay);
+      const r = await invoke("remote_numbers", { session });
+      if (cur !== state || state.session !== session) return;
+      setChip(r.delay);
       if (popFor === "rv-picture" && pop._show) pop._show(r);
       lastReading = r;
     } catch (e) {}
@@ -2168,9 +2320,9 @@ const KagazRemoteView = (() => {
     const r = lastReading;
     const work = r && was.work != null && r.work >= was.work ? `, ${Math.round((r.work - was.work) / seconds)} ms of work a second` : "";
     const answer = response(true);
-    const answered = answer ? `, a click or key answered in ${answer.middle} ms (slowest ${answer.worst}, of ${answer.count})` : "";
+    const answered = answer ? `, estimated input-to-next-frame ${KagazRemoteTiming.duration(answer.middle)} (slowest ${KagazRemoteTiming.duration(answer.worst)}, of ${answer.count})` : "";
     log(`${(frames / seconds).toFixed(1)} updates/s, ${((now.paintMs - was.paintMs) / frames).toFixed(2)} ms to paint one, `
-      + `${((now.bytes - was.bytes) / seconds / 1e6).toFixed(1)} MB/s to the page, delay ${r && r.delay != null ? r.delay + " ms" : "unknown"}${work}${answered}`
+      + `${((now.bytes - was.bytes) / seconds / 1e6).toFixed(1)} MB/s to the page, network minimum ${r ? KagazRemoteTiming.duration(r.delay) ?? "unknown" : "unknown"}${work}${answered}`
       + (r && was.sound != null && r.sound > was.sound ? `, sound ${Math.round((r.sound - was.sound) / seconds / 1000)} kB/s` : "")
       + (r && r.via ? `; ${r.via}` : "")
       + (r && r.sound_via ? `; sound by the ${r.sound_via}` : ""));
@@ -2393,18 +2545,22 @@ const KagazRemoteView = (() => {
     hear("tauri://drag-leave", () => dragLeave());
     hear("tauri://drag-drop", (ev) => dropped(ev.payload));
     hear("remote-drag-ready", (ev) => dragReady(ev.payload));
+    hear('remote-receive-ready', ev => receiver.ready(ev.payload));
+    hear("remote-receiving", () => {
+      if (cur) toast(`Receiving files from ${cur.device.name}… Choose their folder here when asked.`, 0);
+    });
     // Files from the computer arrived here (remote_view.rs's `arrived`).
     hear("remote-received", (ev) => {
       const r = ev.payload || {};
       if (!cur) return;
       const what = r.count === 1 ? "A file" : `${r.count} files`;
       if (!r.kept) {
-        toast(r.why ? `${what} from ${cur.device.name} could not be saved: ${r.why}.` : `${what} from ${cur.device.name}: not saved.`, 6000);
+        toast(r.why ? `Files from ${cur.device.name} could not be saved: ${r.why}` : `${what} from ${cur.device.name}: not saved.`, 0);
         log(`files from the device not kept, ${r.count}`);
         return;
       }
-      const folder = String(r.folder || "").split("/").filter(Boolean).pop() || "the folder";
-      toast(`${what} from ${cur.device.name} in ${folder}. Click to show.`, 10000, () => {
+      const folder = String(r.folder || "the folder");
+      toast(`${what} from ${cur.device.name} saved in ${folder}. Click to open the folder.`, 0, () => {
         invoke("show_in_folder", { path: String(r.first || r.folder) }).catch(() => {});
       });
       log(`files from the device kept, ${r.count}`);
@@ -2413,11 +2569,11 @@ const KagazRemoteView = (() => {
     // sees where it is (Kagaz cannot see what has the focus there).
     hear("remote-run-box", () => {
       if (!cur || cur.session == null) return;
-      toast(`Kagaz's helper is not running on ${cur.device.name} yet: press Enter in the Run box there (once a session). `
-        + `Closed it? Try again in a few seconds and it opens again. (Kagaz share there, with "Take them without the Run box" on, needs no Run box.)`, 20000);
+      toast(`On ${cur.device.name}, press Enter in the Run box to start the helper.`, 20000);
       log("run box: line pasted, waiting for Enter there");
     });
     hear("remote-close-asked", async () => {
+      receiver.cancel(true);
       if (cur && cur.session != null) {
         const yes = await KagazAsk.confirm(
           hooks.window ? `End the session with ${cur.device.name}?` : `Close Kagaz and end the session with ${cur.device.name}?`,
@@ -2472,6 +2628,7 @@ const KagazRemoteView = (() => {
       const state = cur;
       attempt++;
       closePipe(state);
+      receiver.disable();
       invoke("remote_disconnect", { session: state.session }).catch(() => {});
       state.session = null;
       pausedFor = state.device.id;

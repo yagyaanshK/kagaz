@@ -3252,6 +3252,7 @@ async function refreshDoorbell() {
   $("door-port").value = doorStations.listen_port;
   renderDoorbell();
   renderDoorStations();
+  if (typeof KagazDoorbellAlerts !== "undefined") KagazDoorbellAlerts.check(doorStations.stations.length > 0);
   if (!doorFound.length && !doorStations.stations.length) lookForStations();
 }
 
@@ -3476,6 +3477,7 @@ $("door-station-save").addEventListener("click", async () => {
   const port = Number($("door-station-port").value) || 5060;
   try {
     doorStations = await invoke("doorbell_station_save", { name, address, port });
+    if (typeof KagazDoorbellAlerts !== "undefined") KagazDoorbellAlerts.check(true);
     closeStation();
   } catch (e) {
     $("door-station-state").textContent = "" + e;
@@ -3624,6 +3626,7 @@ function resumeCameras() {
 // page says so. Checked on showing the page and on coming back to it from
 // Android's settings. A computer answers none and shows nothing.
 async function checkRings() {
+  if (typeof KagazDoorbellAlerts !== "undefined") KagazDoorbellAlerts.check();
   const shown = await invoke("rings_shown").catch(() => null);
   $("door-rings-off").classList.toggle("hidden", shown !== false);
 }

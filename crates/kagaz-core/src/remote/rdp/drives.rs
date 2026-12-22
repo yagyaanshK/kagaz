@@ -325,6 +325,16 @@ pub fn prepare(sent: &Path) -> Result<(), String> {
 /// Asks the helper to do `what` ("drag", "save" or "open") with a batch,
 /// with the point of the screen it was let go at. The question's id.
 pub fn ask(sent: &Path, what: &str, batch: &str, at: Option<(i32, i32)>) -> Result<String, String> {
+    ask_as(sent, what, batch, at, "ask")
+}
+
+/// A toolbar probe has its own namespace: an older helper must never
+/// mistake an unfamiliar operation for its default save operation.
+pub fn receive_probe(sent: &Path) -> Result<String, String> {
+    ask_as(sent, "receive", "", None, "toolbar-ask")
+}
+
+fn ask_as(sent: &Path, what: &str, batch: &str, at: Option<(i32, i32)>, prefix: &str) -> Result<String, String> {
     let dir = helper_dir(sent)?;
     let id = format!(
         "{}",
@@ -332,9 +342,9 @@ pub fn ask(sent: &Path, what: &str, batch: &str, at: Option<(i32, i32)>) -> Resu
     );
     let at = at.map(|(x, y)| format!("{x},{y}")).unwrap_or_default();
     // Whole or not at all: written aside, then named.
-    let part = dir.join(format!("ask-{id}.part"));
+    let part = dir.join(format!("{prefix}-{id}.part"));
     std::fs::write(&part, format!("{what}\r\n{batch}\r\n{at}\r\n")).map_err(|e| e.to_string())?;
-    std::fs::rename(&part, dir.join(format!("ask-{id}.txt"))).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, dir.join(format!("{prefix}-{id}.txt"))).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
@@ -570,6 +580,10 @@ mod tests {
         let id = ask(&sent, "save", "Sent 1", Some((640, -2))).unwrap();
         let asked = std::fs::read_to_string(sent.join(".kagaz").join(format!("ask-{id}.txt"))).unwrap();
         assert_eq!(asked, "save\r\nSent 1\r\n640,-2\r\n");
+        let probe = receive_probe(&sent).unwrap();
+        let dir = sent.join(".kagaz");
+        assert!(!dir.join(format!("ask-{probe}.txt")).exists(), "an older helper must not consume a toolbar request");
+        assert_eq!(std::fs::read_to_string(dir.join(format!("toolbar-ask-{probe}.txt"))).unwrap(), "receive\r\n\r\n\r\n");
         assert_eq!(std::fs::read_to_string(sent.join(".kagaz").join("helper.ps1")).unwrap(), HELPER_SCRIPT);
         assert!(answer(&sent, "done", &id).is_none());
         std::fs::write(sent.join(".kagaz").join(format!("done-{id}.txt")), "\u{feff}5\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()).unwrap();

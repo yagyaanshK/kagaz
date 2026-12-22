@@ -35,6 +35,9 @@ pub struct Host {
     pub private_mac: bool,
     /// The best name it gave: its own friendly name, mDNS or NetBIOS name.
     pub name: Option<String>,
+    /// A name supplied by this network's DNS, which may differ from SMB's
+    /// workstation name. A name is a clue, never proof of an operating system.
+    pub dns_name: Option<String>,
     pub model: Option<String>,
     /// mDNS service types without the decoration ("googlecast", "airplay").
     pub services: Vec<String>,
@@ -42,13 +45,17 @@ pub struct Host {
     pub open: Vec<u16>,
     pub router: bool,
     pub this_device: bool,
-    /// What it most likely is: router, this, phone, tablet, computer, tv,
+    /// What it most likely is: router, this, phone, tablet, mobile, computer, tv,
     /// speaker, printer, camera, intercom, console, storage, smart-home,
     /// unknown.
     pub kind: String,
     /// Its system where something gave it away ("Ubuntu", "Windows",
     /// "macOS", "Android", "iOS"; "Ubuntu 26.04" from Kagaz on it).
     pub os: Option<String>,
+    /// True when only names, hardware or well-known ports suggest the system.
+    pub os_guessed: bool,
+    /// The evidence behind the system label, also shown in the device sheet.
+    pub os_evidence: Option<String>,
     /// "laptop" or "desktop" where known (this device; Kagaz on another
     /// computer says; a Mac's model).
     pub form: Option<String>,
@@ -75,6 +82,7 @@ impl Default for Host {
             maker: None,
             private_mac: false,
             name: None,
+            dns_name: None,
             model: None,
             services: Vec::new(),
             open: Vec::new(),
@@ -82,6 +90,8 @@ impl Default for Host {
             this_device: false,
             kind: String::new(),
             os: None,
+            os_guessed: false,
+            os_evidence: None,
             form: None,
             ports: Vec::new(),
         }
@@ -218,21 +228,23 @@ pub fn sweep(wait: Duration) -> Vec<Host> {
     // Names given when asked by address: a Linux computer (Avahi), a Mac or
     // an iPhone, which announce no service by default, still answer this.
     // Android answers only "Android".
-    // Asked once the rest is in, of what answered without a name only: a
+    // Asked once the rest is in, including SMB-named devices: a NetBIOS
+    // name does not identify Windows, and must not suppress Bonjour lookup. A
     // question for every address at once is mostly lost (the Wi-Fi holds
     // the group's packets for sleeping devices and drops a long queue).
     // At the same time, every one found is knocked on at the well-known
     // ports of [`SERVICES`] (what it takes connections for), and those that
     // take SSH say hello (OpenSSH names the system).
-    let unnamed: Vec<Ipv4Addr> = hosts.values().filter(|h| h.name.is_none() && !mine.contains(&h.ip)).map(|h| h.ip).collect();
+    let unnamed: Vec<Ipv4Addr> = hosts.values().filter(|h| (h.name.is_none() || h.services.iter().any(|s| s == "netbios")) && !mine.contains(&h.ip)).map(|h| h.ip).collect();
     let found: Vec<Ipv4Addr> = hosts.keys().copied().collect();
-    let (named, served) = std::thread::scope(|s| {
+    let (named, dns, served) = std::thread::scope(|s| {
         let names = s.spawn(|| mdns_names(&nets, &unnamed, Duration::from_millis(800)));
+        let dns = s.spawn(|| local_dns_names(&nets, &unnamed, gateway, Duration::from_millis(800)));
         let served = knock(
             found.iter().flat_map(|ip| SERVICES.iter().map(move |(p, _)| (*ip, *p))).collect(),
             Duration::from_millis(1000),
         );
-        (names.join().unwrap_or_default(), served)
+        (names.join().unwrap_or_default(), dns.join().unwrap_or_default(), served)
     });
     for (ip, port) in served {
         if let (Some(port), Some(h)) = (port, hosts.get_mut(&ip)) {
@@ -263,6 +275,14 @@ pub fn sweep(wait: Duration) -> Vec<Host> {
                 }
                 h.services.push("mdns-host".into());
             }
+        }
+    }
+    for (ip, name) in dns {
+        if let Some(h) = hosts.get_mut(&ip) {
+            if h.name.is_none() {
+                h.name = Some(name.clone());
+            }
+            h.dns_name = Some(name);
         }
     }
     for ip in mine.iter().copied() {
@@ -304,7 +324,7 @@ pub fn sweep(wait: Duration) -> Vec<Host> {
             h.form = this_form().map(str::to_string);
         }
         h.kind = guess(h).to_string();
-        h.os = os_of(h);
+        identify_system(h);
         if h.kind == "unknown" && matches!(h.os.as_deref().map(os_family), Some("Windows" | "macOS" | "Linux")) {
             h.kind = "computer".into();
         }
@@ -358,7 +378,8 @@ fn os_in(text: &str) -> Option<&'static str> {
         ("freebsd", "FreeBSD"),
         ("for_windows", "Windows"),
         ("microsoft", "Windows"),
-        ("darwin", "macOS"),
+        ("macos", "macOS"),
+        ("mac os x", "macOS"),
     ]
     .iter()
     .find(|(w, _)| t.contains(w))
@@ -374,29 +395,126 @@ fn os_family(os: &str) -> &str {
     }
 }
 
-/// Its system, from what it showed: Kagaz's own word, an SSH greeting or
-/// web server, an iPhone's or Android's own port or name, a Mac's model,
-/// Windows' own ports (or a NetBIOS name from a computer without Avahi).
-fn os_of(h: &Host) -> Option<String> {
-    if h.os.is_some() {
-        return h.os.clone();
+/// Reported systems take precedence over hardware, ports and names. None
+/// of this authenticates a device: it describes what discovery observed.
+fn identify_system(h: &mut Host) {
+    let (os, guessed, evidence) = system_of(h).map(|(o, g, e)| (Some(o), g, Some(e.to_string()))).unwrap_or((None, false, None));
+    h.os = os;
+    h.os_guessed = guessed;
+    h.os_evidence = evidence;
+}
+
+fn system_of(h: &Host) -> Option<(String, bool, &str)> {
+    if let Some(os) = &h.os {
+        if !h.os_guessed && matches!(h.os_evidence.as_deref(), None | Some("Reported by device" | "Reported by Tailscale")) {
+            return Some((os.clone(), false, h.os_evidence.as_deref().unwrap_or("Reported by device")));
+        }
     }
     if let Some(o) = h.ports.iter().filter_map(|p| p.detail.as_deref()).find_map(os_in) {
-        return Some(o.into());
+        return Some((o.into(), false, "A service reports its operating system"));
     }
     let has = |s: &str| h.services.iter().any(|x| x == s);
     let model = h.model.as_deref().unwrap_or("");
+    if let Some((_, os, evidence)) = mobile_identity(h) {
+        return Some((os.into(), true, evidence));
+    }
+    if has("androidtvremote2") {
+        return Some(("Android".into(), false, "An Android TV discovery service identifies the device"));
+    }
+    if mac_model(model) {
+        // A Mac's model identifies its hardware, not necessarily the OS
+        // currently booted (for example, an Intel Mac running Windows).
+        return Some(("macOS".into(), true, "The advertised hardware model identifies a Mac; its operating system was not reported"));
+    }
     if h.open.contains(&62078) || has("apple-mobdev2") {
-        return Some("iOS".into());
+        return Some(("iOS / iPadOS".into(), true, "An Apple mobile-device service suggests an iPhone or iPad; its model was not reported"));
     }
-    if has("android") || has("adb") || has("adb-tls-connect") {
-        return Some("Android".into());
+    if h.kind == "computer" && h.ports.iter().filter_map(|p| p.detail.as_deref()).any(|d| d.to_ascii_lowercase().contains("darwin")) {
+        return Some(("macOS".into(), true, "A service mentions Darwin, the Apple operating-system family; macOS was not explicitly reported"));
     }
-    if ["MacBook", "iMac", "Macmini", "MacPro", "MacStudio", "Mac1"].iter().any(|m| model.starts_with(m)) || h.open.contains(&548) {
-        return Some("macOS".into());
+    if h.open.contains(&135) || h.open.contains(&5357) {
+        return Some(("Windows".into(), true, "Open ports commonly used by Windows; the operating system was not reported"));
     }
-    if h.open.contains(&135) || h.open.contains(&5357) || (has("netbios") && !has("mdns-host") && h.kind == "computer") {
-        return Some("Windows".into());
+    if h.open.contains(&548) {
+        return Some(("macOS".into(), true, "Apple file sharing suggests macOS, but other systems can offer it too"));
+    }
+    // NetBIOS, SMB, AirPlay and a generic OpenSSH greeting are shared by
+    // several systems. Their presence (or a missing Bonjour answer) cannot
+    // establish Windows, macOS or Linux. Names can supply a labelled guess.
+    if matches!(h.kind.as_str(), "computer" | "unknown") {
+        for name in h.dns_name.iter().chain(h.name.iter()) {
+            let name = name.to_ascii_lowercase();
+            let host = name.split('.').next().unwrap_or("");
+            let words: Vec<_> = host.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+            if words.iter().any(|w| matches!(*w, "mac" | "macbook" | "macbookpro" | "macbookair" | "imac" | "macmini" | "macpro" | "macstudio")) {
+                return Some(("macOS".into(), true, "The network name suggests a Mac; the operating system was not reported"));
+            }
+            if words.iter().any(|w| matches!(*w, "windows" | "win10" | "win11")) {
+                return Some(("Windows".into(), true, "The network name suggests Windows; the operating system was not reported"));
+            }
+        }
+    }
+    None
+}
+
+/// Actual model identifiers, including newer Apple-silicon "Mac16,1"
+/// identifiers. Avoid matching incidental words such as "Macintosh NAS".
+fn mac_model(model: &str) -> bool {
+    ["MacBookPro", "MacBookAir", "MacBook", "Macmini", "MacPro", "MacStudio", "iMacPro", "iMac", "Mac"].iter().any(|prefix| {
+        model.strip_prefix(prefix).and_then(|v| v.split_once(',')).is_some_and(|(a, b)| {
+            !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+/// Mobile models and names identify hardware or supply a labelled OS guess.
+/// ADB alone cannot distinguish a phone from a tablet, and also exists on TVs.
+fn mobile_identity(h: &Host) -> Option<(&'static str, &'static str, &'static str)> {
+    let model = h.model.as_deref().unwrap_or("");
+    for (prefix, kind, os) in [("iPhone", "phone", "iOS"), ("iPad", "tablet", "iPadOS"), ("iPod", "mobile", "iOS")] {
+        if model.strip_prefix(prefix).and_then(|v| v.split_once(',')).is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())) {
+            return Some((kind, os, "The advertised model identifies an Apple mobile device; its operating system was not explicitly reported"));
+        }
+    }
+    // Samsung model families distinguish Galaxy phones from Galaxy tablets.
+    for word in model.split_whitespace() {
+        let word = word.to_ascii_uppercase();
+        if let Some(rest) = word.strip_prefix("SM-") {
+            if rest.len() > 1 && rest.as_bytes()[1].is_ascii_digit() {
+                let kind = match rest.as_bytes()[0] {
+                    b'T' | b'X' | b'P' => "tablet",
+                    b'A' | b'S' | b'G' | b'M' | b'F' | b'N' => "phone",
+                    _ => continue,
+                };
+                return Some((kind, "Android", "The advertised Galaxy model suggests Android; its operating system was not explicitly reported"));
+            }
+        }
+    }
+    let services = |s: &str| h.services.iter().any(|x| x == s);
+    if services("androidtvremote2") {
+        return None;
+    }
+    for text in h.dns_name.iter().chain(h.name.iter()).chain(h.model.iter()) {
+        let text = text.to_ascii_lowercase();
+        let words: Vec<_> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+        let has = |word: &str| words.contains(&word);
+        if has("iphone") {
+            return Some(("phone", "iOS", "The network name suggests an iPhone; its model and operating system were not reported"));
+        }
+        if has("ipad") {
+            return Some(("tablet", "iPadOS", "The network name suggests an iPad; its model and operating system were not reported"));
+        }
+        // These brands also make computers, TVs, speakers and wearables.
+        if ["tv", "watch", "buds", "book", "pixelbook", "galaxybook", "nest", "chromecast", "speaker"].iter().any(|w| has(w)) {
+            continue;
+        }
+        if ["android", "galaxy", "pixel", "redmi", "oneplus", "infinix", "tecno", "oppo", "vivo", "realme", "motorola", "poco"].iter().any(|w| has(w)) {
+            let kind = if ["tablet", "tab", "pad"].iter().any(|w| has(w)) { "tablet" } else { "mobile" };
+            return Some((kind, "Android", "The network name or model suggests an Android mobile device; its operating system was not explicitly reported"));
+        }
+    }
+    if services("adb") || services("adb-tls-connect") || services("adb-tls-pairing") || services("android") {
+        return Some(("mobile", "Android", "Android discovery suggests a phone or tablet; its model and form were not reported"));
     }
     None
 }
@@ -503,15 +621,28 @@ pub fn guess(h: &Host) -> &'static str {
     if h.router {
         return "router";
     }
+    if h.form.as_deref().is_some_and(|f| matches!(f, "phone" | "tablet")) {
+        return if h.form.as_deref() == Some("tablet") { "tablet" } else { "phone" };
+    }
     if has("ipp") || has("printer") || has("uscan") || has("upnp-printer") {
         return "printer";
     }
     // Kagaz on a computer, listed as a screen (Cast): a computer.
     if model == "kagaz" {
+        return match h.os.as_deref() {
+            Some("Android" | "iOS") => "mobile",
+            Some("iPadOS") => "tablet",
+            _ => "computer",
+        };
+    }
+    if mac_model(h.model.as_deref().unwrap_or("")) {
         return "computer";
     }
     if has("onvif") || h.open.contains(&2020) {
         return "camera";
+    }
+    if let Some((kind, _, _)) = mobile_identity(h) {
+        return kind;
     }
     // What a closer look's ports say (look_closer).
     // A TV takes print jobs' ports too (LG's webOS keeps 515 open).
@@ -534,7 +665,7 @@ pub fn guess(h: &Host) -> &'static str {
     if any(&["ipad"]) {
         return "tablet";
     }
-    if any(&["iphone", "android", "galaxy", "pixel", "redmi", "oneplus", "phone"]) {
+    if any(&["phone"]) {
         return "phone";
     }
     if any(&["macbook", "imac", "mac mini", "macmini", "macpro", "laptop", "desktop", "-pc", "thinkpad"]) {
@@ -561,8 +692,8 @@ pub fn guess(h: &Host) -> &'static str {
     if has("hap") || has("matter") || has("matterc") || has("miio") || has("esphomelib") || has("hue") || matches!(maker, "Espressif" | "Tuya" | "MXCHIP" | "iComm" | "Beken" | "Bouffalo Lab" | "WinnerMicro" | "Gaoshengda") {
         return "smart-home";
     }
-    if h.open.contains(&62078) || has("apple-mobdev2") || has("android") {
-        return "phone";
+    if h.open.contains(&62078) || has("apple-mobdev2") {
+        return "mobile";
     }
     if has("netbios") || has("smb") || has("ssh") || has("sftp-ssh") || has("rfb") || has("workstation") || has("companion-link") || has("nvstream") {
         return "computer";
@@ -570,19 +701,10 @@ pub fn guess(h: &Host) -> &'static str {
     if has("airplay") {
         return "tv";
     }
-    // Named itself when asked by address and nothing else: phones (iPhones
-    // keep 62078 open, Android says "Android") and gadgets are out above,
-    // which leaves Linux computers and Macs.
-    if has("mdns-host") {
-        return "computer";
-    }
-    // A made-up hardware address, nothing announced: almost always a phone
-    // or a laptop that keeps to itself.
-    if h.private_mac {
-        return "phone";
-    }
+    // A Bonjour name or private Wi-Fi address alone identifies neither
+    // device type nor OS. Macs, phones, tablets and PCs can all use them.
     match maker {
-        "Apple" | "Samsung" | "Xiaomi" | "Oppo" | "Vivo" | "Realme" | "OnePlus" | "Motorola" | "Huawei" | "Honor" | "Nokia" | "Google" | "Infinix" | "Tecno" | "Transsion" => "phone",
+        "Oppo" | "Vivo" | "Realme" | "OnePlus" | "Motorola" | "Honor" | "Nokia" | "Infinix" | "Tecno" | "Transsion" => "mobile",
         "Intel" | "Realtek" | "Dell" | "Lenovo" | "ASUS" | "Acer" | "HP" | "Microsoft" | "Lite-On" | "AzureWave" | "Foxconn" | "Wistron" | "Quanta" | "Compal" | "Gigabyte" | "MSI" => "computer",
         "Raspberry Pi" => "computer",
         "Hikvision" | "Dahua" | "EZVIZ" | "Imou" | "Wyze" => "camera",
@@ -602,8 +724,8 @@ pub const SERVICES: &[(u16, &str)] = &[
     (22, "SSH"),
     (3389, "Remote Desktop"),
     (5900, "VNC screen sharing"),
-    (445, "Windows file sharing"),
-    (139, "Windows file sharing"),
+    (445, "SMB file sharing"),
+    (139, "SMB file sharing"),
     (548, "Apple file sharing"),
     (631, "IPP printing"),
     (9100, "printing"),
@@ -723,7 +845,12 @@ fn closer(mut h: Host, ports: Vec<u16>, timeout: Duration) -> Closer {
     }
     if !h.this_device {
         h.kind = guess(&h).to_string();
-        h.os = os_of(&Host { os: None, ..h.clone() }).or(h.os.take());
+        // Re-evaluate guesses and labels from older clients, rather than
+        // keeping an old NetBIOS -> Windows result forever.
+        if h.os_guessed || h.os_evidence.is_none() {
+            h.os = None;
+        }
+        identify_system(&mut h);
         if h.kind == "unknown" && matches!(h.os.as_deref().map(os_family), Some("Windows" | "macOS" | "Linux")) {
             h.kind = "computer".into();
         }
@@ -1120,6 +1247,82 @@ fn mdns_names(nets: &[(Ipv4Addr, u8)], ips: &[Ipv4Addr], wait: Duration) -> Hash
     out
 }
 
+/// Bounded reverse lookups through this network's router or local resolver.
+/// Private device names must never be sent to the public DNS fallback.
+fn local_dns_names(nets: &[(Ipv4Addr, u8)], ips: &[Ipv4Addr], gateway: Option<Ipv4Addr>, wait: Duration) -> HashMap<Ipv4Addr, String> {
+    let mut servers: Vec<Ipv4Addr> = gateway.into_iter().filter(|ip| nets.iter().any(|(me, prefix)| same_net(*ip, *me, *prefix))).collect();
+    if let Ok(config) = std::fs::read_to_string("/etc/resolv.conf") {
+        for line in config.lines() {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("nameserver") {
+                if let Some(ip) = words.next().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+                    if (ip.is_loopback() || nets.iter().any(|(me, prefix)| same_net(ip, *me, *prefix))) && !servers.contains(&ip) {
+                        servers.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    // Android may hide its default route and resolver configuration.
+    // A network's first address is a bounded local-only fallback there.
+    if servers.is_empty() {
+        for (ip, prefix) in nets {
+            let router = Ipv4Addr::from((u32::from(*ip) & (u32::MAX << (32 - *prefix as u32))) | 1);
+            if router != *ip && !servers.contains(&router) {
+                servers.push(router);
+            }
+        }
+    }
+    local_dns_query(&servers[..servers.len().min(3)], ips, wait)
+}
+
+fn local_dns_query(servers: &[Ipv4Addr], ips: &[Ipv4Addr], wait: Duration) -> HashMap<Ipv4Addr, String> {
+    let mut out = HashMap::new();
+    if servers.is_empty() || ips.is_empty() {
+        return out;
+    }
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return out };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    let seed = uuid::Uuid::new_v4().as_u128() as u16;
+    let mut pending = HashMap::new();
+    // A sweep is limited to home subnets; nevertheless bound query count.
+    for (i, ip) in ips.iter().take(1024).enumerate() {
+        let id = seed.wrapping_add(i as u16);
+        pending.insert(id, *ip);
+        let mut query = reverse_query(id, *ip);
+        query[2] = 1; // Recursion desired, for a local stub resolver.
+        for server in servers {
+            let _ = sock.send_to(&query, (*server, 53));
+        }
+    }
+    let start = Instant::now();
+    let mut buf = [0u8; 4096];
+    while start.elapsed() < wait && !pending.is_empty() {
+        let Ok((len, from)) = sock.recv_from(&mut buf) else { continue };
+        if from.port() != 53 || !servers.iter().any(|s| IpAddr::V4(*s) == from.ip()) {
+            continue;
+        }
+        if let Some((id, ip, name)) = local_dns_answer(&buf[..len], &pending) {
+            pending.remove(&id);
+            out.entry(ip).or_insert(name);
+        }
+    }
+    out
+}
+
+fn local_dns_answer(packet: &[u8], pending: &HashMap<u16, Ipv4Addr>) -> Option<(u16, Ipv4Addr, String)> {
+    if packet.len() < 12 || packet[2] & 0x82 != 0x80 || packet[3] & 0x0f != 0 {
+        return None; // No response, truncated, or an error.
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    let expected = pending.get(&id)?;
+    let (ip, name) = reverse_answer(packet)?;
+    if ip != *expected || name.len() > 253 || name.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some((id, ip, name))
+}
+
 fn reverse_query(id: u16, ip: Ipv4Addr) -> Vec<u8> {
     let mut q = Vec::with_capacity(48);
     q.extend_from_slice(&id.to_be_bytes());
@@ -1171,12 +1374,16 @@ fn reverse_answer(msg: &[u8]) -> Option<(Ipv4Addr, String)> {
         let head = msg.get(end..end + 10)?;
         let (kind, len) = (u16::from_be_bytes([head[0], head[1]]), u16::from_be_bytes([head[8], head[9]]) as usize);
         let data = end + 10;
+        msg.get(data..data.checked_add(len)?)?;
         if kind == 12 {
             let parts: Vec<&str> = owner.strip_suffix(".in-addr.arpa")?.split('.').collect();
             if parts.len() == 4 {
                 let o: Vec<u8> = parts.iter().rev().filter_map(|p| p.parse().ok()).collect();
                 if o.len() == 4 {
-                    let name = dns_name(msg, data)?.0;
+                    let (name, name_end) = dns_name(msg, data)?;
+                    if name_end > data + len {
+                        return None;
+                    }
                     let name = name.strip_suffix(".local").unwrap_or(&name).to_string();
                     if !name.is_empty() {
                         return Some((Ipv4Addr::new(o[0], o[1], o[2], o[3]), name));
@@ -1644,10 +1851,10 @@ mod tests {
         // A question with no answer, and a query (not an answer), say nothing.
         assert_eq!(reverse_answer(&q), None);
         let named = |n: &str, s: &str| Host { name: Some(n.into()), services: vec![s.into()], ..Default::default() };
-        assert_eq!(guess(&named("study-box", "mdns-host")), "computer");
+        assert_eq!(guess(&named("study-box", "mdns-host")), "unknown");
         assert_eq!(guess(&named("LGwebOSTV-1", "mdns-host")), "tv");
         assert_eq!(guess(&named("shelly1-ab12", "mdns-host")), "smart-home");
-        assert_eq!(guess(&Host { services: vec!["android".into()], ..Default::default() }), "phone");
+        assert_eq!(guess(&Host { services: vec!["android".into()], ..Default::default() }), "mobile");
     }
 
     #[test]
@@ -1665,10 +1872,11 @@ mod tests {
         // A TV keeps a printing port open: still a TV.
         assert_eq!(guess(&with(&[515, 8008, 8009], &[])), "tv");
         assert_eq!(guess(&with(&[515], &[])), "printer");
-        // Windows by its own ports; a NetBIOS name without Avahi.
+        // Windows-associated ports supply a labelled guess, not proof.
         let mut pc = with(&[135, 445], &["netbios"]);
         pc.kind = guess(&pc).into();
-        assert_eq!(os_of(&pc).as_deref(), Some("Windows"));
+        assert_eq!(system_of(&pc).map(|v| (v.0, v.1)), Some(("Windows".into(), true)));
+        assert_eq!(service_name(445), Some("SMB file sharing"));
         // Kagaz on a computer, a screen over Cast: a computer, its port named.
         let mut k = with(&[8009], &["googlecast"]);
         k.model = Some("Kagaz".into());
@@ -1678,11 +1886,177 @@ mod tests {
         // An SSH greeting names the system.
         let mut b = with(&[22], &["mdns-host"]);
         b.ports.push(Port { port: 22, what: "SSH".into(), detail: Some("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13".into()) });
-        assert_eq!(os_of(&b).as_deref(), Some("Ubuntu"));
+        assert_eq!(system_of(&b).map(|v| (v.0, v.1)), Some(("Ubuntu".into(), false)));
         // A page title is no game console's name.
         let mut t = with(&[8080], &[]);
         t.name = Some("LightSwitch Panel".into());
         assert_ne!(guess(&t), "console");
+    }
+
+    #[test]
+    fn shared_services_do_not_establish_windows_or_macos() {
+        let mut h = Host {
+            name: Some("SHARED-COMPUTER".into()),
+            kind: "computer".into(),
+            services: vec!["netbios".into(), "smb".into()],
+            open: vec![22, 445],
+            ports: vec![Port { port: 22, what: "SSH".into(), detail: Some("SSH-2.0-OpenSSH_10.5".into()) }],
+            ..Default::default()
+        };
+        assert!(system_of(&h).is_none(), "NetBIOS and generic OpenSSH must not establish Windows");
+        h.services.push("airplay".into());
+        assert!(system_of(&h).is_none(), "AirPlay is not exclusive to macOS");
+        h.dns_name = Some("Mac.example".into());
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("macOS"));
+        assert!(h.os_guessed);
+        assert!(h.os_evidence.as_deref().unwrap().contains("network name"));
+        h.dns_name = None;
+        identify_system(&mut h);
+        assert!(h.os.is_none(), "an earlier guess must not become self-confirming");
+    }
+
+    #[test]
+    fn mobile_models_and_names_distinguish_platforms_and_forms() {
+        for (model, kind, system) in [
+            ("iPhone18,1", "phone", "iOS"),
+            ("iPad16,6", "tablet", "iPadOS"),
+            ("Samsung SM-A146B", "phone", "Android"),
+            ("SM-S918B", "phone", "Android"),
+            ("SM-X910", "tablet", "Android"),
+            ("SM-T970", "tablet", "Android"),
+        ] {
+            let mut h = Host { model: Some(model.into()), services: vec!["airplay".into()], ..Default::default() };
+            h.kind = guess(&h).into();
+            assert_eq!(h.kind, kind, "{model}");
+            identify_system(&mut h);
+            assert_eq!(h.os.as_deref(), Some(system), "{model}");
+            assert!(h.os_guessed);
+        }
+        for (name, kind, system) in [
+            ("Guest-iPhone.example", "phone", "iOS"),
+            ("Guest-iPad.example", "tablet", "iPadOS"),
+            ("Galaxy-S24.example", "mobile", "Android"),
+            ("Galaxy-Tab.example", "tablet", "Android"),
+            ("Pixel-Tablet.example", "tablet", "Android"),
+            ("Android-2.example", "mobile", "Android"),
+        ] {
+            let mut h = Host { dns_name: Some(name.into()), private_mac: true, ..Default::default() };
+            h.kind = guess(&h).into();
+            assert_eq!(h.kind, kind, "{name}");
+            identify_system(&mut h);
+            assert_eq!(h.os.as_deref(), Some(system), "{name}");
+            assert!(h.os_guessed);
+        }
+    }
+
+    #[test]
+    fn mobile_clues_do_not_turn_every_private_address_or_apple_device_into_a_phone() {
+        for name in ["Pixel-Watch.example", "Galaxy-Book.example", "Galaxy-TV.example"] {
+            let h = Host { name: Some(name.into()), ..Default::default() };
+            assert!(mobile_identity(&h).is_none(), "{name}");
+        }
+        for model in ["SM-W700", "SM-Z130H"] {
+            assert!(mobile_identity(&Host { model: Some(model.into()), ..Default::default() }).is_none());
+        }
+        let h = Host { services: vec!["androidtvremote2".into(), "adb-tls-connect".into()], ..Default::default() };
+        assert_eq!(guess(&h), "tv");
+        assert_eq!(system_of(&h).map(|v| v.0).as_deref(), Some("Android"));
+        for h in [
+            Host { private_mac: true, ..Default::default() },
+            Host { maker: Some("Apple".into()), ..Default::default() },
+            Host { services: vec!["mdns-host".into()], name: Some("Guest-device".into()), ..Default::default() },
+        ] {
+            assert_eq!(guess(&h), "unknown");
+            assert!(system_of(&h).is_none());
+        }
+        let mut h = Host { open: vec![62078], ..Default::default() };
+        h.kind = guess(&h).into();
+        assert_eq!(h.kind, "mobile");
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("iOS / iPadOS"));
+        let mut h = Host { model: Some("iPad16,6".into()), ports: vec![Port { port: 22, what: "SSH".into(), detail: Some("SSH-2.0-OpenSSH_10.0 Darwin".into()) }], ..Default::default() };
+        h.kind = guess(&h).into();
+        identify_system(&mut h);
+        assert_eq!(h.kind, "tablet");
+        assert_eq!(h.os.as_deref(), Some("iPadOS"), "Darwin also underlies Apple's mobile systems");
+        let h = Host { model: Some("Kagaz".into()), os: Some("Android".into()), form: Some("tablet".into()), ..Default::default() };
+        assert_eq!(guess(&h), "tablet");
+    }
+
+    #[test]
+    fn mac_models_include_modern_identifiers_but_do_not_override_reported_systems() {
+        for model in ["MacBookPro18,3", "MacBookAir10,1", "iMacPro1,1", "Macmini9,1", "Mac16,1", "Mac17,9"] {
+            assert!(mac_model(model), "{model}");
+            let mut h = Host { model: Some(model.into()), kind: "computer".into(), services: vec!["netbios".into()], ..Default::default() };
+            assert_eq!(guess(&h), "computer");
+            identify_system(&mut h);
+            assert_eq!(h.os.as_deref(), Some("macOS"));
+            assert!(h.os_guessed, "hardware does not prove which OS is booted");
+            h.ports.push(Port { port: 22, what: "SSH".into(), detail: Some("SSH-2.0-OpenSSH_for_Windows_9.5".into()) });
+            identify_system(&mut h);
+            assert_eq!(h.os.as_deref(), Some("Windows"));
+            assert!(!h.os_guessed);
+        }
+        for model in ["Mac1", "Macintosh NAS", "Mac16,", "Mac,1", "Mac16,1-proxy", "Macaroni", "iPhone18,1"] {
+            assert!(!mac_model(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn names_and_ports_are_guesses_and_reported_systems_win() {
+        let mut h = Host { kind: "computer".into(), name: Some("study-windows.lan".into()), ..Default::default() };
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("Windows"));
+        assert!(h.os_guessed);
+        h.name = Some("macaroni.lan".into());
+        identify_system(&mut h);
+        assert!(h.os.is_none(), "do not match incidental substrings");
+        h.open = vec![5357];
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("Windows"));
+        assert!(h.os_guessed);
+        h.ports.push(Port { port: 22, what: "SSH".into(), detail: Some("SSH-2.0-OpenSSH_10.0 Darwin".into()) });
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("macOS"));
+        assert!(h.os_guessed, "Darwin alone is an Apple-family clue, not an explicit macOS report");
+        h.ports[0].detail = Some("SSH-2.0-OpenSSH_10.0 Ubuntu".into());
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("Ubuntu"), "service evidence must be re-evaluated");
+        h.os = Some("Ubuntu 26.04".into());
+        h.os_evidence = Some("Reported by device".into());
+        identify_system(&mut h);
+        assert_eq!(h.os.as_deref(), Some("Ubuntu 26.04"));
+    }
+
+    #[test]
+    fn local_dns_answers_must_match_the_query_and_be_complete() {
+        let ip = Ipv4Addr::new(192, 0, 2, 15);
+        let mut pending = HashMap::new();
+        pending.insert(7, ip);
+        let mut reply = reverse_query(7, ip);
+        reply[2] = 0x81;
+        reply[7] = 1;
+        reply.extend_from_slice(&[0xc0, 12, 0, 12, 0, 1, 0, 0, 0, 60]);
+        let target = b"\x03Mac\x07example\0";
+        reply.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        reply.extend_from_slice(target);
+        assert_eq!(local_dns_answer(&reply, &pending), Some((7, ip, "Mac.example".into())));
+        let mut changed = reply.clone();
+        changed[1] = 8;
+        assert!(local_dns_answer(&changed, &pending).is_none());
+        changed = reply.clone();
+        changed[2] |= 2;
+        assert!(local_dns_answer(&changed, &pending).is_none(), "truncated reply");
+        changed = reply.clone();
+        changed[3] = 3;
+        assert!(local_dns_answer(&changed, &pending).is_none(), "DNS error");
+        pending.insert(7, Ipv4Addr::new(192, 0, 2, 16));
+        assert!(local_dns_answer(&reply, &pending).is_none(), "wrong address owner");
+        pending.insert(7, ip);
+        for end in 0..reply.len() {
+            assert!(local_dns_answer(&reply[..end], &pending).is_none());
+        }
     }
 
     #[test]
@@ -1715,9 +2089,9 @@ mod tests {
     fn guesses() {
         let base = Host { ip: Ipv4Addr::new(192, 0, 2, 20), ..Default::default() };
         let iphone = Host { open: vec![62078], ..base.clone() };
-        assert_eq!(guess(&iphone), "phone");
+        assert_eq!(guess(&iphone), "mobile");
         let private = Host { private_mac: true, ..base.clone() };
-        assert_eq!(guess(&private), "phone");
+        assert_eq!(guess(&private), "unknown");
         let cast = Host { services: vec!["googlecast".into()], name: Some("Bedroom TV".into()), ..base.clone() };
         assert_eq!(guess(&cast), "tv");
         let pc = Host { services: vec!["netbios".into()], name: Some("STUDY".into()), ..base.clone() };

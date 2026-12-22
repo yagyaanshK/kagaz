@@ -14,13 +14,14 @@ fn main() {
     }
     let hosts = kagaz_core::nearby::sweep(std::time::Duration::from_secs(4));
     for h in &hosts {
+        let system = h.os.as_deref().map(|os| if h.os_guessed { format!("Likely {os}") } else { os.into() });
         println!(
             "{:<15} {:<10} {:<24} {:<18} {:<14} {:<8} {:<20} {:?}",
             h.ip.to_string(),
             h.kind,
             h.name.as_deref().unwrap_or("-"),
             if h.private_mac { "(private address)" } else { h.maker.as_deref().unwrap_or("-") },
-            h.os.as_deref().unwrap_or("-"),
+            system.as_deref().unwrap_or("-"),
             h.form.as_deref().unwrap_or("-"),
             h.model.as_deref().unwrap_or("-"),
             h.ports.iter().map(|p| format!("{} {}", p.port, p.what)).collect::<Vec<_>>()

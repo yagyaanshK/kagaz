@@ -460,6 +460,25 @@ struct Said {
     said: Option<String>,
 }
 
+/// Registered on the app builder, before plugin initialization. Registering
+/// another plugin from a plugin's setup callback deadlocks Tauri's store.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn shortcuts() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
+    tauri_plugin_global_shortcut::Builder::new()
+        .with_handler(|_app, shortcut: &Shortcut, ev| {
+            if ev.state() != ShortcutState::Pressed {
+                return;
+            }
+            for (id, keys) in live::KEYS {
+                if keys.parse::<Shortcut>().is_ok_and(|k| k == *shortcut) {
+                    live::press(id);
+                }
+            }
+        })
+        .build()
+}
+
 /// The phone's side (KagazTvPlugin.kt for consent and Android's own Cast).
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("kagaz-tv")
@@ -467,24 +486,6 @@ pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             // This computer as a screen, if it was left on.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             super::here::resume(_app);
-            // A session's shortcuts (registered only while one runs).
-            #[cfg(any(windows, target_os = "macos"))]
-            {
-                use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
-                let plugin = tauri_plugin_global_shortcut::Builder::new()
-                    .with_handler(|_app, shortcut: &Shortcut, ev| {
-                        if ev.state() != ShortcutState::Pressed {
-                            return;
-                        }
-                        for (id, keys) in live::KEYS {
-                            if keys.parse::<Shortcut>().is_ok_and(|k| k == *shortcut) {
-                                live::press(id);
-                            }
-                        }
-                    })
-                    .build();
-                _app.plugin(plugin)?;
-            }
             #[cfg(target_os = "android")]
             {
                 use tauri::Manager;

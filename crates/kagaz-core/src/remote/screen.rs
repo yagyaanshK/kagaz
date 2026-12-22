@@ -404,6 +404,20 @@ impl Screen {
         self.lock().video
     }
 
+    /// Send the viewer a complete copy of the latest decoded screen.
+    /// Pending video stays in order so its decoder can continue afterward.
+    /// The protocol separately asks the device for newer pixels.
+    pub fn redraw(&self) {
+        let mut s = self.lock();
+        if s.width > 0 && s.height > 0 {
+            s.ops.retain(|op| matches!(op, Op::Video(_)));
+            let all = Rect::new(0, 0, s.width, s.height);
+            s.dirty(all);
+            s.ready = true;
+            self.changed.notify_all();
+        }
+    }
+
     /// A picture of the device's H.264 stream, in its place among the
     /// changes.
     pub fn video(&self, mut v: Video) {
@@ -708,6 +722,29 @@ mod tests {
         assert_eq!(&screen.snapshot().2[(3 * 6 + 5) * 4..][..3], &[5, 3, 7]);
         screen.put_from(Rect::new(0, 0, 6, 4), &whole[..stride * 2], stride);
         assert_eq!(&screen.snapshot().2[..3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn redraw_republishes_the_complete_decoded_screen_without_changing_it() {
+        let screen = Screen::new();
+        screen.resize(10, 10);
+        let all = Rect::new(0, 0, 10, 10);
+        screen.put(all, &pattern(all, 4));
+        screen.commit();
+        let mut shown = Shown::new();
+        shown.apply(&screen.take());
+        shown.rgba.fill(0); // the viewer lost its picture
+        assert!(screen.take().is_empty());
+        let before = screen.snapshot();
+        screen.video_on();
+        screen.redraw();
+        assert!(screen.wait(Duration::ZERO));
+        let taken = screen.take();
+        assert!(!taken.pieces.iter().any(|p| matches!(p, Piece::Size { .. })), "a refresh must not resize the viewer");
+        shown.apply(&taken);
+        assert_eq!(shown.rgba, before.2);
+        assert_eq!(screen.snapshot(), before);
+        assert!(screen.video_wanted(), "refresh keeps the existing decoder mode");
     }
 
     #[test]

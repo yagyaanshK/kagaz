@@ -41,6 +41,7 @@ document.addEventListener('keydown', (ev) => {
 
 function otRender() {
   const signed = !!otStatus?.logged_in;
+  if (typeof KagazDoorbellAlerts !== "undefined") KagazDoorbellAlerts.check(signed && !!otStatus.devices?.length);
   const saved = otStatus?.remembered;
   const canRemember = otStatus?.remember_supported !== false;
   $('ot-reconnect').classList.toggle('hidden', signed || !saved);

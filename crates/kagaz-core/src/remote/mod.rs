@@ -134,29 +134,36 @@ pub fn locate(list: &Path, which: &str, speaks: Speaks, timeout: Duration) -> Re
             let at = store::now();
             let ((), saved) = Devices::update(list, |d| {
                 d.note_reached(&device.id, answer.path, at);
-                d.note_identity(&device.id, &answer.seen.identity);
+                if d.find(&device.id)?.same_rdp_connection(&device) {
+                    d.note_identity(&device.id, &answer.seen.identity);
+                }
                 Ok(())
             })?;
-            let device = saved.find(&device.id)?.clone();
-            return Ok((device, answer));
+            let current = saved.find(&device.id)?.clone();
+            if speaks == Speaks::Rdp && !current.same_rdp_connection(&device) { return Err(LocateError::ConnectionChanged); }
+            return Ok((current, answer));
         }
         Err(reports) => reports,
     };
     // Moved? Only a device that showed a certificate can be told apart.
     if !device.identity.is_empty() && speaks == Speaks::Rdp {
         let way = device.way(speaks).expect("checked above");
-        let again = search(Duration::from_millis(400))
+        let again = reach::search_ways(Duration::from_millis(400), &[way])
             .into_iter()
-            .find(|f| f.way.speaks == speaks && device.identity.matches(&f.seen.identity));
+            .find(|f| f.way == way && device.identity.matches(&f.seen.identity));
         if let Some(found) = again {
             let at = store::now();
             let host = found.ip.to_string();
             let ((), saved) = Devices::update(list, |d| {
                 d.note_moved(&device.id, &host, at);
-                d.note_identity(&device.id, &found.seen.identity);
+                if d.find(&device.id)?.same_rdp_connection(&device) {
+                    d.note_identity(&device.id, &found.seen.identity);
+                }
                 Ok(())
             })?;
-            let device = saved.find(&device.id)?.clone();
+            let current = saved.find(&device.id)?.clone();
+            if !current.same_rdp_connection(&device) { return Err(LocateError::ConnectionChanged); }
+            let device = current;
             let answer = Answer {
                 path: 0,
                 way,
@@ -249,6 +256,8 @@ pub fn learn_far(list: &Path, id: &str, addr: std::net::SocketAddr) {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocateError {
+    #[error("the connection mode changed; connect again using the selected mode")]
+    ConnectionChanged,
     #[error("{0}")]
     Store(#[from] StoreError),
     #[error("{name} has no way in for {}", .speaks.label())]
@@ -282,6 +291,7 @@ pub fn why_not(device: &Device, reports: &[PathReport], tailscale: &tailscale::T
     }
     if let Some(p) = device.paths.iter().find(|p| p.kind == PathKind::Tailscale) {
         parts.push(match tailscale {
+            tailscale::Tailscale::Unavailable => "it did not answer at its Tailscale address; check that Tailscale is connected and Kagaz is allowed to use it".into(),
             tailscale::Tailscale::NotInstalled => "Tailscale is not on this device".into(),
             tailscale::Tailscale::Off => "Tailscale is turned off here".into(),
             tailscale::Tailscale::On { peers } => {
@@ -428,6 +438,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(why_not(&d, &[], &tailscale::Tailscale::Off), "Tailscale is turned off here");
+        // No access to another app's peer list is not evidence that its
+        // VPN is absent, off, or that this device is outside the tailnet.
+        let unavailable = why_not(&d, &[], &tailscale::Tailscale::Unavailable);
+        assert!(unavailable.contains("did not answer at its Tailscale address"));
+        assert!(!unavailable.contains("not on this device"));
+        assert!(!unavailable.contains("not among your Tailscale devices"));
         let ts = tailscale::Tailscale::On {
             peers: vec![tailscale::Peer {
                 name: "x".into(),

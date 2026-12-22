@@ -211,6 +211,45 @@ legacy discovery retains the old app's HTTP gateway and IP-address support.
 Neither path disables certificate verification or automatically follows redirects
 containing credentials. Network errors omit request URLs and response bodies.
 
+## Android doorbell alert setup
+
+After the first account with devices is added, or a local station is saved,
+the Doorbell pane expands an optional **Doorbell alerts** checklist. Existing
+installations also get this setup when they next open a configured doorbell.
+**Set up later** remembers dismissal; **Set up alerts** reopens it at any time.
+The listener no longer opens permission prompts itself at startup.
+
+Each button opens one Android prompt or Settings page. Status comes from the
+phone, checked again on return and while the expanded checklist is visible:
+
+- **Notifications:** app notifications and the Doorbell calls channel must be on.
+  Android 13+ gets the runtime prompt when appropriate; later attempts open Settings.
+- **Display over other apps:** supports KagazBoot restarting the listener after
+  a reboot or update. It does not enable normal notifications. Without this,
+  the existing tap-to-listen reminder remains the fallback.
+- **Background battery access:** requests exemption from battery optimisation.
+  Manufacturer background-activity or auto-start controls may still apply.
+- **Full-screen call alerts:** a separate special-access setting on Android 14+.
+  This concerns opening the incoming call over the lock screen.
+
+The expandable blocked-setting help links to Kagaz's App info and explains
+**⋮ → Allow restricted settings** only if Android reports that restriction.
+This menu is not available on every phone; Kagaz does not guess that a denied
+permission means restricted settings are blocked. Guidance follows
+[Android's restricted-settings instructions](https://support.google.com/android/answer/12623953?hl=en)
+and [Android 14 full-screen intent access](https://developer.android.com/about/versions/14/behavior-changes-14#secure-fsi).
+
+`doorbell-alerts.js` owns the checklist; `doorbell_alerts` bridges to
+`KagazPlugin.doorbellAlerts`. No credentials or device identifiers are used by
+the setup, and opening Settings never counts as a grant. Phone validation of
+grants, denial, restricted-setting recovery and a real background ring remains
+required.
+
+Local validation (2026-11-23): eight checklist behavior tests pass, as do the
+Android Kotlin compile and Rust checks for desktop and Android arm64. A
+WebKit layout check fits 360 px and 320 px widths, including enlarged text.
+These checks do not install an APK or establish that a phone receives calls.
+
 ## Validation and limits
 
 - Credential-store tests cover invalid records and metadata-only UI responses.

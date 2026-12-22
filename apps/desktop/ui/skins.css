@@ -1107,12 +1107,14 @@ button, [role="button"], .set-door { transition: background-color 120ms ease-out
 [data-os="android"] #button-table { min-width: 520px; border-collapse: collapse; }
 /* Purifiers: tonal cards, as fans and TVs (they kept a desktop outline). */
 [data-os="android"] #main .purifier-card { border: none; border-radius: 16px; background: var(--tile-bg); }
-/* Remote viewer on a phone: its tools as a Material bottom app bar (icon
-   over a label, evenly spaced, no boxes), and Keys and Picture as bottom
-   sheets with a handle rather than floating desktop panels. */
-[data-os="android"] .rc-touchbar { display: flex; justify-content: space-around; gap: 0; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); background: var(--panel, var(--bg)); }
-[data-os="android"] .rc-touchbar > button { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; gap: 4px; min-height: 56px; padding: 4px 0; border: none !important; border-radius: 16px; background: none !important; color: var(--text); font-size: 12px; font-weight: 500; }
-[data-os="android"] .rc-touchbar > button .ic svg { width: 24px; height: 24px; }
+/* Remote session bars stay compact: a full touch target per tool, with
+   a single-line label, so the remote screen keeps its vertical space. */
+[data-os="android"][data-viewer] #bar { min-height: 48px; }
+[data-os="android"][data-viewer] #bar-title { font-size: 18px; line-height: 1.2; }
+[data-os="android"] .rc-touchbar { display: flex; justify-content: space-around; gap: 0; padding: 2px 0 calc(2px + env(safe-area-inset-bottom)); background: var(--panel, var(--bg)); }
+[data-os="android"] #rv-touchbar > button { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-width: 48px; min-height: 48px; padding: 2px 0; border: none !important; border-radius: 12px; background: none !important; color: var(--text); font-size: 11px; line-height: 14px; font-weight: 500; }
+[data-os="android"] #rv-touchbar > button > span:not(.ic) { white-space: nowrap; }
+[data-os="android"] #rv-touchbar > button .ic svg { width: 22px; height: 22px; }
 [data-os="android"] .rc-touchbar > button:disabled { opacity: .38; }
 [data-os="android"][data-layout="bar"] .rc-pop { left: 0; right: 0; bottom: 0; max-width: 100%; min-width: 0; padding: 12px 24px 24px; border: none; border-radius: 28px 28px 0 0; background: var(--panel, var(--bg)); box-shadow: 0 -4px 16px rgb(0 0 0 / 20%); }
 [data-os="android"][data-layout="bar"] .rc-pop::before { content: ""; display: block; flex: none; width: 32px; height: 4px; margin: 0 auto 12px; border-radius: 2px; background: var(--muted); opacity: .5; }
