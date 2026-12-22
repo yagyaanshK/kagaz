@@ -8,9 +8,15 @@
 //! connect again after it. So that there is time for that, sleep is held
 //! back by a moment while the watch runs (logind's "delay" lock, let go
 //! as soon as the window has done it, and never more than a second).
+//!
+//! After a wake it also says when this computer is on a network again:
+//! that can take seconds or, where the Wi-Fi card does not come back,
+//! forever, and connecting before it is of no use.
 
 use dbus::blocking::Connection;
 use dbus::message::MatchRule;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +26,8 @@ pub enum Rest {
     /// About to sleep: what is to be done before, is done now.
     Sleeping,
     Woke,
+    /// On a network again after waking; once for each wake.
+    Online,
     Locked,
     Unlocked,
 }
@@ -59,11 +67,55 @@ fn hold(c: &Connection) -> Option<dbus::arg::OwnedFd> {
         .map(|(fd,): (dbus::arg::OwnedFd,)| fd)
 }
 
+/// Whether a network interface is one of this computer's own, or a bridge
+/// or the like that leads to one (`net` is /sys/class/net). Loopback,
+/// Tailscale, other VPNs and virtual machines' networks are not: they
+/// keep their addresses with no network there at all.
+fn leads_out(net: &Path, name: &str, depth: u8) -> bool {
+    let here = net.join(name);
+    if here.join("device").exists() {
+        return true;
+    }
+    depth > 0
+        && std::fs::read_dir(&here).is_ok_and(|all| {
+            all.flatten().any(|e| {
+                e.file_name().to_str().and_then(|n| n.strip_prefix("lower_")).is_some_and(|below| leads_out(net, below, depth - 1))
+            })
+        })
+}
+
+/// Whether this computer is on a network: an address on an interface
+/// that leads out.
+fn online() -> bool {
+    let net = Path::new("/sys/class/net");
+    if_addrs::get_if_addrs()
+        .is_ok_and(|all| all.iter().any(|i| !i.is_loopback() && !i.is_link_local() && leads_out(net, &i.name, 3)))
+}
+
+/// Say `Online` once this computer is on a network, unless it sleeps or
+/// wakes again before that (`now` moves on from `wake`).
+fn when_online(told: Arc<dyn Fn(Rest) + Send + Sync>, now: Arc<AtomicU64>, wake: u64, online: impl Fn() -> bool + Send + 'static, step: Duration) {
+    let _ = std::thread::Builder::new().name("rest-network".into()).spawn(move || {
+        for n in 0u64.. {
+            // Often at first; a network gone for minutes is looked for less.
+            std::thread::sleep(if n < 120 { step } else { step * 5 });
+            if now.load(Ordering::SeqCst) != wake {
+                return;
+            }
+            if online() {
+                return told(Rest::Online);
+            }
+        }
+    });
+}
+
 fn sleeps(told: Arc<dyn Fn(Rest) + Send + Sync>) -> Result<(), dbus::Error> {
     let c = Connection::new_system()?;
     let held = Arc::new(Mutex::new(hold(&c)));
+    let turn = Arc::new(AtomicU64::new(0));
     let rule = MatchRule::new_signal(MANAGER, "PrepareForSleep");
     c.add_match(rule, move |(going,): (bool,), conn: &Connection, _: &dbus::Message| {
+        let wake = turn.fetch_add(1, Ordering::SeqCst) + 1;
         if going {
             told(Rest::Sleeping);
             // Done: the sleep may go on.
@@ -71,6 +123,7 @@ fn sleeps(told: Arc<dyn Fn(Rest) + Send + Sync>) -> Result<(), dbus::Error> {
         } else {
             *held.lock().unwrap() = hold(conn);
             told(Rest::Woke);
+            when_online(told.clone(), turn.clone(), wake, online, Duration::from_secs(1));
         }
         true
     })?;
@@ -103,6 +156,43 @@ fn locks(told: Arc<dyn Fn(Rest) + Send + Sync>) -> Result<(), dbus::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_way_out_is_a_network() {
+        let net = std::env::temp_dir().join(format!("kagaz-net-{}", std::process::id()));
+        // A card; a bridge over it; a VPN; a bridge for virtual machines.
+        for d in ["card/device", "bridge/lower_card", "vpn", "machines/lower_vnet0", "vnet0"] {
+            std::fs::create_dir_all(net.join(d)).unwrap();
+        }
+        let said: Vec<bool> = ["card", "bridge", "vpn", "machines", "gone"].iter().map(|n| leads_out(&net, n, 3)).collect();
+        std::fs::remove_dir_all(&net).unwrap();
+        assert_eq!(said, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_network_is_told_once_and_only_for_the_latest_wake() {
+        use std::sync::atomic::AtomicBool;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let told: Arc<dyn Fn(Rest) + Send + Sync> = Arc::new(move |r| {
+            let _ = tx.lock().unwrap().send(r);
+        });
+        let (now, up) = (Arc::new(AtomicU64::new(1)), Arc::new(AtomicBool::new(false)));
+        let look = |up: &Arc<AtomicBool>| {
+            let up = up.clone();
+            move || up.load(Ordering::SeqCst)
+        };
+        let step = Duration::from_millis(5);
+        when_online(told.clone(), now.clone(), 1, look(&up), step);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "nothing while there is no network");
+        // It sleeps and wakes again: the first wake's watch is over.
+        now.store(3, Ordering::SeqCst);
+        when_online(told, now, 3, look(&up), step);
+        std::thread::sleep(Duration::from_millis(50));
+        up.store(true, Ordering::SeqCst);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Rest::Online);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "said once");
+    }
 
     /// Run on a bus of the test's own (it says the screen locked, and no
     /// other program must hear that):

@@ -361,7 +361,10 @@ const KagazRemoteView = (() => {
   // `asking`: what the person typed, if the device asked: `user`,
   // `password`, `remember` (keep the password once accepted), and
   // `accept_certificate` after they took a changed certificate.
-  async function connect(asking) {
+  // `again`: a try after waking, not the person's; `last` of them or not.
+  // Resolves to "unreachable" where nothing answered.
+  async function connect(asking, again) {
+    if (!again) wake.cancel();
     if (!cur) return;
     receiver.disable();
     asking = asking || {};
@@ -407,12 +410,15 @@ const KagazRemoteView = (() => {
     } catch (failed) {
       if (cur !== state || attempt !== mine) return;
       const f = typeof failed === "object" && failed ? failed : { kind: "other", why: String(failed) };
+      log(`not connected (${f.kind})${(f.paths || []).map((p) => `; ${p.label}: ${p.trouble || "no answer"}`).join("")}`);
       if ((f.kind === "password" || f.kind === "user") && state.device.paired) pinCard(state.device);
       else if (f.kind === "password" || f.kind === "user") passwordCard(state.device, false);
       else if (f.kind === "certificate") certificateCard(state.device);
       else if (f.kind === "wrong-password") passwordCard(state.device, f.remembered ? "remembered" : "typed");
-      else if (f.kind === "unreachable") lostCard(state.device, f);
-      else failedCard(state.device, f.why || String(failed));
+      else if (f.kind === "unreachable") {
+        if (!again || again.last) lostCard(state.device, f);
+        return f.kind;
+      } else failedCard(state.device, f.why || String(failed));
       return;
     }
     // Closed, or opened again, while this one was on its way.
@@ -496,6 +502,7 @@ const KagazRemoteView = (() => {
 
   function close() {
     if (!cur) return;
+    wake.cancel();
     receiver.disable();
     const state = cur;
     cur = null;
@@ -2600,50 +2607,50 @@ const KagazRemoteView = (() => {
 
   // ---------- this computer sleeping, waking, locking ----------
   // (remote_view.rs's watch_rest.) Before a sleep the session ends here,
-  // cleanly, rather than lie open across it; on waking it is opened again
-  // (a few tries while the network comes back). Locking only gives the
-  // keys back.
-  let pausedFor = null, wakeTries = 0;
-  function pausedCard(d) {
-    showCard(
-      el("h3", "", `Paused while this computer sleeps`),
-      el("p", "muted", `The session with ${d.name} connects again when this computer wakes.`),
-      buttons(button("", leave(), () => close()), button("accent", "Connect again", () => connect())),
-    );
+  // cleanly, rather than lie open across it; after waking it is opened
+  // again once this computer is on a network (remote-wake.js). Locking
+  // only gives the keys back.
+  function wakeCard(title, text) {
+    showCard(el("h3", "", title), el("p", "muted", text),
+      buttons(button("", leave(), () => close()), button("accent", "Connect again", () => connect())));
   }
-  async function connectAfterWake(id) {
-    if (!cur || cur.device.id !== id || cur.session != null || resting === "sleeping") return;
-    await connect();
-    if (cur && cur.device.id === id && cur.session == null && ++wakeTries < 4) setTimeout(() => connectAfterWake(id), 5000);
-  }
+  const wake = KagazRemoteWake.create({
+    connect: (last, n, of) => {
+      log(`connecting again after waking, try ${n} of ${of}`);
+      return connect(null, { last });
+    },
+    show: (what) => {
+      if (!cur) return;
+      const name = cur.device.name;
+      if (what === "paused") wakeCard("Paused while this computer sleeps", `The session with ${name} connects again when this computer wakes.`);
+      else if (what === "network") wakeCard("Waiting for this computer's network", `This computer is awake but not on a network yet. The session with ${name} connects again as soon as it is.`);
+      else wakeCard(`${name} has not answered yet`, "Trying again in a few seconds.");
+    },
+  });
   function rest(what) {
-    log(`this computer ${what === "woke" ? "woke" : "is " + what}`);
+    // Kagaz's main window hears this too; the one with the session says it.
+    if (cur) log(`this computer ${what === "woke" ? "woke" : what === "online" ? "is on a network" : "is " + what}`);
     if (what === "sleeping" || what === "locked") {
       resting = what;
       keysAfterClick = true;
       releaseKeys(cur);
       wantKeys();
     }
-    if (what === "sleeping" && cur && cur.session != null) {
+    if (what === "sleeping" && cur && (cur.session != null || wake.active())) {
       const state = cur;
       attempt++;
       closePipe(state);
       receiver.disable();
-      invoke("remote_disconnect", { session: state.session }).catch(() => {});
+      if (state.session != null) invoke("remote_disconnect", { session: state.session }).catch(() => {});
       state.session = null;
-      pausedFor = state.device.id;
-      pausedCard(state.device);
+      wake.sleeping();
     }
     if (what === "woke" || what === "unlocked") {
       if (resting === "sleeping" || what === "unlocked") resting = null;
-      if (what === "woke" && pausedFor) {
-        const id = pausedFor;
-        pausedFor = null;
-        wakeTries = 0;
-        setTimeout(() => connectAfterWake(id), 3000);
-      }
+      if (what === "woke") wake.woke();
       wantKeys();
     }
+    if (what === "online") wake.online();
   }
 
   // The device's settings changed (behind the session window's gear, or

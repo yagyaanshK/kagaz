@@ -1867,7 +1867,7 @@ pub fn let_go_keys(app: &AppHandle) {
 
 /// From the first session on: when this computer goes to sleep or its
 /// screen locks, the keys come back to it at once, and each session
-/// window is told ("remote-rest": sleeping, woke, locked, unlocked), to
+/// window is told ("remote-rest": sleeping, woke, online, locked, unlocked), to
 /// end its session before the sleep and connect again after it, and to
 /// take the keys again only after a click in the picture.
 fn watch_rest(app: &AppHandle) {
@@ -1880,6 +1880,7 @@ fn watch_rest(app: &AppHandle) {
             let said = match r {
                 Rest::Sleeping => "sleeping",
                 Rest::Woke => "woke",
+                Rest::Online => "online",
                 Rest::Locked => "locked",
                 Rest::Unlocked => "unlocked",
             };

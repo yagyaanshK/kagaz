@@ -28,6 +28,9 @@ uses mobile network names, and stops labelling anonymous private addresses
 as phones.
 The Add-computer page also gains Reload for its network and Tailscale lists,
 preserving the form while it searches.
+**1.3.4** connects a remote session again after a sleep only once this
+computer is on a network, up to six times, and logs why each try failed;
+the timing chip in the session's bar keeps its width.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
