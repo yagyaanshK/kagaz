@@ -833,6 +833,32 @@ it.
   addresses, names or keys.
 - **Libraries.** Permissive licences only, as above.
 
+## Finding a TV on a network that keeps announcements back (2026-12-23)
+
+On one home network the search found nothing while a Google TV was on: in
+twenty seconds the laptop received no multicast packet from any other
+device, though its own questions went out and a TV answered each question
+that asked for a direct reply. So the search now does both
+(`discovery/mdns_ask.rs`): it listens for announcements as before, and asks
+from a port of its own, which makes devices answer straight to it; then
+once more to each address of the network, for one that drops the question
+too. The same everywhere Kagaz runs, as it is plain UDP.
+
+- A Google TV asked at its own address leaves Cast out of the answer, so
+  each TV found is also tried at Cast's port (8009), as it already was at
+  Miracast's (7250).
+- *Add by its address*, for a network where nothing helps: the TV is
+  looked for there, kept with its address and reached there.
+- What a search found, and how each session went or failed, is in
+  Kagaz's log (`tv:` lines); a failure left no trace before.
+- When the graphics chip's encoder stops during a Cast session, the
+  processor's goes on from a whole picture.
+
+Tried: the search on that network (three of three, none of three before),
+and a whole Cast session with the stand-in TV reached by its address. Not
+yet: a session on a Google TV itself, and the change of encoder, which has
+not happened here.
+
 ## Limits
 
 - AirPlay mirroring from anything other than an Apple device needs

@@ -312,6 +312,7 @@ pub(crate) fn run(
     let mut buf = [0u8; 2048];
     #[cfg(target_os = "linux")]
     let mut gpu_ok = true;
+    let mut on_processor = false;
     loop {
         if stop.load(Ordering::Relaxed) {
             report.ended_by = "you".into();
@@ -508,7 +509,20 @@ pub(crate) fn run(
         let from_gpu = None;
         let picture = match from_gpu {
             Some(p) => p,
-            None => encoder.encode(pictures.picture(due, w, h))?,
+            None => match encoder.encode(pictures.picture(due, w, h)) {
+                Ok(p) => p,
+                // The graphics chip's encoder gave up: the processor's goes
+                // on from a whole picture, and the session stays.
+                Err(e) if !on_processor && !cfg!(any(target_os = "android", target_os = "ios")) && opts.engine == video::Engine::Auto => {
+                    on_processor = true;
+                    let (next, which) = video::AnyVideo::open(w, h, mode.fps, bits, video::Engine::Software, opts.priority)?;
+                    encoder = next;
+                    fitting = true;
+                    event(Event::Encoder(format!("{which}, as the graphics chip stopped ({e})")));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            },
         };
         if picture.data.is_empty() {
             continue;

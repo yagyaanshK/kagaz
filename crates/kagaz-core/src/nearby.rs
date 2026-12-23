@@ -1684,7 +1684,7 @@ fn same_net(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
     u32::from(a) & mask == u32::from(b) & mask
 }
 
-fn hosts(ip: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
+pub(crate) fn hosts(ip: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
     let mask = u32::MAX << (32 - prefix as u32);
     let net = u32::from(ip) & mask;
     (1..(!mask)).map(|i| Ipv4Addr::from(net | i)).filter(|h| *h != ip).collect()

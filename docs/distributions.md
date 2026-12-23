@@ -33,6 +33,9 @@ computer is on a network, up to six times, and logs why each try failed;
 the timing chip in the session's bar keeps its width. `kagaz-share` for
 Windows takes the app's version from here on (it said 0.1.0 before). Kagaz
 finds it beside itself as `kagaz-share.exe`: rename the versioned copy to that.
+**1.3.5** finds TVs on networks that do not pass announcements on, adds a TV
+by its address, writes TV searches and sessions in Kagaz's log, and goes on
+with the processor's encoder when the graphics chip's stops.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

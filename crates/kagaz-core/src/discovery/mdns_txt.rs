@@ -11,7 +11,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 const MDNS_GROUP: &str = "224.0.0.251:5353";
-const TYPE_TXT: u16 = 16;
+pub(super) const TYPE_TXT: u16 = 16;
 
 /// Query the TXT record of `fullname` (e.g. "My Printer._ipp._tcp.local.")
 /// and return its key/value pairs. Empty map if nothing answered in time.
@@ -46,7 +46,7 @@ pub fn fetch_txt(fullname: &str, timeout: Duration) -> BTreeMap<String, String> 
     out
 }
 
-fn encode_name(name: &str, buf: &mut Vec<u8>) {
+pub(super) fn encode_name(name: &str, buf: &mut Vec<u8>) {
     for label in name.trim_end_matches('.').split('.') {
         let bytes = label.as_bytes();
         buf.push(bytes.len().min(63) as u8);
@@ -65,7 +65,7 @@ fn build_query(fullname: &str) -> Vec<u8> {
 }
 
 /// Read a (possibly compressed) DNS name at `pos`; returns (name, next position).
-fn read_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
+pub(super) fn read_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
     let mut labels = Vec::new();
     let mut next = None;
     let mut hops = 0;

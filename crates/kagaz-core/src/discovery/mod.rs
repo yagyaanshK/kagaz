@@ -3,6 +3,7 @@
 
 pub mod direct;
 pub mod mdns;
+pub mod mdns_ask;
 pub mod mdns_txt;
 pub mod snmp;
 pub mod usb;

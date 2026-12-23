@@ -350,6 +350,63 @@ const KagazTvs = (() => {
     return li;
   }
 
+  // A TV no search finds, added by its address: looked for there first,
+  // and what was wrong said beside the field, which keeps what was typed.
+  function addAt() {
+    return KagazAsk.ask((dlg, finish) => {
+      const form = el("form");
+      form.method = "dialog";
+      const label = el("label", "ask-title", "The TV's address");
+      const input = el("input");
+      input.type = "text";
+      input.placeholder = "192.0.2.20";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("autocapitalize", "none");
+      input.setAttribute("enterkeyhint", "done");
+      input.setAttribute("aria-describedby", "tvs-at-note");
+      label.appendChild(input);
+      const hint = "It is in the TV's network settings. The TV must be on.";
+      const note = el("p", "small muted", hint);
+      note.id = "tvs-at-note";
+      note.setAttribute("role", "status");
+      const actions = el("div", "actions");
+      const go = el("button", "accent", "Add TV");
+      go.type = "submit";
+      actions.append(button("", "Cancel", () => finish(null)), go);
+      form.append(label, note, actions);
+      dlg.appendChild(form);
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const address = input.value.trim();
+        if (go.disabled) return;
+        if (!address) {
+          input.focus();
+          return;
+        }
+        go.disabled = true;
+        note.className = "small muted";
+        note.textContent = "Looking for it…";
+        try {
+          const [name, list] = await invoke("tv_add_at", { address });
+          saved = list;
+          delete failed[name];
+          finish(true);
+          toast(`${name} is in your TVs.`);
+          render();
+          if (typeof KagazHome !== "undefined") KagazHome.devicesChanged();
+          rescan();
+        } catch (err) {
+          note.className = "small cap-warn";
+          note.textContent = String(err);
+          input.focus();
+        }
+        go.disabled = false;
+      });
+      setTimeout(() => input.focus(), 0);
+    });
+  }
+
   function render() {
     $("tvs-tiles").replaceChildren(...saved.flatMap((t) => (showing === t.name && playing && sw && sw.live ? [tile(t), switches()] : [tile(t)])));
     $("tvs-tiles").classList.toggle("hidden", saved.length === 0);
@@ -372,7 +429,7 @@ const KagazTvs = (() => {
       found = await invoke("tvs_search");
       saved = await invoke("tvs_saved");
       lastScan = Date.now();
-      if (!found.length) toast("No TV answered on this network. Is it on, and on this Wi-Fi?", true);
+      if (!found.length) toast("No TV answered on this network. Is it on, and on this Wi-Fi? It can also be added by its address.", true);
     } catch (e) {
       toast("Could not search: " + e, true);
     }
@@ -486,6 +543,7 @@ const KagazTvs = (() => {
   }
 
   $("tvs").addEventListener("refresh", rescan);
+  $("tvs-add-at").addEventListener("click", addAt);
 
   return { show: showPage, rescan, homeWords, saved: () => invoke("tvs_saved").catch(() => []) };
 })();

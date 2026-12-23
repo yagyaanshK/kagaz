@@ -7,7 +7,7 @@
 
 use super::cast;
 use super::miracast::{self, Event, Options, Pictures, Report, Route};
-use super::{nearby, Tv, Way};
+use super::{answers, nearby, Tv, Way};
 use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -52,8 +52,12 @@ pub fn mirror_named(
     stop: &AtomicBool,
     mut say: impl FnMut(Said),
 ) -> Result<Report, String> {
-    // A typed address goes straight to the network route.
+    // A typed address goes straight there, by the way that answers.
     match (name.parse::<IpAddr>(), via) {
+        (Ok(ip), None) if !answers(ip, miracast::mice::PORT) && answers(ip, cast::channel::PORT) => {
+            say(Said::Line(format!("Mirroring to {ip} through Google Cast.")));
+            return cast::mirror(ip, opts, pictures, stop, |e| say(Said::Event(e)));
+        }
         (Ok(ip), None | Some(Via::Network)) => {
             return miracast::mirror(Route::Network(ip), opts, pictures, stop, || Ok(()), |e| say(Said::Event(e)))
         }

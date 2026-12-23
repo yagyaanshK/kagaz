@@ -62,6 +62,7 @@ pub fn keep_off_the_tv(window: *mut std::ffi::c_void) {
     }
 }
 
+use crate::discovery::mdns_ask;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -135,7 +136,9 @@ const SERVICES: [(&str, Way); 4] = [
 
 /// webOS answers on port 3000 without announcing it.
 const WEBOS_PORT: u16 = 3000;
+const CAST_PORT: u16 = 8009;
 
+#[derive(Debug)]
 struct Seen {
     name: String,
     model: Option<String>,
@@ -143,7 +146,41 @@ struct Seen {
     way: Way,
 }
 
+/// The TVs that answer, both ways at once: those heard announcing
+/// themselves to everyone, and those that answer a question put to them
+/// (`mdns_ask`), as some networks pass on only one of the two.
 fn browse(wait: Duration) -> Result<Vec<Seen>, String> {
+    let types = SERVICES.map(|(ty, _)| ty);
+    let (heard, told) = std::thread::scope(|s| {
+        let asked = s.spawn(|| mdns_ask::ask(&types, wait));
+        (announced(wait), asked.join().unwrap_or_default())
+    });
+    let told: Vec<Seen> = told.into_iter().filter_map(seen_from).collect();
+    match heard {
+        Ok(mut seen) => {
+            seen.extend(told);
+            Ok(seen)
+        }
+        // Listening for announcements can fail alone (its port taken).
+        Err(e) if told.is_empty() => Err(e),
+        Err(_) => Ok(told),
+    }
+}
+
+fn seen_from(t: mdns_ask::Told) -> Option<Seen> {
+    let way = SERVICES.iter().find(|(ty, _)| *ty == t.ty)?.1;
+    let name = t.txt.get("fn").filter(|n| !n.is_empty()).cloned().unwrap_or(t.instance);
+    Some(Seen { name, model: model_in(&t.txt), address: t.from.into(), way })
+}
+
+fn model_in(txt: &BTreeMap<String, String>) -> Option<String> {
+    txt.get("md").or_else(|| txt.get("model")).map(|m| {
+        // Cast adds a region code after a dot: MODEL123.ABCDEFG
+        m.split('.').next().unwrap_or(m).to_string()
+    })
+}
+
+fn announced(wait: Duration) -> Result<Vec<Seen>, String> {
     let daemon = ServiceDaemon::new().map_err(|e| e.to_string())?;
     let mut receivers = Vec::new();
     for (ty, way) in SERVICES {
@@ -170,10 +207,7 @@ fn browse(wait: Duration) -> Result<Vec<Seen>, String> {
                     .replace("\\032", " ");
                 // Cast names its instance by model and id; the shown name is `fn`.
                 let name = txt.get("fn").cloned().unwrap_or(instance);
-                let model = txt.get("md").or_else(|| txt.get("model")).map(|m| {
-                    // Cast adds a region code after a dot: MODEL123.ABCDEFG
-                    m.split('.').next().unwrap_or(m).to_string()
-                });
+                let model = model_in(&txt);
                 for a in info.get_addresses() {
                     let ip = a.to_ip_addr();
                     if ip.is_ipv4() {
@@ -195,6 +229,52 @@ fn browse(wait: Duration) -> Result<Vec<Seen>, String> {
 
 fn answers(address: IpAddr, port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::new(address, port), Duration::from_millis(400)).is_ok()
+}
+
+/// Adds the ways a TV takes without having said so: its ports tell.
+fn try_ports(tv: &mut Tv) {
+    let Some(a) = tv.address else { return };
+    if answers(a, WEBOS_PORT) && !tv.has(Way::Webos) {
+        tv.ways.push(Way::Webos);
+    }
+    // The announcement of network mirroring comes and goes; the port says
+    // it for sure.
+    #[cfg(not(target_os = "ios"))]
+    if !tv.has(Way::MiracastNetwork) && answers(a, miracast::mice::PORT) {
+        tv.ways.push(Way::MiracastNetwork);
+    }
+    // A Google TV asked directly leaves Cast out of its answer (seen on a
+    // Sony: another program on it keeps that).
+    if !tv.has(Way::GoogleCast) && answers(a, CAST_PORT) {
+        tv.ways.push(Way::GoogleCast);
+    }
+}
+
+/// The TV at an address the person typed, if one answers there; named by
+/// itself, or by the address when it gives no name.
+pub fn at(address: IpAddr) -> Option<Tv> {
+    let types = SERVICES.map(|(ty, _)| ty);
+    let told = match address {
+        IpAddr::V4(v4) => mdns_ask::ask_one(v4, &types, Duration::from_millis(1200)),
+        IpAddr::V6(_) => Vec::new(),
+    };
+    let seen: Vec<Seen> = told.into_iter().filter_map(seen_from).collect();
+    let mut tv = Tv {
+        name: seen.first().map(|s| s.name.clone()).unwrap_or_else(|| format!("TV at {address}")),
+        model: seen.iter().find_map(|s| s.model.clone()),
+        address: Some(address),
+        ways: Vec::new(),
+        #[cfg(target_os = "linux")]
+        direct: None,
+    };
+    for s in seen {
+        if !tv.has(s.way) {
+            tv.ways.push(s.way);
+        }
+    }
+    try_ports(&mut tv);
+    tv.ways.sort();
+    (!tv.ways.is_empty()).then_some(tv)
 }
 
 /// Finds TVs on this network for `wait`, and over Wi-Fi Direct too when
@@ -237,19 +317,11 @@ pub fn nearby(wait: Duration, direct: bool) -> Result<Vec<Tv>, String> {
             tv.model = s.model;
         }
     }
-    for tv in &mut tvs {
-        if let Some(a) = tv.address {
-            if answers(a, WEBOS_PORT) {
-                tv.ways.push(Way::Webos);
-            }
-            // The announcement of network mirroring comes and goes; the
-            // port says it for sure.
-            #[cfg(not(target_os = "ios"))]
-            if !tv.has(Way::MiracastNetwork) && answers(a, miracast::mice::PORT) {
-                tv.ways.push(Way::MiracastNetwork);
-            }
+    std::thread::scope(|s| {
+        for tv in &mut tvs {
+            s.spawn(|| try_ports(tv));
         }
-    }
+    });
 
     #[cfg(target_os = "linux")]
     if let Some(peers) = peers {

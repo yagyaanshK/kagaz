@@ -10,7 +10,8 @@ use kagaz_core::tv::{self, Way};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 /// A TV the person added.
@@ -22,6 +23,10 @@ pub struct Saved {
     /// Where it was last seen on the network.
     #[serde(default)]
     pub address: Option<String>,
+    /// The person typed its address: it is reached there, whether or not a
+    /// search of the network finds it.
+    #[serde(default)]
+    pub typed: bool,
 }
 
 /// A TV found nearby, for the window.
@@ -39,6 +44,11 @@ pub struct Found {
 }
 
 static LIST: Mutex<()> = Mutex::new(());
+
+/// Kagaz's log: what was found, and how each session went.
+fn log(line: &str) {
+    kagaz_core::cameras::tapo::serve::log(&format!("tv: {line}"));
+}
 
 fn path() -> std::path::PathBuf {
     kagaz_core::paths::config_dir().join("tvs.json")
@@ -72,7 +82,19 @@ pub fn tvs_saved() -> Vec<Saved> {
 #[tauri::command]
 pub async fn tvs_search() -> Result<Vec<Found>, String> {
     blocking(|| {
-        let tvs = tv::nearby(Duration::from_secs(4), false)?;
+        let mut tvs = tv::nearby(Duration::from_secs(4), false).inspect_err(|e| log(&format!("the search failed: {e}")))?;
+        // Those added by their address: known by the name kept for them,
+        // and asked for there when the search missed them.
+        for s in read().into_iter().filter(|s| s.typed) {
+            let Some(ip) = s.address.as_deref().and_then(|a| a.parse::<IpAddr>().ok()) else { continue };
+            if let Some(t) = tvs.iter_mut().find(|t| t.address == Some(ip)) {
+                t.name = s.name;
+            } else if !tvs.iter().any(|t| t.name == s.name) {
+                tvs.extend(tv::at(ip).map(|t| tv::Tv { name: s.name, ..t }));
+            }
+        }
+        let list: Vec<String> = tvs.iter().map(|t| format!("{} ({})", t.name, t.ways.iter().map(|w| w.label()).collect::<Vec<_>>().join(", "))).collect();
+        log(&format!("found {}", if list.is_empty() { "none".to_string() } else { list.join("; ") }));
         let saved = update(|list| {
             for t in &tvs {
                 if let Some(s) = list.iter_mut().find(|s| s.name == t.name) {
@@ -102,9 +124,39 @@ pub async fn tvs_search() -> Result<Vec<Found>, String> {
 pub fn tv_add(name: String, model: Option<String>, address: Option<String>) -> Result<Vec<Saved>, String> {
     update(|list| {
         if !list.iter().any(|s| s.name == name) {
-            list.push(Saved { name, model, address });
+            list.push(Saved { name, model, address, typed: false });
         }
     })
+}
+
+/// Adds the TV at an address the person typed, for a network where no
+/// search finds it. Its name, and the list with it.
+#[tauri::command]
+pub async fn tv_add_at(address: String) -> Result<(String, Vec<Saved>), String> {
+    blocking(move || {
+        let ip: IpAddr = address.trim().parse().map_err(|_| "Type its address as numbers, such as 192.0.2.20.".to_string())?;
+        let found = tv::at(ip);
+        log(&match &found {
+            Some(t) => format!("asked for at an address: {} ({})", t.name, t.ways.iter().map(|w| w.label()).collect::<Vec<_>>().join(", ")),
+            None => "asked for at an address: nothing answered".into(),
+        });
+        let t = found.ok_or_else(|| format!("No TV answered at {ip}. Check that it is on, and the address in its network settings."))?;
+        if !t.has(Way::MiracastNetwork) && !t.has(Way::GoogleCast) {
+            return Err(format!("{} answered, but takes neither Google Cast nor screen mirroring over the network.", t.name));
+        }
+        let name = t.name.clone();
+        let list = update(|list| match list.iter_mut().find(|s| s.name == t.name || s.address.as_deref() == Some(&ip.to_string())) {
+            Some(s) => {
+                s.name = t.name;
+                s.address = Some(ip.to_string());
+                s.model = t.model.or(s.model.take());
+                s.typed = true;
+            }
+            None => list.push(Saved { name: t.name, model: t.model, address: Some(ip.to_string()), typed: true }),
+        })?;
+        Ok((name, list))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -150,12 +202,23 @@ pub fn tv_show(app: AppHandle, name: String, what: String) -> Result<(), String>
     std::thread::Builder::new()
         .name("kagaz-tv".into())
         .spawn(move || {
+            let noted = std::cell::Cell::new(None::<Instant>);
             let say = |line: String, phase: &'static str| {
                 // Also in the system's log (logcat on a phone), for finding faults.
                 eprintln!("tv: [{phase}] {line}");
+                // In Kagaz's log too; a running session's numbers, which
+                // come every second, once every half a minute.
+                let numbers = phase == "playing" && !line.starts_with("Playing");
+                if !numbers || noted.get().is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                    log(&format!("[{phase}] {line}"));
+                    if numbers {
+                        noted.set(Some(Instant::now()));
+                    }
+                }
                 let _ = app.emit("tv-session", News { tv: name.clone(), line, phase });
             };
             say("Starting...".into(), "starting");
+            log(&format!("showing this screen ({what}) on {name}"));
             let result = session(&app, &name, &what, &say);
             match result {
                 Ok(line) => say(line, "ended"),
@@ -199,10 +262,19 @@ fn session(app: &AppHandle, name: &str, what: &str, say: &dyn Fn(String, &'stati
         length: None,
         wait: Duration::from_secs(30),
     };
-    let report = send::mirror_named(name, None, &opts, pictures, &STOP, |s| match s {
+    // One added by its address is reached there; others by their name, as
+    // the network may have given them a new address since.
+    let typed = read().into_iter().find(|s| s.name == name && s.typed).and_then(|s| s.address);
+    let report = send::mirror_named(typed.as_deref().unwrap_or(name), None, &opts, pictures, &STOP, |s| match s {
         Said::Line(l) => say(l, "starting"),
         // A note is for the record (the phone's log), not the page.
-        Said::Event(kagaz_core::tv::miracast::Event::Note(line)) => eprintln!("tv: [note] {line}"),
+        Said::Event(kagaz_core::tv::miracast::Event::Note(line)) => {
+            eprintln!("tv: [note] {line}");
+            // Its sound's count comes every ten seconds: not for the log.
+            if !line.starts_with("Sound:") {
+                log(&format!("[note] {line}"));
+            }
+        }
         Said::Event(e) => {
             let playing = matches!(e, kagaz_core::tv::miracast::Event::Playing(_) | kagaz_core::tv::miracast::Event::Progress { .. });
             if let Some(l) = send::describe(&e) {
