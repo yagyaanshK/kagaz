@@ -34,7 +34,9 @@
   $("strip-stop").addEventListener("click", () => invoke("tv_stop"));
 
   invoke("tv_controls").then(show).catch(() => {});
-  invoke("tv_showing").then((n) => { if (n) $("strip-state").title = `On ${n}`; }).catch(() => {});
+  Promise.all([invoke("tv_showing"), invoke("tvs_saved")])
+    .then(([n, list]) => { if (n) $("strip-state").title = `On ${((list || []).find((t) => t.name === n) || {}).nickname || n}`; })
+    .catch(() => {});
   listen("tv-controls", (e) => show(Object.assign({}, sw, e.payload)));
   if (typeof KagazIcons !== "undefined") KagazIcons.fill(document);
 })();

@@ -27,6 +27,33 @@ pub struct Saved {
     /// search of the network finds it.
     #[serde(default)]
     pub typed: bool,
+    /// What the person calls it; `name` stays its own, which it is found by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+}
+
+impl Saved {
+    /// The name to show.
+    fn shown(&self) -> &str {
+        self.nickname.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Gives the TV called `name` a nickname; none, or its own name, takes the
+/// nickname away.
+fn nickname(list: &mut [Saved], name: &str, nickname: &str) -> Result<(), String> {
+    let new = Some(nickname.trim()).filter(|n| !n.is_empty() && *n != name);
+    if let Some(n) = new {
+        if n.chars().count() > 60 {
+            return Err("That name is too long: 60 letters at most.".into());
+        }
+        if list.iter().any(|s| s.name != name && (s.shown() == n || s.name == n)) {
+            return Err(format!("Another of your TVs is called {n}."));
+        }
+    }
+    let tv = list.iter_mut().find(|s| s.name == name).ok_or("that TV is not in your list")?;
+    tv.nickname = new.map(String::from);
+    Ok(())
 }
 
 /// A TV found nearby, for the window.
@@ -124,7 +151,7 @@ pub async fn tvs_search() -> Result<Vec<Found>, String> {
 pub fn tv_add(name: String, model: Option<String>, address: Option<String>) -> Result<Vec<Saved>, String> {
     update(|list| {
         if !list.iter().any(|s| s.name == name) {
-            list.push(Saved { name, model, address, typed: false });
+            list.push(Saved { name, model, address, typed: false, nickname: None });
         }
     })
 }
@@ -152,11 +179,18 @@ pub async fn tv_add_at(address: String) -> Result<(String, Vec<Saved>), String> 
                 s.model = t.model.or(s.model.take());
                 s.typed = true;
             }
-            None => list.push(Saved { name: t.name, model: t.model, address: Some(ip.to_string()), typed: true }),
+            None => list.push(Saved { name: t.name, model: t.model, address: Some(ip.to_string()), typed: true, nickname: None }),
         })?;
         Ok((name, list))
     })
     .await
+}
+
+#[tauri::command]
+pub fn tv_nickname(name: String, nickname: String) -> Result<Vec<Saved>, String> {
+    let mut done = Ok(());
+    let list = update(|list| done = self::nickname(list, &name, &nickname))?;
+    done.map(|_| list)
 }
 
 #[tauri::command]
@@ -238,14 +272,18 @@ fn session(app: &AppHandle, name: &str, what: &str, say: &dyn Fn(String, &'stati
     let engine = video::Engine::from_settings();
     #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(unused_mut))]
     let mut pictures = pictures(what, engine)?;
+    let saved = read().into_iter().find(|s| s.name == name);
+    // In the sound settings and the tray: the name the person gave it.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let shown = saved.as_ref().map(|s| s.shown().to_string()).unwrap_or_else(|| name.to_string());
     // A computer's session starts hidden, its sound on the computer; the
     // switches (the TV's card, the strip, the shortcuts, the tray) show
     // more. A phone keeps its own (KagazTv.kt).
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (_sound, mut pictures) = {
-        let sound = kagaz_core::tv::sound::available().then(|| kagaz_core::tv::sound::Sound::start(name));
+        let sound = kagaz_core::tv::sound::available().then(|| kagaz_core::tv::sound::Sound::start(&shown));
         kagaz_core::tv::switches::begin(sound.is_some());
-        live::begin(app, name);
+        live::begin(app, &shown);
         (sound, Ended(pictures, app.clone()))
     };
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -264,7 +302,7 @@ fn session(app: &AppHandle, name: &str, what: &str, say: &dyn Fn(String, &'stati
     };
     // One added by its address is reached there; others by their name, as
     // the network may have given them a new address since.
-    let typed = read().into_iter().find(|s| s.name == name && s.typed).and_then(|s| s.address);
+    let typed = saved.filter(|s| s.typed).and_then(|s| s.address);
     let report = send::mirror_named(typed.as_deref().unwrap_or(name), None, &opts, pictures, &STOP, |s| match s {
         Said::Line(l) => say(l, "starting"),
         // A note is for the record (the phone's log), not the page.
@@ -888,5 +926,25 @@ mod live {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tv_takes_a_nickname_and_keeps_its_own_name() {
+        // As an earlier Kagaz kept it: no nickname in the file.
+        let mut list: Vec<Saved> = serde_json::from_str(r#"[{"name":"TV-0123"},{"name":"TV-4567","typed":true}]"#).unwrap();
+        nickname(&mut list, "TV-0123", "  Lounge ").unwrap();
+        assert_eq!((list[0].name.as_str(), list[0].shown()), ("TV-0123", "Lounge"));
+        assert!(nickname(&mut list, "TV-4567", "Lounge").is_err(), "two TVs under one name");
+        assert!(nickname(&mut list, "TV-4567", "TV-0123").is_err(), "another TV's own name");
+        assert!(nickname(&mut list, "TV-4567", &"x".repeat(61)).is_err());
+        assert!(nickname(&mut list, "gone", "Den").is_err());
+        assert_eq!(list[1].shown(), "TV-4567");
+        nickname(&mut list, "TV-0123", "").unwrap();
+        assert_eq!((list[0].nickname.clone(), list[0].shown()), (None, "TV-0123"));
     }
 }

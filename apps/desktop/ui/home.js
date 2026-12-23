@@ -238,7 +238,7 @@ const KagazHome = (() => {
     const list = await KagazTvs.saved();
     if (!list || !list.length) return null;
     const open = () => selectCategory("tvs");
-    const devs = list.map((t) => ({ key: favKey("tvs", t.name), name: t.name, sub: KagazTvs.homeWords(t), icon: "tv", open }));
+    const devs = list.map((t) => ({ key: favKey("tvs", t.name), name: KagazTvs.shown(t), sub: KagazTvs.homeWords(t), icon: "tv", open }));
     return { id: "tvs", icon: "tv", title: "TVs & displays", status: "", devices: devs, open, chips: [], count: devs.length };
   }
 

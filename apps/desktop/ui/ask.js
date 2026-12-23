@@ -139,8 +139,9 @@ const KagazAsk = (() => {
     }).then((v) => v === true);
   }
 
-  /** The name typed, trimmed; null when cancelled. */
-  function name(title, value, actionLabel) {
+  /** The name typed, trimmed; null when cancelled. With `empty` (a line
+      saying what leaving it empty does), "" is an answer too. */
+  function name(title, value, actionLabel, empty = "") {
     return ask((dlg, finish) => {
       const form = document.createElement("form");
       form.method = "dialog";
@@ -156,12 +157,18 @@ const KagazAsk = (() => {
       note.className = "small cap-warn";
       note.setAttribute("role", "alert");
       form.append(label, note);
+      if (empty) {
+        const hint = document.createElement("p");
+        hint.className = "small muted";
+        hint.textContent = empty;
+        label.after(hint);
+      }
       dlg.appendChild(form);
       buttons(form, "Cancel", actionLabel, false, finish);
       form.addEventListener("submit", (e) => {
         e.preventDefault();
         const v = input.value.trim();
-        if (!v) {
+        if (!v && !empty) {
           note.textContent = "Type a name.";
           input.focus();
           return;

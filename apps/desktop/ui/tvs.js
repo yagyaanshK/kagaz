@@ -38,6 +38,11 @@ const KagazTvs = (() => {
   let sheetLine = null; // where an open sheet shows it
   let sw = null; // a phone session's switches: { live, screenHidden, soundOnTv, sound }
   let failed = {}; // TV name -> why its last try failed
+  let syncSheet = null; // sets an open sheet's switches as they stand
+
+  // What the person calls it; t.name stays the TV's own, which it is
+  // found and reached by.
+  const shown = (t) => t.nickname || t.name;
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -152,10 +157,12 @@ const KagazTvs = (() => {
     }
     KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet");
-      dlg.appendChild(el("h3", "ask-title", t.name));
+      dlg.appendChild(el("h3", "ask-title", shown(t)));
       const st = state(t);
       const model = t.model && !t.name.includes(t.model) ? t.model : "";
-      dlg.appendChild(el("p", "tv-sheet-state muted small", [model, st.text].filter(Boolean).join(" · ")));
+      const about = (words) => [t.nickname ? t.name : "", model, words].filter(Boolean).join(" · ");
+      const now = el("p", "tv-sheet-state muted small", about(st.text));
+      dlg.appendChild(now);
       // The session's news as it comes: here there is room for it.
       sheetLine = el("p", "tv-sheet-line small", showing === t.name ? line : "");
       sheetLine.setAttribute("aria-live", "polite");
@@ -186,8 +193,51 @@ const KagazTvs = (() => {
         });
         return b;
       };
+      const controls = () => {
+        // What the TV gets, each with its switch and, beside it, the
+        // shortcut that turns the same (tvs.rs: the desktop's shortcuts
+        // portal on Linux, which asks once; Windows and macOS directly).
+        // Off and still while this TV is not mirroring.
+        section("While mirroring");
+        const mac = OS === "macos";
+        const keys = (k) => (mac ? "⌃⌥" + k : "Ctrl+Alt+" + k);
+        const turns = (what, c, key, isOn) => {
+          const box = el("input", "tv-switch");
+          box.type = "checkbox";
+          box.setAttribute("role", "switch");
+          box.setAttribute("aria-label", c.name);
+          const end = el("span", "tv-way-end");
+          if (key) {
+            end.appendChild(el("kbd", "tv-key", keys(key)));
+            box.setAttribute("aria-keyshortcuts", `Control+Alt+${key}`);
+          }
+          end.appendChild(box);
+          const r = row("label", "tv-way-turn", c, end);
+          box.addEventListener("change", () => turn(what, box.checked));
+          return () => {
+            const live = showing === t.name && !!(sw && sw.live);
+            box.disabled = !live || (what === "sound" && !sw.sound);
+            box.checked = live && isOn();
+            r.classList.toggle("off", box.disabled);
+          };
+        };
+        const sync = [
+          turns("screen", { icon: "tv", name: "Screen on TV", what: "Off, the TV shows a blur" }, "", () => !sw.screenHidden),
+          turns("sound", { icon: "speaker", name: "Sound on TV", what: "Off, it plays here" }, "S", () => sw.sound && sw.soundOnTv),
+          turns("all", { icon: "eye", name: "Everything", what: "Screen and sound" }, "H", () => !sw.screenHidden && (!sw.sound || sw.soundOnTv)),
+        ];
+        syncSheet = () => {
+          sync.forEach((f) => f());
+          now.textContent = about(state(t).text);
+        };
+        syncSheet();
+      };
+      // A TV that is mirroring: what it gets comes first.
+      const first = !PHONE && showing === t.name;
+      if (first) controls();
       section("Other ways");
       ways.forEach(opens);
+      if (!PHONE && !first) controls();
       if (OS === "android" && sw) {
         // Where a mirroring session's switches can also be reached.
         section("While mirroring");
@@ -234,16 +284,8 @@ const KagazTvs = (() => {
           });
         }
       }
-      if (!PHONE) {
-        // The session's shortcuts (tvs.rs: the desktop's shortcuts portal
-        // on Linux, which asks once; Windows and macOS directly).
-        section("While mirroring");
-        const mac = OS === "macos";
-        const keys = (k) => (mac ? "⌃⌥" + k : "Ctrl+Alt+" + k);
-        row("div", "tv-way-info", { icon: "keyboard", name: keys("H"), what: "Hide or show everything" });
-        row("div", "tv-way-info", { icon: "keyboard", name: keys("S"), what: "Sound on the TV or on this computer" });
-      }
       list.appendChild(el("div", "tv-way-rule"));
+      opens({ icon: "tag", name: "Nickname", what: t.nickname ? `The TV's own name is ${t.name}` : "Your own name for this TV", go: () => rename(t) });
       opens({ icon: "bin", name: "Remove this TV", danger: true, go: () => remove(t) });
       dlg.appendChild(list);
       if (!PHONE) {
@@ -254,8 +296,20 @@ const KagazTvs = (() => {
     });
   }
 
+  async function rename(t) {
+    const nickname = await KagazAsk.name("Nickname for this TV", shown(t), "Save", `Leave it empty to use the TV's own name, ${t.name}.`);
+    if (nickname === null) return;
+    try {
+      saved = await invoke("tv_nickname", { name: t.name, nickname });
+    } catch (e) {
+      toast(String(e), true);
+    }
+    render();
+    if (typeof KagazHome !== "undefined") KagazHome.devicesChanged();
+  }
+
   async function remove(t) {
-    if (!(await KagazAsk.confirm(`Remove ${t.name} from your TVs?`, "Remove TV", "The TV stays as it is; a search finds it again."))) return;
+    if (!(await KagazAsk.confirm(`Remove ${shown(t)} from your TVs?`, "Remove TV", "The TV stays as it is; a search finds it again."))) return;
     try {
       saved = await invoke("tv_forget", { name: t.name });
     } catch (e) {
@@ -272,34 +326,36 @@ const KagazTvs = (() => {
     const st = state(t);
     const live = showing === t.name;
     const tile = el("div", "home-tile has-actions" + (live ? " on live" : st.tone === "bad" ? " bad" : ""));
-    const main = button("tile-main", null, () => sheet(t), `${t.name}: ${st.text}`);
+    const main = button("tile-main", null, () => sheet(t), `${shown(t)}: ${st.text}`);
     const ic = el("span", "tile-icon");
     ic.innerHTML = KagazIcons.svg("tv");
     const text = el("span", "tile-text");
     const sub = el("span", "tile-sub");
     sub.append(el("span", "rc-dot" + (st.tone === "ok" || live ? " ok" : "")), st.text);
     if (live) sub.setAttribute("aria-live", "polite");
-    text.append(el("span", "tile-name", t.name), sub);
+    text.append(el("span", "tile-name", shown(t)), sub);
     const chev = el("span", "home-chevron rc-chev");
     chev.innerHTML = KagazIcons.svg("forward");
     main.append(ic, text, chev);
     const acts = el("span", "tile-actions");
     const go = live
-      ? button("tile-act", withIcon("pause", "Stop"), () => invoke("tv_stop").catch(() => {}), `Stop mirroring to ${t.name}`)
-      : button("tile-act", withIcon("tv", "Mirror"), () => show(t, "screen"), `Mirror this ${DEVICE} to ${t.name}`);
+      ? button("tile-act", withIcon("pause", "Stop"), () => invoke("tv_stop").catch(() => {}), `Stop mirroring to ${shown(t)}`)
+      : button("tile-act" + (st.tone === "ok" ? "" : " away"), withIcon("tv", "Mirror"), () => show(t, "screen"), `Mirror this ${DEVICE} to ${shown(t)}`);
     if (!live) go.disabled = !!showing;
     acts.append(go);
     tile.append(main, acts);
     return tile;
   }
 
-  // Turns a switch, and draws how they stand after.
+  // Turns a switch, and draws how they stand after (as before, when it
+  // could not be turned).
   async function turn(what, on) {
     try {
       sw = (await invoke("tv_control", { what, on })) || sw;
     } catch (e) {
       toast(String(e));
     }
+    if (syncSheet) syncSheet();
     render();
   }
 
@@ -334,7 +390,7 @@ const KagazTvs = (() => {
     const ic = el("span", "tile-icon");
     ic.innerHTML = KagazIcons.svg("tv");
     const text = el("span", "tile-text");
-    text.append(el("span", "tile-name", f.name), el("span", "tile-sub", [f.model, f.mirror ? "takes screen mirroring" : f.ways.join(", ")].filter(Boolean).join(" · ")));
+    text.append(el("span", "tile-name", f.name), el("span", "tile-sub", [f.model !== f.name && f.model, f.mirror ? "takes screen mirroring" : f.ways.join(", ")].filter(Boolean).join(" · ")));
     const add = button("", "Add", async () => {
       add.disabled = true;
       try {
@@ -479,12 +535,16 @@ const KagazTvs = (() => {
       sheetLine.textContent = line;
       sheetLine.classList.toggle("hidden", !line);
     }
-    if ([showing, playing, failed[n.tv]].join("|") !== before) render();
+    if ([showing, playing, failed[n.tv]].join("|") !== before) {
+      if (syncSheet) syncSheet();
+      render();
+    }
   });
 
   // The switches changed, here or outside the app.
   listen("tv-controls", (e) => {
     sw = Object.assign({}, sw, e.payload);
+    if (syncSheet) syncSheet();
     render();
   });
 
@@ -545,5 +605,5 @@ const KagazTvs = (() => {
   $("tvs").addEventListener("refresh", rescan);
   $("tvs-add-at").addEventListener("click", addAt);
 
-  return { show: showPage, rescan, homeWords, saved: () => invoke("tvs_saved").catch(() => []) };
+  return { show: showPage, rescan, homeWords, shown, saved: () => invoke("tvs_saved").catch(() => []) };
 })();

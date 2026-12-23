@@ -855,9 +855,9 @@ too. The same everywhere Kagaz runs, as it is plain UDP.
   processor's goes on from a whole picture.
 
 Tried: the search on that network (three of three, none of three before),
-and a whole Cast session with the stand-in TV reached by its address. Not
-yet: a session on a Google TV itself, and the change of encoder, which has
-not happened here.
+a whole Cast session with the stand-in TV reached by its address, and the
+owner's screen and sound on a Google TV (1.3.5, from Ubuntu: smooth). Not
+yet: the change of encoder, which has not happened here.
 
 ## Limits
 

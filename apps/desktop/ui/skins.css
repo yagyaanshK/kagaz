@@ -94,6 +94,8 @@ body {
 /* One size a group, as on phones below. */
 .home-tiles:has(> .has-actions) > .home-tile { grid-column: span 2; }
 .tile-main { display: flex; align-items: center; gap: 12px; flex: 1 1 auto; min-width: 0; min-height: 64px; padding: 8px 12px; border: none; border-radius: 0; background: none; text-align: left; color: var(--text); }
+/* The tile clips what is outside it: the focus ring goes inside. */
+.home-tile > .tile-main:focus-visible { outline-offset: -2px; border-radius: var(--r-card); }
 .tile-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: var(--r-icon, 50%); background: var(--icon-bg); color: var(--icon-fg); }
 .tile-icon svg { width: 22px; height: 22px; }
 .home-tile.on .tile-icon { background: var(--accent-soft); color: var(--accent); }
@@ -497,6 +499,9 @@ body {
    and mirroring is a word that fits one line (tvs.js), so the card keeps
    its shape from idle through mirroring. */
 #tvs .tile-act { min-width: 88px; }
+/* A TV not found on the network (or not taking mirroring) keeps its
+   Mirror, for a try, without the main action's colour. */
+#tvs .rc-tiles .tile-act.away { background: rgba(127, 127, 127, 0.16); color: var(--muted); }
 [data-layout="bar"] #tvs .tile-act { min-width: 82px; }
 .tv-sheet-line { margin: 2px 0 0; color: var(--text); font-variant-numeric: tabular-nums; }
 /* A phone session's switches, under the mirroring TV's card: Material's
@@ -522,6 +527,7 @@ body {
 .tv-ways .tv-way { display: flex; flex-direction: row; align-items: center; gap: 16px; width: 100%; min-height: 64px; margin: 0; padding: 8px 24px 8px 16px; text-align: left; border: none; border-radius: 0; background: none; color: var(--text); font: inherit; cursor: pointer; white-space: normal; }
 .tv-way:hover, .tv-way:active { background: var(--hover, rgba(127, 127, 127, 0.08)); }
 .tv-way:disabled { opacity: 0.45; cursor: default; }
+.tv-ways .tv-way:focus-visible { outline-offset: -2px; }
 .tv-ways .tv-way.tv-way-info { cursor: default; }
 .tv-ways .tv-way.tv-way-info:hover { background: none; }
 .tv-way-info .tv-way-name { font-variant-numeric: tabular-nums; }
@@ -565,6 +571,12 @@ input.tv-switch:checked::before { left: 22px; width: 24px; height: 24px; backgro
 :root:not([data-os="android"]):not([data-os="ios"]) .tv-ways { margin: 4px -20px 0; }
 :root:not([data-os="android"]):not([data-os="ios"]) .tv-ways .tv-way { min-height: 56px; padding: 8px 20px; }
 :root:not([data-os="android"]):not([data-os="ios"]) dialog.ask.tv-sheet .ask-title { font-size: 18px; font-weight: 600; }
+/* A row with a switch: its shortcut in a key's outline beside it. */
+.tv-ways .tv-way.tv-way-turn { cursor: default; }
+.tv-ways .tv-way.tv-way-turn.off:hover { background: none; }
+.tv-way-turn.off > .ic, .tv-way-turn.off .tv-way-name, .tv-way-turn.off .tv-switch { opacity: 0.5; }
+.tv-way-end { display: inline-flex; flex: none; align-items: center; gap: 12px; }
+.tv-key { padding: 2px 8px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; background: none; color: var(--muted); font: inherit; font-size: 12px; white-space: nowrap; }
 /* A phone's sheet slides up as it opens. */
 @keyframes kz-sheet-up { from { transform: translateY(100%); } to { transform: none; } }
 [data-os="android"] dialog.ask.sheet[open], [data-os="ios"] dialog.ask.sheet[open] { animation: kz-sheet-up 250ms cubic-bezier(0.05, 0.7, 0.1, 1); }

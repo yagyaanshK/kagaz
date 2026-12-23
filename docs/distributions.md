@@ -36,6 +36,8 @@ finds it beside itself as `kagaz-share.exe`: rename the versioned copy to that.
 **1.3.5** finds TVs on networks that do not pass announcements on, adds a TV
 by its address, writes TV searches and sessions in Kagaz's log, and goes on
 with the processor's encoder when the graphics chip's stops.
+**1.3.6** gives a TV a nickname, mutes Mirror on a TV that is not found, and
+puts a switch beside each shortcut for the screen and the sound.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
