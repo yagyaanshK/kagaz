@@ -130,7 +130,8 @@ impl Screen {
     /// bars where the shapes differ; the last one again when nothing new
     /// came.
     pub fn picture(&mut self, width: usize, height: usize) -> &[u8] {
-        if self.scaled.len() != width * height * 4 {
+        let resized = self.scaled.len() != width * height * 4;
+        if resized {
             self.scaled = vec![0; width * height * 4];
             for px in self.scaled.chunks_exact_mut(4) {
                 px[3] = 255;
@@ -138,6 +139,12 @@ impl Screen {
         }
         if let Some(f) = self.newest() {
             if let Err(e) = self.take(&f, width, height) {
+                eprintln!("kagaz: a picture of the screen could not be read: {e}");
+            }
+        } else if resized && self.staging.is_some() {
+            // Nothing new on the screen, but another size asked for: the
+            // last picture's copy again.
+            if let Err(e) = self.read(width, height) {
                 eprintln!("kagaz: a picture of the screen could not be read: {e}");
             }
         }
@@ -163,8 +170,16 @@ impl Screen {
                 self.device.CreateTexture2D(&desc, None, Some(&mut made)).map_err(err("a copy of the picture"))?;
                 self.staging = made.map(|t| (t, desc.Width, desc.Height));
             }
-            let (staging, w, h) = self.staging.as_ref().ok_or("no copy of the picture")?;
+            let (staging, ..) = self.staging.as_ref().ok_or("no copy of the picture")?;
             self.context.CopyResource(staging, &texture);
+        }
+        self.read(width, height)
+    }
+
+    /// Scales the copy of the last picture.
+    fn read(&mut self, width: usize, height: usize) -> Result<(), String> {
+        unsafe {
+            let (staging, w, h) = self.staging.as_ref().ok_or("no copy of the picture")?;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(err("reading the picture"))?;
             let pitch = mapped.RowPitch as usize;

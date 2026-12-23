@@ -660,8 +660,19 @@ a tray icon while mirroring.
   pixels averaged, each colour rounded to 64 steps a channel (about
   500 colours for a 1080p screen), a quarter of the colour taken out,
   dimmed 38 %, spread back smoothly; redone only when a block changes.
-  While hidden, pictures in graphics memory go through the processor,
-  where the glass is made.
+  The processor makes the glass from the screen at half size. When the
+  screen is in graphics memory the chip halves it and copies it out
+  (`vaapi::Reader`): read in place, one 1080p picture took 0.6 to 2 s
+  (1.3.6 and before), where 17 ms are allowed.
+- **Sound never waits for a picture** (`tv/cast/line.rs`, 1.3.7): the
+  Cast session's packets, the TV's reports and the sound have a thread of
+  their own. Before, one loop did all of it, and with the screen hidden
+  the sound left in clumps too late for the TV. Pictures and sound keep
+  step by their stamps, on one clock, not by when they arrive: a flash
+  and a beep made together land 9 ms apart at a stand-in receiver, shown
+  or hidden, within 75 ms on a computer that needs 90 ms a picture; and
+  with 1.6 s a picture every sound packet still comes over 250 ms before
+  its moment (`picture_and_sound_stay_together_and_sound_never_waits`).
 - **Sound on Linux** (`tv/sound.rs`, `pw.rs`): measured first: a sink's
   monitor still carries full sound when the sink is muted or at volume
   0, so muting would not have quietened anything for the TV's sake;

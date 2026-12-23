@@ -125,8 +125,10 @@ pub fn toggle_all() -> Result<State, String> {
 }
 
 /// A computer's pictures with the switches applied: frosted glass while
-/// the screen is hidden (pictures in graphics memory then go through the
-/// processor, where the frosting is made).
+/// the screen is hidden. The glass is made by the processor from a small
+/// picture, which the graphics chip shrinks when it has the screen: the
+/// whole screen would take the processor far too long to read from
+/// graphics memory.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct Guarded<'a> {
     inner: &'a mut dyn super::miracast::Pictures,
@@ -146,7 +148,8 @@ impl super::miracast::Pictures for Guarded<'_> {
         if !screen_hidden() {
             return self.inner.picture(due, width, height);
         }
-        let p = self.inner.picture(due, width, height);
+        let (w, h) = super::picture::Frost::small(width, height);
+        let p = self.inner.picture(due, w, h);
         self.frost.apply(p, width, height)
     }
 

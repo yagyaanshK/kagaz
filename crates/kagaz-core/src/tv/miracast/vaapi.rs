@@ -46,6 +46,7 @@ struct Lib {
     sync_surface: unsafe extern "C" fn(Dpy, VASurfaceID) -> St,
     derive_image: unsafe extern "C" fn(Dpy, VASurfaceID, *mut VAImage) -> St,
     create_image: unsafe extern "C" fn(Dpy, *mut VAImageFormat, c_int, c_int, *mut VAImage) -> St,
+    get_image: unsafe extern "C" fn(Dpy, VASurfaceID, c_int, c_int, c_uint, c_uint, VAImageID) -> St,
     put_image: unsafe extern "C" fn(Dpy, VASurfaceID, VAImageID, c_int, c_int, c_uint, c_uint, c_int, c_int, c_uint, c_uint) -> St,
     destroy_image: unsafe extern "C" fn(Dpy, VAImageID) -> St,
     /// For tests: hands a picture out the way the desktop hands the screen in.
@@ -108,6 +109,7 @@ impl Lib {
                 sync_surface: f!(va, "vaSyncSurface"),
                 derive_image: f!(va, "vaDeriveImage"),
                 create_image: f!(va, "vaCreateImage"),
+                get_image: f!(va, "vaGetImage"),
                 put_image: f!(va, "vaPutImage"),
                 destroy_image: f!(va, "vaDestroyImage"),
                 export_surface_handle: f!(va, "vaExportSurfaceHandle"),
@@ -124,7 +126,97 @@ impl Lib {
     }
 }
 
+/// The first render node's display, and VA-API's version there.
+fn display() -> Result<(Lib, std::fs::File, Dpy, (c_int, c_int)), String> {
+    let lib = Lib::load()?;
+    let node = (128..136)
+        .filter_map(|n| std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/dri/renderD{n}")).ok())
+        .next()
+        .ok_or("no graphics render node (/dev/dri/renderD*) can be opened")?;
+    // SAFETY: the node outlives the display (the caller keeps both).
+    unsafe {
+        let dpy = (lib.get_display_drm)(node.as_raw_fd());
+        if dpy.is_null() {
+            return Err("VA-API could not use the graphics render node".into());
+        }
+        (lib.set_info_callback)(dpy, Some(quiet), std::ptr::null_mut());
+        (lib.set_error_callback)(dpy, Some(quiet), std::ptr::null_mut());
+        let (mut major, mut minor) = (0, 0);
+        lib.check("start", (lib.initialize)(dpy, &mut major, &mut minor))?;
+        Ok((lib, node, dpy, (major, minor)))
+    }
+}
+
 unsafe extern "C" fn quiet(_: *mut c_void, _: *const c_char) {}
+
+/// Brings a picture in graphics memory into the chip's view, without a
+/// copy.
+fn import(lib: &Lib, dpy: Dpy, g: &GpuPicture) -> Result<VASurfaceID, String> {
+    use crate::tv::pw;
+    let fourcc = |c: &[u8; 4]| u32::from_le_bytes(*c);
+    let (va_fourcc, drm_fourcc) = match g.format {
+        pw::BGRX => (VA_FOURCC_BGRX, fourcc(b"XR24")),
+        pw::BGRA => (VA_FOURCC_BGRA, fourcc(b"AR24")),
+        pw::RGBX => (VA_FOURCC_RGBX, fourcc(b"XB24")),
+        pw::RGBA => (VA_FOURCC_RGBA, fourcc(b"AB24")),
+        _ => return Err("a pixel layout the chip is not given".into()),
+    };
+    let fd = g.fd.as_raw_fd();
+    // SAFETY: lseek on a descriptor Kagaz holds; the descriptor and
+    // `desc` outlive the call that reads them.
+    unsafe {
+        let size = match libc::lseek(fd, 0, libc::SEEK_END) {
+            n if n > 0 => n as u32,
+            _ => g.offset + g.stride * g.height,
+        };
+        let mut desc: VADRMPRIMESurfaceDescriptor = std::mem::zeroed();
+        desc.fourcc = va_fourcc;
+        desc.width = g.width;
+        desc.height = g.height;
+        desc.num_objects = 1;
+        desc.objects[0].fd = fd;
+        desc.objects[0].size = size;
+        desc.objects[0].drm_format_modifier = g.modifier;
+        desc.num_layers = 1;
+        desc.layers[0].drm_format = drm_fourcc;
+        desc.layers[0].num_planes = 1;
+        desc.layers[0].offset[0] = g.offset;
+        desc.layers[0].pitch[0] = g.stride;
+        let mut attribs = [
+            VASurfaceAttrib {
+                type_: VASurfaceAttribType_VASurfaceAttribMemoryType,
+                flags: VA_SURFACE_ATTRIB_SETTABLE,
+                value: VAGenericValue {
+                    type_: VAGenericValueType_VAGenericValueTypeInteger,
+                    value: _VAGenericValue__bindgen_ty_1 { i: VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32 },
+                },
+            },
+            VASurfaceAttrib {
+                type_: VASurfaceAttribType_VASurfaceAttribExternalBufferDescriptor,
+                flags: VA_SURFACE_ATTRIB_SETTABLE,
+                value: VAGenericValue {
+                    type_: VAGenericValueType_VAGenericValueTypePointer,
+                    value: _VAGenericValue__bindgen_ty_1 { p: &mut desc as *mut _ as *mut c_void },
+                },
+            },
+        ];
+        let mut surface = VA_INVALID_SURFACE;
+        lib.check(
+            "taking the screen from graphics memory",
+            (lib.create_surfaces)(
+                dpy,
+                VA_RT_FORMAT_RGB32,
+                g.width,
+                g.height,
+                &mut surface,
+                1,
+                attribs.as_mut_ptr() as *mut c_void,
+                2,
+            ),
+        )?;
+        Ok(surface)
+    }
+}
 
 /// What the encoder asks of the chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,21 +274,8 @@ const LOG2_MAX_FRAME_NUM: u32 = 8;
 impl Vaapi {
     /// Opens the first render node's encoder at this size.
     pub fn open(width: usize, height: usize, fps: u32, bits_per_second: u32, power: Power) -> Result<Vaapi, String> {
-        let lib = Lib::load()?;
-        let node = (128..136)
-            .filter_map(|n| std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/dri/renderD{n}")).ok())
-            .next()
-            .ok_or("no graphics render node (/dev/dri/renderD*) can be opened")?;
+        let (lib, node, dpy, (major, minor)) = display()?;
         unsafe {
-            let dpy = (lib.get_display_drm)(node.as_raw_fd());
-            if dpy.is_null() {
-                return Err("VA-API could not use the graphics render node".into());
-            }
-            (lib.set_info_callback)(dpy, Some(quiet), std::ptr::null_mut());
-            (lib.set_error_callback)(dpy, Some(quiet), std::ptr::null_mut());
-            let (mut major, mut minor) = (0, 0);
-            lib.check("start", (lib.initialize)(dpy, &mut major, &mut minor))?;
-
             let profile = VAProfile::VAProfileH264ConstrainedBaseline as c_int;
             let mut eps = vec![0 as c_int; (lib.max_num_entrypoints)(dpy).max(1) as usize];
             let mut n = 0;
@@ -568,75 +647,6 @@ impl Vaapi {
         Ok(self.vpp.unwrap())
     }
 
-    /// Brings a picture in graphics memory into the chip's view, without a
-    /// copy.
-    fn import(&self, g: &GpuPicture) -> Result<VASurfaceID, String> {
-        use crate::tv::pw;
-        let fourcc = |c: &[u8; 4]| u32::from_le_bytes(*c);
-        let (va_fourcc, drm_fourcc) = match g.format {
-            pw::BGRX => (VA_FOURCC_BGRX, fourcc(b"XR24")),
-            pw::BGRA => (VA_FOURCC_BGRA, fourcc(b"AR24")),
-            pw::RGBX => (VA_FOURCC_RGBX, fourcc(b"XB24")),
-            pw::RGBA => (VA_FOURCC_RGBA, fourcc(b"AB24")),
-            _ => return Err("a pixel layout the chip is not given".into()),
-        };
-        let fd = g.fd.as_raw_fd();
-        // SAFETY: lseek on a descriptor Kagaz holds; the descriptor and
-        // `desc` outlive the call that reads them.
-        unsafe {
-            let size = match libc::lseek(fd, 0, libc::SEEK_END) {
-                n if n > 0 => n as u32,
-                _ => g.offset + g.stride * g.height,
-            };
-            let mut desc: VADRMPRIMESurfaceDescriptor = std::mem::zeroed();
-            desc.fourcc = va_fourcc;
-            desc.width = g.width;
-            desc.height = g.height;
-            desc.num_objects = 1;
-            desc.objects[0].fd = fd;
-            desc.objects[0].size = size;
-            desc.objects[0].drm_format_modifier = g.modifier;
-            desc.num_layers = 1;
-            desc.layers[0].drm_format = drm_fourcc;
-            desc.layers[0].num_planes = 1;
-            desc.layers[0].offset[0] = g.offset;
-            desc.layers[0].pitch[0] = g.stride;
-            let mut attribs = [
-                VASurfaceAttrib {
-                    type_: VASurfaceAttribType_VASurfaceAttribMemoryType,
-                    flags: VA_SURFACE_ATTRIB_SETTABLE,
-                    value: VAGenericValue {
-                        type_: VAGenericValueType_VAGenericValueTypeInteger,
-                        value: _VAGenericValue__bindgen_ty_1 { i: VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32 },
-                    },
-                },
-                VASurfaceAttrib {
-                    type_: VASurfaceAttribType_VASurfaceAttribExternalBufferDescriptor,
-                    flags: VA_SURFACE_ATTRIB_SETTABLE,
-                    value: VAGenericValue {
-                        type_: VAGenericValueType_VAGenericValueTypePointer,
-                        value: _VAGenericValue__bindgen_ty_1 { p: &mut desc as *mut _ as *mut c_void },
-                    },
-                },
-            ];
-            let mut surface = VA_INVALID_SURFACE;
-            self.lib.check(
-                "taking the screen from graphics memory",
-                (self.lib.create_surfaces)(
-                    self.dpy,
-                    VA_RT_FORMAT_RGB32,
-                    g.width,
-                    g.height,
-                    &mut surface,
-                    1,
-                    attribs.as_mut_ptr() as *mut c_void,
-                    2,
-                ),
-            )?;
-            Ok(surface)
-        }
-    }
-
     /// Scales a picture in graphics memory into the input surface, keeping
     /// its shape (black bars where it differs), as BT.601 video range like
     /// the headers say.
@@ -658,7 +668,7 @@ impl Vaapi {
         }
         self.placed = Some(out);
         let (_, context) = self.vpp()?;
-        let input = self.import(g)?;
+        let input = import(&self.lib, self.dpy, g)?;
         let l = &self.lib;
         let whole = VARectangle { x: 0, y: 0, width: sw as u16, height: sh as u16 };
         unsafe {
@@ -856,6 +866,212 @@ impl Vaapi {
     }
 }
 
+/// Lets the processor have a picture that is in graphics memory: the chip
+/// scales it and copies it out to ordinary memory. Read in place, graphics
+/// memory gives a few megabytes a second (one 1080p picture took over half
+/// a second here); this takes a few milliseconds.
+pub struct Reader {
+    lib: Lib,
+    _node: std::fs::File,
+    dpy: Dpy,
+    /// Made for the first picture and again when its shape changes.
+    made: Option<Made>,
+}
+
+struct Made {
+    /// The size asked for, and the picture's own.
+    asked: (usize, usize),
+    source: (u32, u32),
+    /// Where the picture goes in the size asked for: x, y, width, height.
+    place: (usize, usize, usize, usize),
+    config: VAConfigID,
+    context: VAContextID,
+    surface: VASurfaceID,
+    image: VAImage,
+}
+
+// The display handle is used from one thread at a time.
+unsafe impl Send for Reader {}
+
+impl Reader {
+    pub fn open() -> Result<Reader, String> {
+        let (lib, node, dpy, _) = display()?;
+        Ok(Reader { lib, _node: node, dpy, made: None })
+    }
+
+    /// `g` as RGBA of `w` x `h` in `out`, its shape kept, black around it.
+    pub fn read(&mut self, g: &GpuPicture, out: &mut [u8], w: usize, h: usize) -> Result<(), String> {
+        if out.len() != w * h * 4 || g.width == 0 || g.height == 0 {
+            return Err("a picture of no size".into());
+        }
+        if self.made.as_ref().is_none_or(|m| m.asked != (w, h) || m.source != (g.width, g.height)) {
+            self.unmake();
+            self.make(g, w, h)?;
+            for px in out.chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let input = import(&self.lib, self.dpy, g)?;
+        let r = self.copy(g, input, out, w);
+        // SAFETY: the surface was just made and is used no more.
+        unsafe { (self.lib.destroy_surfaces)(self.dpy, &mut { input }, 1) };
+        r
+    }
+
+    fn make(&mut self, g: &GpuPicture, w: usize, h: usize) -> Result<(), String> {
+        let (sw, sh) = (g.width as usize, g.height as usize);
+        let (fw, fh) = if sw * h > sh * w { (w, (sh * w / sw).max(1)) } else { ((sw * h / sh).max(1), h) };
+        let (l, dpy) = (&self.lib, self.dpy);
+        // SAFETY: plain C structures; what is made is kept in `made`, or
+        // undone here when a later step fails.
+        unsafe {
+            let mut config = 0;
+            l.check(
+                "picture processor",
+                (l.create_config)(
+                    dpy,
+                    VAProfile::VAProfileNone as c_int,
+                    VAEntrypoint::VAEntrypointVideoProc as c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut config,
+                ),
+            )?;
+            let mut attrib = VASurfaceAttrib {
+                type_: VASurfaceAttribType_VASurfaceAttribPixelFormat,
+                flags: VA_SURFACE_ATTRIB_SETTABLE,
+                value: VAGenericValue {
+                    type_: VAGenericValueType_VAGenericValueTypeInteger,
+                    value: _VAGenericValue__bindgen_ty_1 { i: VA_FOURCC_BGRX as i32 },
+                },
+            };
+            let mut surface = 0;
+            let s = (l.create_surfaces)(
+                dpy,
+                VA_RT_FORMAT_RGB32,
+                fw as c_uint,
+                fh as c_uint,
+                &mut surface,
+                1,
+                &mut attrib as *mut _ as *mut c_void,
+                1,
+            );
+            if let Err(e) = l.check("a picture to read", s) {
+                (l.destroy_config)(dpy, config);
+                return Err(e);
+            }
+            let mut context = 0;
+            let s = (l.create_context)(dpy, config, fw as c_int, fh as c_int, VA_PROGRESSIVE as c_int, &mut surface, 1, &mut context);
+            if let Err(e) = l.check("picture processor", s) {
+                (l.destroy_surfaces)(dpy, &mut surface, 1);
+                (l.destroy_config)(dpy, config);
+                return Err(e);
+            }
+            let mut format: VAImageFormat = std::mem::zeroed();
+            format.fourcc = VA_FOURCC_BGRX;
+            format.byte_order = 1; // VA_LSB_FIRST
+            format.bits_per_pixel = 32;
+            format.depth = 24;
+            format.red_mask = 0x00ff_0000;
+            format.green_mask = 0x0000_ff00;
+            format.blue_mask = 0x0000_00ff;
+            let mut image: VAImage = std::mem::zeroed();
+            let s = (l.create_image)(dpy, &mut format, fw as c_int, fh as c_int, &mut image);
+            if let Err(e) = l.check("a picture to read", s) {
+                (l.destroy_context)(dpy, context);
+                (l.destroy_surfaces)(dpy, &mut surface, 1);
+                (l.destroy_config)(dpy, config);
+                return Err(e);
+            }
+            self.made = Some(Made {
+                asked: (w, h),
+                source: (g.width, g.height),
+                place: ((w - fw) / 2, (h - fh) / 2, fw, fh),
+                config,
+                context,
+                surface,
+                image,
+            });
+        }
+        Ok(())
+    }
+
+    fn copy(&self, g: &GpuPicture, input: VASurfaceID, out: &mut [u8], w: usize) -> Result<(), String> {
+        let (l, dpy) = (&self.lib, self.dpy);
+        let m = self.made.as_ref().ok_or("no picture to read into")?;
+        let (x, y, fw, fh) = m.place;
+        let whole = VARectangle { x: 0, y: 0, width: g.width as u16, height: g.height as u16 };
+        let to = VARectangle { x: 0, y: 0, width: fw as u16, height: fh as u16 };
+        // SAFETY: the rectangles and the parameters outlive the calls that
+        // read them; the mapping is read within the image's own size.
+        unsafe {
+            let mut p: VAProcPipelineParameterBuffer = std::mem::zeroed();
+            p.surface = input;
+            p.surface_region = &whole;
+            p.output_region = &to;
+            p.output_background_color = 0xff00_0000;
+            p.filter_flags = VA_FILTER_SCALING_HQ;
+            p.input_color_properties.color_range = VA_SOURCE_RANGE_FULL as u8;
+            p.output_color_properties.color_range = VA_SOURCE_RANGE_FULL as u8;
+            let mut buf = 0;
+            l.check(
+                "reading the screen",
+                (l.create_buffer)(
+                    dpy,
+                    m.context,
+                    VABufferType_VAProcPipelineParameterBufferType,
+                    std::mem::size_of::<VAProcPipelineParameterBuffer>() as c_uint,
+                    1,
+                    &mut p as *mut _ as *mut c_void,
+                    &mut buf,
+                ),
+            )?;
+            let done = (|| {
+                l.check("reading the screen", (l.begin_picture)(dpy, m.context, m.surface))?;
+                l.check("reading the screen", (l.render_picture)(dpy, m.context, &mut buf, 1))?;
+                l.check("reading the screen", (l.end_picture)(dpy, m.context))?;
+                l.check("reading the screen", (l.sync_surface)(dpy, m.surface))
+            })();
+            (l.destroy_buffer)(dpy, buf);
+            done?;
+            l.check(
+                "reading the screen",
+                (l.get_image)(dpy, m.surface, 0, 0, fw as c_uint, fh as c_uint, m.image.image_id),
+            )?;
+            let mut at: *mut c_void = std::ptr::null_mut();
+            l.check("reading the screen", (l.map_buffer)(dpy, m.image.buf, &mut at))?;
+            let pitch = m.image.pitches[0] as usize;
+            let pixels = std::slice::from_raw_parts((at as *const u8).add(m.image.offsets[0] as usize), pitch * (fh - 1) + fw * 4);
+            for (row, line) in out.chunks_exact_mut(w * 4).skip(y).take(fh).enumerate() {
+                for (o, i) in line[x * 4..(x + fw) * 4].chunks_exact_mut(4).zip(pixels[row * pitch..].chunks_exact(4)) {
+                    o.copy_from_slice(&[i[2], i[1], i[0], 255]);
+                }
+            }
+            l.check("reading the screen", (l.unmap_buffer)(dpy, m.image.buf))
+        }
+    }
+
+    fn unmake(&mut self) {
+        if let Some(mut m) = self.made.take() {
+            // SAFETY: made by `make`, used no more.
+            unsafe {
+                (self.lib.destroy_image)(self.dpy, m.image.image_id);
+                (self.lib.destroy_context)(self.dpy, m.context);
+                (self.lib.destroy_surfaces)(self.dpy, &mut m.surface, 1);
+                (self.lib.destroy_config)(self.dpy, m.config);
+            }
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.unmake();
+        // SAFETY: the display was opened with this reader, and is its own.
+        unsafe { (self.lib.terminate)(self.dpy) };
+    }
+}
+
 impl Drop for Vaapi {
     fn drop(&mut self) {
         unsafe {
@@ -1017,6 +1233,52 @@ mod from_graphics_memory {
             let mut d2 = openh264::decoder::Decoder::new().unwrap();
             let proc_ = read(&mut d2, &cpu);
             eprintln!("{name:6} chip {chip:?}  processor {proc_:?}");
+        }
+    }
+
+    /// The screen read out for the processor: at full size it matches the
+    /// processor's own scaling, and the glass's blocks match the screen's at
+    /// full size and at half (what the glass is made from); and the time.
+    #[test]
+    fn the_chip_reads_a_picture_out() {
+        let Ok(v) = Vaapi::open(1920, 1080, 60, 24_000_000, Power::Performance) else {
+            eprintln!("skipped: no VA-API H.264 encoder here");
+            return;
+        };
+        let (sw, sh) = (1920usize, 1200usize);
+        let mut reader = Reader::open().unwrap();
+        for (what, src) in [("smooth", smooth(sw, sh, 3)), ("text", desktop(sw, sh, 3))] {
+            let (mut surface, g) = on_the_chip(&v, &src, sw as u32, sh as u32);
+            for (w, h) in [(1920usize, 1080usize), (960, 540)] {
+                let mut out = vec![0u8; w * h * 4];
+                reader.read(&g, &mut out, w, h).unwrap();
+                let a = std::time::Instant::now();
+                reader.read(&g, &mut out, w, h).unwrap();
+                let took = a.elapsed();
+                let mut placed = vec![0u8; w * h * 4];
+                let a = std::time::Instant::now();
+                // (Some chips' own pictures cannot be read in place.)
+                let in_place = crate::tv::capture::scale_mapped(&g, &mut placed, w, h).ok().map(|_| a.elapsed());
+                // Each block of the glass (64 lines of 1080) against the
+                // true average of the screen it covers.
+                let (b, bar) = (h / 15, (w - h * sw / sh) / 2);
+                let big = sh / 15;
+                let mut off = 0f64;
+                for by in 0..15 {
+                    for bx in 0..(sw / big) {
+                        for c in 0..3 {
+                            let mean = |p: &[u8], pw: usize, x0: usize, y0: usize, n: usize| {
+                                (0..n * n).map(|i| p[((y0 + i / n) * pw + x0 + i % n) * 4 + c] as f64).sum::<f64>() / (n * n) as f64
+                            };
+                            off = off.max((mean(&out, w, bar + bx * b, by * b, b) - mean(&src, sw, bx * big, by * big, big)).abs());
+                        }
+                    }
+                }
+                eprintln!("{what} {w}x{h}: the chip {took:.1?}, read in place {in_place:.1?}; a block is off by {off:.1} of 255 at most");
+                assert!(off < 12.0, "{off}");
+                assert_eq!(&out[..4], &[0, 0, 0, 255], "the bars are black");
+            }
+            unsafe { (v.lib.destroy_surfaces)(v.dpy, &mut surface, 1) };
         }
     }
 

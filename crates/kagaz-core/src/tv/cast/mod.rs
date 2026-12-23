@@ -5,22 +5,25 @@
 //!
 //! This reaches any TV with Cast built in that is on the same network,
 //! from a computer and from a phone alike, with nothing to switch on at
-//! the TV. A phone sends its sound too, as a second stream (Opus, from
-//! the phone's own encoder); a computer does not yet.
+//! the TV. The sound goes too, as a second stream (Opus, from the
+//! phone's own encoder or [`super::sound`]; AAC from Windows). Packets
+//! leave on a thread of their own ([`line`]), so the sound never waits
+//! for a picture that takes long to make.
 
 pub mod channel;
 pub mod stream;
 mod fit;
+mod line;
 pub mod stand_in;
 
 use super::miracast::rtsp::Mode;
 use super::miracast::{external, video, Event, Options, Pictures, Report};
 use channel::{Channel, RECEIVER, STREAMING, TV};
 use serde_json::{json, Value};
-use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use line::{Line, Sound};
 use stream::{Agreed, Sender};
 
 /// Chrome's mirroring receiver, which TVs with Cast built in carry.
@@ -272,28 +275,21 @@ pub(crate) fn run(
     let (mut encoder, which) = video::AnyVideo::open(w, h, mode.fps, bits, opts.engine, opts.priority)?;
     event(Event::Encoder(which));
     event(Event::Playing(mode));
-    let mut sender = Sender::new(agreed);
     // The rate, fitted to the link as the TV's reports tell of it; and
     // pictures held back because the TV was behind (the link's trouble,
     // not the computer's).
     let mut fit = fit::Fit::new(bits, Instant::now());
     let mut fitting = true;
     let mut held_back = 0u64;
-    // The sound's stream; how much has been queued, in samples; and the
-    // moment the first sample stands for.
-    let mut sound = sound.map(|a| (Sender::new(a).same_clock_as(&sender), 0u64, None::<Instant>));
-    // For the record: sound packets sent on, and skipped with the TV behind.
-    let (mut sound_sent, mut sound_skipped, mut sound_noted) = (0u64, 0u64, Instant::now());
-    let sound_delay = sound.as_ref().map(|(s, ..)| s.delay()).unwrap_or(DELAY);
     if sound.is_some() {
-        event(Event::Encoder(format!("the sound goes too ({})", if external::sound_codec() == "aac" { "AAC" } else { "Opus" })));
+        event(Event::Note(format!("The sound goes too ({}).", if external::sound_codec() == "aac" { "AAC" } else { "Opus" })));
     }
     // A phone's encoder runs by itself and hands pictures over as it makes
     // them; a computer's is handed a picture each slot.
     let self_running = encoder.made().is_some();
     let mut last_rtp = 0u32;
     let mut stalled: Option<Instant> = None;
-    // The wait for the TV's reports is the loop's tick.
+    // The line's tick.
     udp.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
     let start = Instant::now();
     let frame_time = Duration::from_secs_f64(1.0 / mode.fps as f64);
@@ -303,247 +299,220 @@ pub(crate) fn run(
     let mut bytes_at_progress = 0u64;
     let (mut busy, mut worst, mut made) = (Duration::ZERO, Duration::ZERO, 0u32);
     let mut delivered_at_progress = pictures.delivered();
-    // Packets leave at a steady pace, not a picture at a time in a burst
-    // (a burst overflows a Wi-Fi link): at most twice the stream's rate,
-    // and no less than 24 Mbit/s, with 10 ms saved up at most.
-    let pace = (bits as f64 * 2.0).max(24_000_000.0) / 8.0 / stream::PACKET as f64;
-    let mut allowance = 0f64;
-    let mut paced_at = start;
-    let mut buf = [0u8; 2048];
     #[cfg(target_os = "linux")]
     let mut gpu_ok = true;
     let mut on_processor = false;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            report.ended_by = "you".into();
-            break;
-        }
-        if opts.length.is_some_and(|l| start.elapsed() >= l) {
-            report.ended_by = "time".into();
-            break;
-        }
-        match udp.recv_from(&mut buf) {
-            Ok((n, from)) if from.ip() == target.ip() => {
-                let at = Instant::now();
-                sender.heard(&buf[..n], at);
-                if let Some((s, ..)) = &mut sound {
-                    s.heard(&buf[..n], at);
-                }
-            }
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-            // A port the TV has closed answers with a refusal on Linux.
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
-            Err(e) => return Err(format!("the stream to the TV broke: {e}")),
-        }
-        let now = Instant::now();
-        // The sound that came since: each packet stamped by how much
-        // sound went before it, its moment counted from the first's (the
-        // packets come in clumps; the samples are even). A gap or a clump
-        // of more than 150 ms starts the count of moments again.
-        if let Some((s, samples, first)) = &mut sound {
-            while let Some(packet) = external::take_sound() {
-                let n = external::sound_samples(&packet) as u64;
-                if n == 0 {
-                    continue;
-                }
-                let played = Duration::from_micros(*samples * 1_000_000 / SOUND_CLOCK as u64);
-                let mut when = first.get_or_insert(now).checked_add(played).unwrap_or(now);
-                let off = if when > now { when - now } else { now - when };
-                if off > Duration::from_millis(150) {
-                    *first = Some(now.checked_sub(played).unwrap_or(now));
-                    when = now;
-                }
-                let rtp = *samples as u32;
-                if s.room_within(rtp, Some(sound_delay)) {
-                    s.queue(&packet, true, rtp, when);
-                    sound_sent += 1;
-                } else {
-                    sound_skipped += 1;
-                }
-                *samples += n;
-            }
-            if sound_noted.elapsed() >= Duration::from_secs(10) {
-                sound_noted = Instant::now();
-                event(Event::Note(format!(
-                    "Sound: {sound_sent} packets sent on, {sound_skipped} skipped, {} waiting for the TV's word, {} sent again; the TV is {:.0} ms away.",
-                    s.unanswered(),
-                    s.tally.again,
-                    s.round_trip().as_secs_f32() * 1000.0
-                )));
-            }
-            if let Some(r) = s.report(now) {
-                let _ = udp.send_to(&r, target);
-            }
-        }
-        if let Some(r) = sender.report(now) {
-            let _ = udp.send_to(&r, target);
-        }
-        allowance = (allowance + now.duration_since(paced_at).as_secs_f64() * pace).min(pace / 100.0);
-        paced_at = now;
-        while allowance >= 1.0 {
-            // Sound first: it is small, and a late sound is heard.
-            let p = sound.as_mut().and_then(|(s, ..)| s.packet(now)).or_else(|| sender.packet(now));
-            let Some(p) = p else { break };
-            let _ = udp.send_to(&p, target);
-            allowance -= 1.0;
-        }
-        if now.duration_since(last_asked) >= Duration::from_millis(50) {
-            last_asked = now;
-            if tv_ended()? {
-                report.ended_by = "the TV".into();
+    let mut sound_noted = start;
+    let mut sound_restarts = 0;
+    let pictures_line = Sender::new(agreed);
+    let sound = sound.map(|a| Sound::new(Sender::new(a).same_clock_as(&pictures_line)));
+    let line = Line::new(pictures_line, sound);
+    // Sound that gathered while the TV was connecting, or was left by the
+    // session before, is of no moment of this one.
+    external::forget_sound();
+    std::thread::scope(|threads| -> Result<(), String> {
+        let _held = line.hold();
+        std::thread::Builder::new()
+            .name("kagaz-tv-line".into())
+            .spawn_scoped(threads, || line.carry(udp, target, line::pace(bits)))
+            .map_err(|e| format!("no thread for the stream: {e}"))?;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                report.ended_by = "you".into();
                 break;
             }
-        }
-        if last_progress.elapsed() >= Duration::from_secs(1) {
-            let secs = last_progress.elapsed().as_secs_f64();
-            event(Event::Progress {
-                seconds: start.elapsed().as_secs(),
-                frames: report.frames,
-                kilobits_per_second: ((sent(&sender, &sound) - bytes_at_progress) as f64 * 8.0 / 1000.0 / secs) as u64,
-                busy_ms: busy.as_secs_f32() * 1000.0 / made.max(1) as f32,
-                worst_ms: worst.as_secs_f32() * 1000.0,
-                budget_ms: frame_time.as_secs_f32() * 1000.0,
-                dropped: report.dropped,
-                delivered_per_second: ((pictures.delivered() - delivered_at_progress) as f64 / secs) as u64,
-            });
-            delivered_at_progress = pictures.delivered();
-            (busy, worst, made) = (Duration::ZERO, Duration::ZERO, 0);
-            bytes_at_progress = sent(&sender, &sound);
-            last_progress = Instant::now();
-        }
-        if fitting {
-            let counts = fit::Counts {
-                packets: sender.tally.packets,
-                again: sender.tally.again,
-                whole_asked: sender.tally.lost_pictures,
-                held_back,
-                bytes: sent(&sender, &sound),
-                round_trip: sender.round_trip(),
-            };
-            if let Some(rate) = fit.check(now, counts) {
-                if encoder.set_bit_rate(rate) {
-                    event(Event::Note(format!("The rate is now {:.1} Mbit/s, fitted to the link.", rate as f64 / 1e6)));
-                } else {
-                    // An encoder that keeps its rate: no more fitting.
-                    fitting = false;
-                    event(Event::Note("This encoder keeps the rate it started with.".into()));
+            if opts.length.is_some_and(|l| start.elapsed() >= l) {
+                report.ended_by = "time".into();
+                break;
+            }
+            if let Some(e) = line.broken() {
+                return Err(e);
+            }
+            let now = Instant::now();
+            if sound_noted.elapsed() >= Duration::from_secs(10) {
+                sound_noted = now;
+                let said = line.streams().sound.as_ref().map(|s| {
+                    let note = format!(
+                        "Sound: {} packets sent on, {} skipped, {} waiting for the TV's word, {} sent again; the TV is {:.0} ms away.",
+                        s.sent,
+                        s.skipped,
+                        s.stream.unanswered(),
+                        s.stream.tally.again,
+                        s.stream.round_trip().as_secs_f32() * 1000.0
+                    );
+                    (note, s.restarts)
+                });
+                if let Some((note, restarts)) = said {
+                    event(Event::Note(note));
+                    if restarts > sound_restarts {
+                        event(Event::Note(format!("The sound came unevenly: its count of moments started again {} times in 10 s.", restarts - sound_restarts)));
+                        sound_restarts = restarts;
+                    }
                 }
             }
-        }
-        if self_running {
-            // Each picture the phone made goes as it is, stamped with now.
-            loop {
-                let rtp = ((now.duration_since(start).as_micros() as u64 * stream::CLOCK as u64 / 1_000_000) as u32).max(last_rtp.wrapping_add(1));
-                if !sender.room(rtp) {
-                    // The TV is behind. After 300 ms of that, what waits is
-                    // dropped and the stream starts again from a whole
-                    // picture, rather than show old pictures late.
-                    if stalled.is_none() {
-                        held_back += 1;
-                    }
-                    if now.duration_since(*stalled.get_or_insert(now)) > Duration::from_millis(300) {
-                        encoder.start_over();
-                        report.dropped += 1;
-                        stalled = None;
-                    }
+            if now.duration_since(last_asked) >= Duration::from_millis(50) {
+                last_asked = now;
+                if tv_ended()? {
+                    report.ended_by = "the TV".into();
                     break;
                 }
-                stalled = None;
-                if sender.take_key_request(now) {
-                    encoder.key_next();
-                    event(Event::KeyFrameAsked);
-                }
-                let Some(Some(picture)) = encoder.made() else { break };
-                if picture.data.is_empty() {
-                    continue;
-                }
-                sender.queue(&picture.data, picture.key, rtp, now);
-                last_rtp = rtp;
-                report.frames += 1;
-                made += 1;
             }
-            continue;
-        }
-        if now < next_frame {
-            continue;
-        }
-        // Each picture is stamped with the time it was due.
-        let due = next_frame - start;
-        next_frame += frame_time;
-        if now > next_frame + frame_time * 4 {
-            let behind = (now - next_frame).as_secs_f64() / frame_time.as_secs_f64();
-            report.dropped += behind as u64 + 1;
-            next_frame = now + frame_time;
-        }
-        let rtp = (due.as_micros() as u64 * stream::CLOCK as u64 / 1_000_000) as u32;
-        // The TV is behind (a weak link): this picture is not made, so
-        // that every picture made is one the next can build on.
-        if !sender.room(rtp) {
-            report.dropped += 1;
-            held_back += 1;
-            continue;
-        }
-        if sender.take_key_request(now) {
-            encoder.key_next();
-            event(Event::KeyFrameAsked);
-        }
-        let began = Instant::now();
-        #[cfg(target_os = "linux")]
-        let from_gpu = if gpu_ok && encoder.takes_gpu() {
-            match pictures.gpu_picture() {
-                Some(g) => match encoder.encode_gpu(g.as_deref()) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        gpu_ok = false;
-                        event(Event::Encoder(format!("the screen goes through the processor now: {e}")));
-                        None
+            if last_progress.elapsed() >= Duration::from_secs(1) {
+                let secs = last_progress.elapsed().as_secs_f64();
+                let bytes = line.streams().bytes();
+                event(Event::Progress {
+                    seconds: start.elapsed().as_secs(),
+                    frames: report.frames,
+                    kilobits_per_second: ((bytes - bytes_at_progress) as f64 * 8.0 / 1000.0 / secs) as u64,
+                    busy_ms: busy.as_secs_f32() * 1000.0 / made.max(1) as f32,
+                    worst_ms: worst.as_secs_f32() * 1000.0,
+                    budget_ms: frame_time.as_secs_f32() * 1000.0,
+                    dropped: report.dropped,
+                    delivered_per_second: ((pictures.delivered() - delivered_at_progress) as f64 / secs) as u64,
+                });
+                delivered_at_progress = pictures.delivered();
+                (busy, worst, made) = (Duration::ZERO, Duration::ZERO, 0);
+                bytes_at_progress = bytes;
+                last_progress = Instant::now();
+            }
+            if fitting {
+                let counts = {
+                    let s = line.streams();
+                    fit::Counts {
+                        packets: s.pictures.tally.packets,
+                        again: s.pictures.tally.again,
+                        whole_asked: s.pictures.tally.lost_pictures,
+                        held_back,
+                        bytes: s.bytes(),
+                        round_trip: s.pictures.round_trip(),
                     }
-                },
-                None => None,
-            }
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let from_gpu = None;
-        let picture = match from_gpu {
-            Some(p) => p,
-            None => match encoder.encode(pictures.picture(due, w, h)) {
-                Ok(p) => p,
-                // The graphics chip's encoder gave up: the processor's goes
-                // on from a whole picture, and the session stays.
-                Err(e) if !on_processor && !cfg!(any(target_os = "android", target_os = "ios")) && opts.engine == video::Engine::Auto => {
-                    on_processor = true;
-                    let (next, which) = video::AnyVideo::open(w, h, mode.fps, bits, video::Engine::Software, opts.priority)?;
-                    encoder = next;
-                    fitting = true;
-                    event(Event::Encoder(format!("{which}, as the graphics chip stopped ({e})")));
-                    continue;
+                };
+                if let Some(rate) = fit.check(now, counts) {
+                    if encoder.set_bit_rate(rate) {
+                        event(Event::Note(format!("The rate is now {:.1} Mbit/s, fitted to the link.", rate as f64 / 1e6)));
+                    } else {
+                        // An encoder that keeps its rate: no more fitting.
+                        fitting = false;
+                        event(Event::Note("This encoder keeps the rate it started with.".into()));
+                    }
                 }
-                Err(e) => return Err(e),
-            },
-        };
-        if picture.data.is_empty() {
-            continue;
+            }
+            if self_running {
+                // Each picture the phone made goes as it is, stamped with now.
+                loop {
+                    let rtp = ((now.duration_since(start).as_micros() as u64 * stream::CLOCK as u64 / 1_000_000) as u32).max(last_rtp.wrapping_add(1));
+                    if !line.streams().pictures.room(rtp) {
+                        // The TV is behind. After 300 ms of that, what waits is
+                        // dropped and the stream starts again from a whole
+                        // picture, rather than show old pictures late.
+                        if stalled.is_none() {
+                            held_back += 1;
+                        }
+                        if now.duration_since(*stalled.get_or_insert(now)) > Duration::from_millis(300) {
+                            encoder.start_over();
+                            report.dropped += 1;
+                            stalled = None;
+                        }
+                        break;
+                    }
+                    stalled = None;
+                    if line.streams().pictures.take_key_request(now) {
+                        encoder.key_next();
+                        event(Event::KeyFrameAsked);
+                    }
+                    let Some(Some(picture)) = encoder.made() else { break };
+                    if picture.data.is_empty() {
+                        continue;
+                    }
+                    line.streams().pictures.queue(&picture.data, picture.key, rtp, now);
+                    last_rtp = rtp;
+                    report.frames += 1;
+                    made += 1;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            if now < next_frame {
+                std::thread::sleep((next_frame - now).min(Duration::from_millis(5)));
+                continue;
+            }
+            // Each picture is stamped with the time it was due (even steps),
+            // or, on a computer that is behind, the time it is taken: it
+            // shows the screen as it is now, and the sound is of now.
+            let due = if now > next_frame + frame_time { now - start } else { next_frame - start };
+            next_frame += frame_time;
+            if now > next_frame + frame_time * 4 {
+                let behind = (now - next_frame).as_secs_f64() / frame_time.as_secs_f64();
+                report.dropped += behind as u64 + 1;
+                next_frame = now + frame_time;
+            }
+            let rtp = (due.as_micros() as u64 * stream::CLOCK as u64 / 1_000_000) as u32;
+            // The TV is behind (a weak link): this picture is not made, so
+            // that every picture made is one the next can build on.
+            if !line.streams().pictures.room(rtp) {
+                report.dropped += 1;
+                held_back += 1;
+                continue;
+            }
+            if line.streams().pictures.take_key_request(now) {
+                encoder.key_next();
+                event(Event::KeyFrameAsked);
+            }
+            let began = Instant::now();
+            #[cfg(target_os = "linux")]
+            let from_gpu = if gpu_ok && encoder.takes_gpu() {
+                match pictures.gpu_picture() {
+                    Some(g) => match encoder.encode_gpu(g.as_deref()) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            gpu_ok = false;
+                            event(Event::Encoder(format!("the screen goes through the processor now: {e}")));
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let from_gpu = None;
+            let picture = match from_gpu {
+                Some(p) => p,
+                None => match encoder.encode(pictures.picture(due, w, h)) {
+                    Ok(p) => p,
+                    // The graphics chip's encoder gave up: the processor's goes
+                    // on from a whole picture, and the session stays.
+                    Err(e) if !on_processor && !cfg!(any(target_os = "android", target_os = "ios")) && opts.engine == video::Engine::Auto => {
+                        on_processor = true;
+                        let (next, which) = video::AnyVideo::open(w, h, mode.fps, bits, video::Engine::Software, opts.priority)?;
+                        encoder = next;
+                        fitting = true;
+                        event(Event::Encoder(format!("{which}, as the graphics chip stopped ({e})")));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            if picture.data.is_empty() {
+                continue;
+            }
+            line.streams().pictures.queue(&picture.data, picture.key, rtp, start + due);
+            report.frames += 1;
+            let took = began.elapsed();
+            busy += took;
+            worst = worst.max(took);
+            made += 1;
         }
-        sender.queue(&picture.data, picture.key, rtp, start + due);
-        report.frames += 1;
-        let took = began.elapsed();
-        busy += took;
-        worst = worst.max(took);
-        made += 1;
-    }
-    report.bytes = sent(&sender, &sound);
+        Ok(())
+    })?;
+    let streams = line.into_streams();
+    report.bytes = streams.bytes();
+    let sender = streams.pictures;
     report.sent_again = sender.tally.again;
     report.whole_asked = sender.tally.lost_pictures;
     report.round_trip_ms = Some(sender.round_trip().as_secs_f32() * 1000.0).filter(|ms| *ms > 0.0);
     Ok(report)
-}
-
-/// Bytes sent so far, pictures and sound.
-fn sent(pictures: &Sender, sound: &Option<(Sender, u64, Option<Instant>)>) -> u64 {
-    pictures.tally.bytes + sound.as_ref().map(|(s, ..)| s.tally.bytes).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -556,6 +525,8 @@ mod tests {
     /// answered, pictures arrive whole and in order, and Stop ends it.
     #[test]
     fn a_whole_session_with_the_stand_in_cast_tv() {
+        // Another test's sound switches would give this session its sound.
+        let _one = SOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -786,5 +757,166 @@ mod tests {
         assert!(whole as u64 + 6 >= report.frames, "{whole} of {} pictures arrived whole", report.frames);
         assert!(decoded + 2 >= whole, "{decoded} of {whole} pictures decoded");
         assert!(events.iter().any(|e| matches!(e, Event::Playing(_))));
+    }
+
+    /// What a TV would play: the picture's flashes and the sound's beeps,
+    /// each with its moment, and how early each sound packet came.
+    #[derive(Default)]
+    struct Played {
+        flashes: Vec<f64>,
+        beeps: Vec<f64>,
+        /// Seconds between a sound packet's arrival and its moment.
+        early: Vec<f64>,
+        sounds: usize,
+        pictures: usize,
+    }
+
+    /// White for half a second, black for half: the screen and the sound
+    /// (a tone while white) by one clock.
+    fn lit(since: Instant) -> bool {
+        since.elapsed().as_millis() / 500 % 2 == 1
+    }
+
+    struct Flashing {
+        since: Instant,
+        /// How long each picture takes to make.
+        slow: Duration,
+        out: Vec<u8>,
+    }
+
+    impl Pictures for Flashing {
+        fn picture(&mut self, _due: Duration, width: usize, height: usize) -> &[u8] {
+            let shade = if lit(self.since) { 255 } else { 0 };
+            self.out.clear();
+            self.out.resize(width * height * 4, shade);
+            std::thread::sleep(self.slow);
+            &self.out
+        }
+    }
+
+    /// A session with sound to a receiver on this computer, each picture
+    /// taking `slow` to make, the screen shown or behind the glass.
+    fn flash_and_beep(slow: Duration, hidden: bool, length: Duration) -> Played {
+        let agreed = Agreed { ssrc: 60_002, tv_ssrc: 60_003, key: [7; 16], iv_mask: [9; 16], payload_type: H264, clock: stream::CLOCK, delay: DELAY_WITH_SOUND };
+        let sound = Agreed { ssrc: 11, tv_ssrc: 12, key: [4; 16], iv_mask: [5; 16], payload_type: OPUS, clock: SOUND_CLOCK, delay: DELAY_WITH_SOUND };
+        let tv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = tv.local_addr().unwrap();
+        crate::tv::switches::begin(true);
+        crate::tv::switches::turn("screen", !hidden).unwrap();
+        let since = Instant::now();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            // The sound as the computer's own comes: 20 ms a packet, handed
+            // over when those 20 ms have gone by.
+            threads.spawn(|| {
+                let mut e = opus2::Encoder::new(48_000, opus2::Channels::Stereo, opus2::Application::Audio).unwrap();
+                let mut out = [0u8; 4000];
+                let mut n = 0u32;
+                while !done.load(Ordering::Relaxed) {
+                    let on = lit(since);
+                    n += 1;
+                    std::thread::sleep((since + Duration::from_millis(20) * n).saturating_duration_since(Instant::now()));
+                    let tone: Vec<i16> = (0..1920).map(|i| if on { ((i / 2) as f32 * 0.13).sin() * 9000.0 } else { 0.0 } as i16).collect();
+                    let len = e.encode(&tone, &mut out).unwrap();
+                    external::push_sound(out[..len].to_vec());
+                }
+            });
+            let receiver = threads.spawn(|| {
+                let mut played = Played::default();
+                let (mut rp, mut rs) = (stream::Receiver::new(agreed.clone()), stream::Receiver::new(sound.clone()));
+                let mut eyes = openh264::decoder::Decoder::new().unwrap();
+                let mut ears = opus2::Decoder::new(48_000, opus2::Channels::Stereo).unwrap();
+                let (mut was_white, mut was_loud) = (None, None);
+                tv.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+                let (mut buf, mut sender, mut last) = ([0u8; 2048], None, Instant::now());
+                while !done.load(Ordering::Relaxed) {
+                    if let Ok((n, from)) = tv.recv_from(&mut buf) {
+                        sender = Some(from);
+                        rp.take(&buf[..n], Instant::now());
+                        rs.take(&buf[..n], Instant::now());
+                    }
+                    let now = Instant::now();
+                    while let Some((p, moment)) = rs.picture_and_moment() {
+                        played.sounds += 1;
+                        let mut pcm = [0i16; 5760 * 2];
+                        let n = ears.decode(&p, &mut pcm, false).unwrap();
+                        let Some(moment) = moment else { continue };
+                        played.early.push(moment - rs.sender_clock(now).unwrap());
+                        // Where in the packet it turns loud.
+                        let loud_at = pcm[..n * 2].iter().position(|v| v.unsigned_abs() > 2000);
+                        if let (Some(at), Some(false)) = (loud_at, was_loud) {
+                            played.beeps.push(moment + (at / 2) as f64 / 48_000.0);
+                        }
+                        was_loud = Some(loud_at.is_some());
+                    }
+                    while let Some((p, moment)) = rp.picture_and_moment() {
+                        played.pictures += 1;
+                        for nal in openh264::nal_units(&p) {
+                            if let Ok(Some(yuv)) = eyes.decode(nal) {
+                                use openh264::formats::YUVSource;
+                                let white = yuv.y()[360 * yuv.strides().0 + 640] > 100;
+                                if let (true, Some(false), Some(m)) = (white, was_white, moment) {
+                                    played.flashes.push(m);
+                                }
+                                was_white = Some(white);
+                            }
+                        }
+                    }
+                    if let (Some(to), true) = (sender, last.elapsed() >= Duration::from_millis(10)) {
+                        last = Instant::now();
+                        let _ = tv.send_to(&rp.report(now), to);
+                        let _ = tv.send_to(&rs.report(now), to);
+                    }
+                }
+                played
+            });
+            let opts = Options {
+                name: "Kagaz test".into(),
+                max_height: 720,
+                engine: video::Engine::Software,
+                priority: video::Priority::Performance,
+                length: Some(length),
+                wait: Duration::from_secs(5),
+            };
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mode = Mode { width: 1280, height: 720, fps: 30, cea_bit: 0 };
+            let mut screen = Flashing { since, slow, out: Vec::new() };
+            let mut screen = crate::tv::switches::Guarded::new(&mut screen);
+            let r = run(&udp, target, agreed.clone(), Some(sound.clone()), mode, &opts, &mut screen, &AtomicBool::new(false), &mut |_| {}, &mut || Ok(false));
+            done.store(true, Ordering::Relaxed);
+            crate::tv::switches::end();
+            r.unwrap();
+            receiver.join().unwrap()
+        })
+    }
+
+    /// Picture and sound stay together at the TV, shown and hidden, and a
+    /// picture that takes long to make does not hold the sound up.
+    #[test]
+    fn picture_and_sound_stay_together_and_sound_never_waits() {
+        let _one = SOUND_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for (what, slow, hidden) in [("shown", 0, false), ("hidden", 0, true), ("a slow computer", 90, false), ("a very slow one", 1600, true)] {
+            let p = flash_and_beep(Duration::from_millis(slow), hidden, Duration::from_secs(4));
+            let least = p.early.iter().copied().fold(f64::MAX, f64::min) * 1000.0;
+            // Each beep against the flash nearest to it.
+            let apart: Vec<f64> = p
+                .beeps
+                .iter()
+                .filter_map(|b| p.flashes.iter().map(|f| (b - f) * 1000.0).min_by(|x, y| x.abs().total_cmp(&y.abs())))
+                .collect();
+            eprintln!(
+                "{what}: {} pictures, {} sound packets, the latest came {least:.0} ms before its moment; the sound after the picture by {:?} ms",
+                p.pictures,
+                p.sounds,
+                apart.iter().map(|a| a.round() as i64).collect::<Vec<_>>()
+            );
+            assert!(p.sounds >= 180, "{what}: {} of 200 sound packets came", p.sounds);
+            assert!(least > 100.0, "{what}: sound came {least:.0} ms before its moment");
+            if slow < 1000 {
+                assert!(apart.len() >= 3, "{what}: {} beeps, {} flashes", p.beeps.len(), p.flashes.len());
+                let most = if slow == 0 { 60.0 } else { 125.0 };
+                assert!(apart.iter().all(|a| a.abs() <= most), "{what}: {apart:?}");
+            }
+        }
     }
 }

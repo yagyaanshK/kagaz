@@ -114,6 +114,12 @@ pub fn push_sound(packet: Vec<u8>) {
     q.push_back(packet);
 }
 
+/// Lets go of the sound waiting: a session starts with what comes from
+/// then on.
+pub fn forget_sound() {
+    SOUND.lock().unwrap().clear();
+}
+
 /// The next Opus packet, if one waits.
 pub fn take_sound() -> Option<Vec<u8>> {
     SOUND.lock().unwrap().pop_front()

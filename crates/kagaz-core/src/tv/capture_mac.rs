@@ -364,20 +364,23 @@ impl Screen {
     /// The newest picture scaled to `width` x `height` RGBA, with black
     /// bars where the shapes differ.
     pub fn picture(&mut self, width: usize, height: usize) -> &[u8] {
-        if self.scaled.len() != width * height * 4 {
+        let resized = self.scaled.len() != width * height * 4;
+        if resized {
             self.scaled = vec![0; width * height * 4];
             for px in self.scaled.chunks_exact_mut(4) {
                 px[3] = 255;
             }
-            self.last_seq = 0;
         }
         let (w, h, stride) = {
             let mut l = self.shared.latest.lock().unwrap();
-            if l.seq == self.last_seq || l.seq == 0 {
+            if l.seq == 0 || (l.seq == self.last_seq && !resized) {
                 return &self.scaled;
             }
-            std::mem::swap(&mut self.taken, &mut l.data);
-            self.last_seq = l.seq;
+            // Only another size of the one already taken: it stays.
+            if l.seq != self.last_seq {
+                std::mem::swap(&mut self.taken, &mut l.data);
+                self.last_seq = l.seq;
+            }
             (l.width, l.height, l.stride)
         };
         if self.taken.len() >= stride * h {

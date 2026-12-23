@@ -76,6 +76,9 @@ pub struct Screen {
     /// The picture taken out of `latest` for scaling, swapped in and out so
     /// the desktop's thread never waits for the scaling.
     taken: Latest,
+    /// The chip reads graphics memory out for the processor: opened when
+    /// first wanted, `None` where it cannot.
+    reader: Option<Option<super::miracast::vaapi::Reader>>,
     /// Pictures that arrived from the desktop.
     pub arrived: Arc<AtomicU64>,
 }
@@ -261,6 +264,7 @@ impl Screen {
             last_gpu_seq: 0,
             scaled: Vec::new(),
             taken: Latest::default(),
+            reader: None,
             arrived,
         })
     }
@@ -304,34 +308,39 @@ impl Screen {
     /// The newest picture scaled to `width` x `height` RGBA, with black
     /// bars where the shapes differ. Unchanged pictures are not redone.
     pub fn picture(&mut self, width: usize, height: usize) -> &[u8] {
-        if self.scaled.len() != width * height * 4 {
+        // The graphics chip's encoder holds this one now, not the newest:
+        // when it takes pictures itself again, the newest goes even if the
+        // screen has not changed since.
+        self.last_gpu_seq = 0;
+        let resized = self.scaled.len() != width * height * 4;
+        if resized {
             self.scaled = vec![0; width * height * 4];
             for px in self.scaled.chunks_exact_mut(4) {
                 px[3] = 255;
             }
-            self.last_seq = 0;
         }
         {
             // Swap the newest picture out (no copy), leaving the old buffer
             // for the desktop's thread to fill next.
             let mut l = self.latest.lock().unwrap();
-            if l.seq == self.last_seq || l.seq == 0 {
+            if l.seq == 0 || (l.seq == self.last_seq && !resized) {
                 return &self.scaled;
             }
             if let Some(g) = l.gpu.clone() {
                 self.last_seq = l.seq;
                 drop(l);
-                if let Err(e) = scale_mapped(&g, &mut self.scaled, width, height) {
-                    eprintln!("kagaz: a picture in graphics memory could not be read: {e}");
-                }
+                self.read_out(&g, width, height);
                 return &self.scaled;
             }
-            std::mem::swap(&mut self.taken.data, &mut l.data);
-            self.taken.width = l.width;
-            self.taken.height = l.height;
-            self.taken.stride = l.stride;
-            self.taken.layout = l.layout;
-            self.last_seq = l.seq;
+            // Only another size of the one already taken: it stays.
+            if l.seq != self.last_seq {
+                std::mem::swap(&mut self.taken.data, &mut l.data);
+                self.taken.width = l.width;
+                self.taken.height = l.height;
+                self.taken.stride = l.stride;
+                self.taken.layout = l.layout;
+                self.last_seq = l.seq;
+            }
         }
         let t = &self.taken;
         if let Some(layout) = t.layout {
@@ -341,11 +350,31 @@ impl Screen {
         }
         &self.scaled
     }
+
+    /// A picture in graphics memory into `scaled`: the chip scales it and
+    /// copies it out; where it cannot, it is read in place (slow).
+    fn read_out(&mut self, g: &GpuPicture, width: usize, height: usize) {
+        let reader = self.reader.get_or_insert_with(|| {
+            super::miracast::vaapi::Reader::open().map_err(|e| eprintln!("kagaz: the chip cannot read the screen out: {e}")).ok()
+        });
+        if let Some(r) = reader {
+            match r.read(g, &mut self.scaled, width, height) {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("kagaz: the screen is read in place now: {e}");
+                    *reader = None;
+                }
+            }
+        }
+        if let Err(e) = scale_mapped(g, &mut self.scaled, width, height) {
+            eprintln!("kagaz: a picture in graphics memory could not be read: {e}");
+        }
+    }
 }
 
 /// Reads a picture in graphics memory through a mapping (for the
 /// processor's encoder) and scales it.
-fn scale_mapped(g: &GpuPicture, dst: &mut [u8], dw: usize, dh: usize) -> Result<(), String> {
+pub(super) fn scale_mapped(g: &GpuPicture, dst: &mut [u8], dw: usize, dh: usize) -> Result<(), String> {
     read_mapped(g, |src, w, h, stride, layout| scale(src, w, h, stride, layout, dst, dw, dh))
 }
 
@@ -557,6 +586,42 @@ mod tests {
         }
         eprintln!("{}: sent {} pictures, {} decoded; {}", screen.route(), report.frames, pictures, lines.join("; "));
         assert!(pictures >= 100, "{pictures} pictures decoded");
+    }
+
+    /// The hidden screen's picture, as a session makes it, from the test
+    /// desktop's graphics memory: small for the glass, then the glass; and
+    /// for comparison read in place, as it was before.
+    #[test]
+    #[ignore]
+    fn headless_time_of_a_hidden_picture() {
+        let Some((mut screen, session)) = headless_screen() else { return };
+        screen.first_picture(Duration::from_secs(10)).expect("a picture");
+        animate_test_desktop(&session);
+        std::thread::sleep(Duration::from_millis(500));
+        let g = screen.latest.lock().unwrap().gpu.clone().expect("a picture in graphics memory");
+        let mut out = vec![0u8; 1920 * 1080 * 4];
+        let a = Instant::now();
+        scale_mapped(&g, &mut out, 1920, 1080).unwrap();
+        eprintln!("read in place, 1080p: {:.1?}", a.elapsed());
+        let (sw, sh) = crate::tv::picture::Frost::small(1920, 1080);
+        let mut frost = crate::tv::picture::Frost::default();
+        let (mut read, mut glass) = (Vec::new(), Vec::new());
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(17));
+            let a = Instant::now();
+            let small = screen.picture(sw, sh).to_vec();
+            read.push(a.elapsed());
+            let a = Instant::now();
+            frost.apply(&small, 1920, 1080);
+            glass.push(a.elapsed());
+        }
+        assert!(matches!(screen.reader, Some(Some(_))), "the chip did not read the screen out");
+        read.sort();
+        glass.sort();
+        eprintln!("the chip, small: {:.1?} (worst {:.1?}); the glass: {:.1?} (worst {:.1?})", read[30], read[59], glass[30], glass[59]);
+        // The same screen, unchanged, once shown again goes to the encoder.
+        assert!(matches!(screen.gpu_picture(), Some(Some(_))), "a still screen stays behind the glass");
+        assert!(read[30] < Duration::from_millis(12), "{:.1?}", read[30]);
     }
 
     /// Starts a square sliding across the test desktop for good: the stage

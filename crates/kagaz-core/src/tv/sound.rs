@@ -127,6 +127,12 @@ fn follow(description: &str, stop: &AtomicBool) {
                 for (f, s) in frame.iter_mut().zip(q.drain(..PACKET)) {
                     *f = s;
                 }
+                // Sound that came late, its time already filled with
+                // silence: dropped, so that it does not run behind the
+                // pictures from then on.
+                if made >= due + PACKET as u64 * 2 {
+                    continue;
+                }
             } else if behind >= PACKET as u64 * 3 {
                 // 60 ms behind with nothing come: silence.
                 frame.iter_mut().for_each(|s| *s = 0);

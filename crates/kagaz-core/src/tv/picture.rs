@@ -138,8 +138,9 @@ pub fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize, y: &mut [u8], y_pitch: usiz
 }
 
 /// Frosted glass in place of a screen, made so that nothing of it can be
-/// read back: the screen is cut to blocks of 64 x 64 pixels, each block
-/// kept only as its average colour rounded to 64 steps a channel (about
+/// read back: the screen, already shrunk to half ([`Frost::small`]),
+/// is cut to blocks of 64 x 64 of its pixels, each block kept only as its
+/// average colour rounded to 64 steps a channel (about
 /// 500 colours for a whole 1080p screen, all its writing and faces gone
 /// for good), then spread smoothly back to full size, a quarter of its
 /// colour taken out and dimmed by 38 %, as the phone's glass is.
@@ -152,22 +153,33 @@ pub struct Frost {
 
 /// The block's side, in pixels.
 const FROST_CELL: usize = 64;
+/// How much smaller the picture the glass is made from is, each way. Half:
+/// shrunk further in one go, fine writing makes the blocks flicker (a
+/// block up to 43 of 255 off its true average at an eighth, 8 at half).
+const FROST_SHRINK: usize = 2;
 
 impl Frost {
-    /// The glass for `rgba` (`w` x `h`, four bytes a pixel), redone only
-    /// when its blocks changed.
+    /// The size of the picture to make the glass from, for a glass of
+    /// `w` x `h`.
+    pub fn small(w: usize, h: usize) -> (usize, usize) {
+        (w.div_ceil(FROST_SHRINK), h.div_ceil(FROST_SHRINK))
+    }
+
+    /// The glass of `w` x `h` for the screen as `rgba` (its [`Frost::small`]
+    /// size, four bytes a pixel), redone only when its blocks changed.
     pub fn apply(&mut self, rgba: &[u8], w: usize, h: usize) -> &[u8] {
+        let (sw, sh) = Frost::small(w, h);
+        let cell = FROST_CELL / FROST_SHRINK;
         let (gw, gh) = (w.div_ceil(FROST_CELL).max(1), h.div_ceil(FROST_CELL).max(1));
         let mut cells = Vec::with_capacity(gw * gh);
         for cy in 0..gh {
             for cx in 0..gw {
-                // Every fourth pixel each way: 256 of a block's 4096.
                 let (mut sum, mut n) = ([0u32; 3], 0u32);
-                let (y0, y1) = (cy * FROST_CELL, ((cy + 1) * FROST_CELL).min(h));
-                let (x0, x1) = (cx * FROST_CELL, ((cx + 1) * FROST_CELL).min(w));
-                for y in (y0..y1).step_by(4) {
-                    for x in (x0..x1).step_by(4) {
-                        let at = (y * w + x) * 4;
+                let (y0, y1) = (cy * cell, ((cy + 1) * cell).min(sh));
+                let (x0, x1) = (cx * cell, ((cx + 1) * cell).min(sw));
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let at = (y * sw + x) * 4;
                         if let Some(px) = rgba.get(at..at + 3) {
                             sum[0] += px[0] as u32;
                             sum[1] += px[1] as u32;
@@ -287,8 +299,14 @@ mod tests {
                 screen[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[0, 0, 0]);
             }
         }
+        let shrunk = |screen: &[u8]| {
+            let (sw, sh) = super::Frost::small(w, h);
+            let mut small = vec![255u8; sw * sh * 4];
+            scale_rgba(screen, w, h, &mut small, sw, sh);
+            small
+        };
         let mut f = super::Frost::default();
-        let out = f.apply(&screen, w, h).to_vec();
+        let out = f.apply(&shrunk(&screen), w, h).to_vec();
         assert_eq!(out.len(), w * h * 4);
         // Neighbouring rows differ by a step at most: no line survives.
         for y in 1..h {
@@ -302,6 +320,6 @@ mod tests {
         // Two screens that differ only within blocks give the same glass.
         let mut other = screen.clone();
         other[(5 * w + 7) * 4 + 1] = 17;
-        assert_eq!(f.apply(&other, w, h), &out[..]);
+        assert_eq!(f.apply(&shrunk(&other), w, h), &out[..]);
     }
 }

@@ -479,6 +479,11 @@ impl Sender {
     }
 }
 
+/// The reports' clock in seconds.
+fn seconds(ntp: u64) -> f64 {
+    (ntp >> 32) as f64 + (ntp & 0xffff_ffff) as f64 / 4_294_967_296.0
+}
+
 /// A stand-in for the TV's side of one stream, for tests and for checking
 /// a sender: it puts pictures together from packets, answers as a Cast
 /// receiver does, and hands out each whole picture in order.
@@ -490,14 +495,29 @@ pub struct Receiver {
     checkpoint: i64,
     /// From the sender's last report: its clock's middle bits, and when it came.
     last_report: Option<(u32, Instant)>,
+    /// The same report: the sender's whole clock, and the stream's then.
+    told: Option<(u64, u32)>,
     whole: VecDeque<Vec<u8>>,
+    /// Of each picture not yet whole, and of each handed out: its stamp.
+    stamps: std::collections::BTreeMap<i64, u32>,
+    whole_stamps: VecDeque<u32>,
     /// Packets that came for pictures already handed out, or twice.
     pub extra: u64,
 }
 
 impl Receiver {
     pub fn new(agreed: Agreed) -> Receiver {
-        Receiver { agreed, parts: Default::default(), checkpoint: -1, last_report: None, whole: VecDeque::new(), extra: 0 }
+        Receiver {
+            agreed,
+            parts: Default::default(),
+            checkpoint: -1,
+            last_report: None,
+            told: None,
+            whole: VecDeque::new(),
+            stamps: Default::default(),
+            whole_stamps: VecDeque::new(),
+            extra: 0,
+        }
     }
 
     /// A packet from the sender, a picture's part or a report.
@@ -509,6 +529,7 @@ impl Receiver {
             }
             let ntp = u64::from_be_bytes(p[8..16].try_into().unwrap());
             self.last_report = Some(((ntp >> 16) as u32, now));
+            self.told = Some((ntp, u32::from_be_bytes(p[16..20].try_into().unwrap())));
             return;
         }
         if p.len() < HEADER || p[0] != 0x80 || p[1] & 0x7f != self.agreed.payload_type || !its(8) {
@@ -531,6 +552,7 @@ impl Receiver {
             return;
         }
         parts[id] = Some(p[HEADER..].to_vec());
+        self.stamps.insert(number, u32::from_be_bytes(p[4..8].try_into().unwrap()));
         // Hand out every picture that is whole and next in line.
         while let Some(parts) = self.parts.get(&(self.checkpoint + 1)) {
             if parts.iter().any(Option::is_none) {
@@ -540,6 +562,7 @@ impl Receiver {
             let mut data: Vec<u8> = self.parts.remove(&number).unwrap().into_iter().flatten().flatten().collect();
             crypt(&self.agreed.key, &self.agreed.iv_mask, number, &mut data);
             self.whole.push_back(data);
+            self.whole_stamps.push_back(self.stamps.remove(&number).unwrap_or(0));
             self.checkpoint = number;
         }
     }
@@ -551,7 +574,25 @@ impl Receiver {
 
     /// The next whole picture (Annex B), in order.
     pub fn picture(&mut self) -> Option<Vec<u8>> {
+        self.whole_stamps.pop_front();
         self.whole.pop_front()
+    }
+
+    /// The next whole picture and when a TV plays it: seconds on the
+    /// sender's clock, by its last report, the agreed delay included.
+    pub fn picture_and_moment(&mut self) -> Option<(Vec<u8>, Option<f64>)> {
+        let data = self.whole.pop_front()?;
+        let stamp = self.whole_stamps.pop_front()?;
+        let moment = self.told.map(|(ntp, then)| {
+            seconds(ntp) + stamp.wrapping_sub(then) as i32 as f64 / self.agreed.clock as f64 + self.agreed.delay.as_secs_f64()
+        });
+        Some((data, moment))
+    }
+
+    /// What the sender's clock says at `now`, by its last report.
+    pub fn sender_clock(&self, now: Instant) -> Option<f64> {
+        let ((ntp, _), (_, at)) = (self.told?, self.last_report?);
+        Some(seconds(ntp) + now.saturating_duration_since(at).as_secs_f64())
     }
 
     /// The report a receiver sends back: reception, then Cast's note with
