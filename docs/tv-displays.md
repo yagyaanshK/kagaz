@@ -643,7 +643,7 @@ Direct (Linux). `kagaz tv NAME mirror --via cast` asks for Cast; the
 app's Mirror button follows the same order, and a TV with Cast counts
 as ready to mirror. No sound goes over Miracast yet.
 
-### A computer's sound, Hide and switches (2026-11-19, built; not yet seen on the TV)
+### A computer's sound, Hide and switches (2026-11-19; from Ubuntu seen working on a Google TV 2026-12-23, 1.3.7; Windows and macOS not yet)
 
 The owner's choices: the sound follows the picture (the whole screen:
 everything the computer plays; one window: that app's); the computer
@@ -669,10 +669,15 @@ a tray icon while mirroring.
   their own. Before, one loop did all of it, and with the screen hidden
   the sound left in clumps too late for the TV. Pictures and sound keep
   step by their stamps, on one clock, not by when they arrive: a flash
-  and a beep made together land 9 ms apart at a stand-in receiver, shown
-  or hidden, within 75 ms on a computer that needs 90 ms a picture; and
-  with 1.6 s a picture every sound packet still comes over 250 ms before
-  its moment (`picture_and_sound_stay_together_and_sound_never_waits`).
+  and a beep made together land 7 to 12 ms apart at a stand-in receiver,
+  shown or hidden; mostly within 75 ms, 114 at worst, on a computer that
+  needs 90 ms a picture; and with 1.6 s a picture every sound packet still
+  comes over 250 ms before its moment
+  (`picture_and_sound_stay_together_and_sound_never_waits`).
+- **Seen on a Google TV** (1.3.7, from Ubuntu over Cast, 2026-12-23):
+  speech is clear with the screen hidden and the sound on the TV; voice
+  and lips match with both on; hiding and showing the screen meanwhile
+  does not break the sound.
 - **Sound on Linux** (`tv/sound.rs`, `pw.rs`): measured first: a sink's
   monitor still carries full sound when the sink is muted or at volume
   0, so muting would not have quietened anything for the TV's sake;
