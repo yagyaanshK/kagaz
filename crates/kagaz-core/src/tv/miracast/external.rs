@@ -102,7 +102,28 @@ pub fn set_bit_rate(bits_per_second: u32) -> bool {
 /// Whether sound comes with the pictures: the phone's encoder sends it, or
 /// this computer's session can (its sound comes through the same queue).
 pub fn has_sound() -> bool {
-    HOOKS.get().is_some_and(|h| (h.sound)()) || super::super::switches::can_sound()
+    HOOKS.get().is_some_and(|h| (h.sound)()) || super::super::switches::can_sound() || OFFERED.load(Ordering::SeqCst)
+}
+
+/// Private sharing, which has no switches of mirroring's, has sound to send.
+static OFFERED: AtomicBool = AtomicBool::new(false);
+/// The TV of the session now on took a sound stream.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Says whether private sharing has sound to send.
+pub fn offer_sound(yes: bool) {
+    TAKEN.store(false, Ordering::SeqCst);
+    OFFERED.store(yes, Ordering::SeqCst);
+}
+
+/// The TV answered the offer.
+pub fn sound_was_taken(yes: bool) {
+    TAKEN.store(yes, Ordering::SeqCst);
+}
+
+/// Whether the TV of the session now on took the sound.
+pub fn sound_taken() -> bool {
+    TAKEN.load(Ordering::SeqCst)
 }
 
 /// One Opus packet of the phone's (or the computer's) sound.

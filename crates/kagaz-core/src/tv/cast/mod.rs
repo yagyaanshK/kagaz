@@ -219,6 +219,7 @@ pub fn mirror_at(
             _ => None,
         };
         super::switches::sound_agreed(sound.is_some());
+        external::sound_was_taken(sound.is_some());
         if most.is_some_and(|m| m < 50.0) {
             mode.fps = 30;
         }

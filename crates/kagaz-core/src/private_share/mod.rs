@@ -10,6 +10,9 @@
 //! ends the copy when Kagaz goes away. Nothing runs until [`start`].
 
 pub mod canvas;
+pub mod card;
+pub mod launchers;
+pub mod sound;
 
 use crate::tv::capture::{GpuPicture, Screen};
 use crate::tv::miracast::Pictures;

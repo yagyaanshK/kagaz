@@ -43,6 +43,9 @@ longer waits for pictures, and hidden pictures no longer take half a second.
 **1.4.0** adds **Private sharing** on GNOME: a copy of the screen without the
 apps you choose, for a meeting, a TV or a second screen
 ([private-sharing.md](private-sharing.md)). Regular mirroring is unchanged.
+**1.5.0** adds sound to it: each app has a button for the picture and one for
+the sound, so a TV plays the presentation and not the chat, or music alone
+with no picture at all.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

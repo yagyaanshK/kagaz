@@ -327,6 +327,11 @@ elif PART == "look":
     for way in ("", " gpu"):
         r = tell("tv" + way, 40)
         check(" pink 0 " in r and not r.endswith("blue 0") and int(r.split()[3] if r.startswith("sent") else 0) > 20, f"on a (stand-in) TV{way}: {r}")
+    # The picture turned off, and on again, while it is on the TV.
+    r = tell("tv off", 40)
+    runs = eval(r.split("runs ")[1].replace("true", "True").replace("false", "False")) if "runs " in r else []
+    kinds = [k for k, _ in runs]
+    check(kinds == [True, False, True] and all(n > 30 for _, n in runs) and " pink 0 " in r, f"the picture off and on again on the TV: gone at once, and back ({r})")
     tell('set {"hidden": []}'); spin(0.5); r = tell("tv", 40)
     check(r.startswith("sent") and " pink 0 " not in r, f"where the app does show once it is not hidden: {r}")
     end(); spin(0.5)

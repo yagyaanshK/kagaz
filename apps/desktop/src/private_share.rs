@@ -4,7 +4,9 @@
 //! from ordinary mirroring (tvs.rs): its own page, its own session, its own
 //! switch. Off at every start.
 //!
-//! GNOME on Wayland only so far; elsewhere the page is not offered.
+//! One list of the apps: each is in the picture or not, and heard on the TV
+//! or not. With no picture at all, a TV plays the sound and shows a plain
+//! sign.
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
@@ -31,20 +33,22 @@ mod elsewhere {
             }
         )*};
     }
-    not_here!(private_setup, private_hide, private_in_place, private_start, private_stop, private_second, private_tv, private_tv_stop, private_preview);
+    not_here!(private_setup, private_hide, private_in_place, private_start, private_stop, private_second, private_tv, private_tv_stop, private_preview, private_screen, private_sound);
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::{blocking, tvs};
     use base64::Engine as _;
+    use kagaz_core::private_share::card::Shown;
+    use kagaz_core::private_share::sound::{self, Fate, Rules, Sources, ToTv};
     use kagaz_core::private_share::{self as ps, App, Copy, InPlace, Monitor, Options, Ready, Sharing};
-    use kagaz_core::tv::miracast::{Event, Pictures};
-    use kagaz_core::tv::send::{self, Said};
+    use kagaz_core::tv::miracast::{external, Event, Pictures};
+    use kagaz_core::tv::send::{self, Said, Via};
     use serde::{Deserialize, Serialize};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
 
@@ -60,8 +64,16 @@ mod linux {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct Kept {
+        /// Not in the picture.
         hidden: Vec<App>,
         in_place: InPlace,
+        /// No picture at all: a TV gets the sound only.
+        no_screen: bool,
+        /// Heard on the TV, hidden from the picture or not.
+        heard: Vec<App>,
+        /// Every app is, but the hidden ones and those in `quiet`.
+        all_heard: bool,
+        quiet: Vec<App>,
     }
 
     static KEPT: Mutex<()> = Mutex::new(());
@@ -95,12 +107,19 @@ mod linux {
         Ok(k)
     }
 
+    fn same(a: &App, b: &App) -> bool {
+        a.id == b.id || a.names.contains(&b.id) || b.names.contains(&a.id)
+    }
+
+    fn within(list: &[App], app: &App) -> bool {
+        list.iter().any(|a| same(a, app))
+    }
+
     /// Hides `app`, or shows it again. The names it goes by now join those
     /// it went by before.
     fn hide(list: &mut Vec<App>, app: App, on: bool) {
-        let same = |a: &App| a.id == app.id || a.names.contains(&app.id) || app.names.contains(&a.id);
-        let before: Vec<String> = list.iter().filter(|a| same(a)).flat_map(|a| a.names.clone()).collect();
-        list.retain(|a| !same(a));
+        let before: Vec<String> = list.iter().filter(|a| same(a, &app)).flat_map(|a| a.names.clone()).collect();
+        list.retain(|a| !same(a, &app));
         if on {
             let mut app = App { windows: 0, ..app };
             for n in before.into_iter().chain([app.id.clone()]) {
@@ -117,12 +136,33 @@ mod linux {
         Options { hidden: k.hidden.iter().flat_map(|a| a.names.clone()).collect(), look: k.in_place, monitor, second }
     }
 
+    /// Whether an app's sound goes to the TV, by the person's choice. With
+    /// every app heard, a hidden one still is not unless they say so, and
+    /// neither are Kagaz's own sounds (a doorbell's ring).
+    fn heard(k: &Kept, app: &App) -> bool {
+        within(&k.heard, app) || k.all_heard && !within(&k.hidden, app) && !within(&k.quiet, app) && !own(app)
+    }
+
+    fn own(app: &App) -> bool {
+        app.id == format!("{APP_ID}.desktop")
+    }
+
+    fn rules(k: &Kept) -> Rules {
+        let names = |list: Vec<App>| list.into_iter().map(|a| a.names.into_iter().chain([a.id]).collect()).collect::<Vec<Vec<String>>>();
+        let without = |list: &[App], but: &[App]| list.iter().filter(|a| !within(but, a)).cloned().collect::<Vec<_>>();
+        let kagaz = App { id: format!("{APP_ID}.desktop"), name: String::new(), names: vec![], icon: String::new(), windows: 0 };
+        let off = [&k.hidden[..], &k.quiet[..], &[kagaz]].concat();
+        Rules { on: names(k.heard.clone()), off: names(without(&off, &k.heard)), others: k.all_heard }
+    }
+
     // ---------- what is on ----------
 
     struct Live {
         sharing: Sharing,
         monitor: Option<i32>,
         second: Option<i32>,
+        /// Turned on for a meeting, not only for a TV or a second screen.
+        meeting: bool,
         /// The copy's pictures for the page, while it asks for them.
         preview: Option<(Copy, Instant)>,
     }
@@ -137,6 +177,10 @@ mod linux {
     static LIVE: Mutex<Option<Live>> = Mutex::new(None);
     static TV: Mutex<Option<OnTv>> = Mutex::new(None);
     static TV_STOP: AtomicBool = AtomicBool::new(false);
+    /// The TV gets no picture of the screen now.
+    static NO_SCREEN: AtomicBool = AtomicBool::new(false);
+    /// The apps' sound to the TV the session is on.
+    static SOUND: Mutex<Option<ToTv>> = Mutex::new(None);
     /// The last thing that went wrong or ended by itself, for the page.
     static NOTE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -146,6 +190,15 @@ mod linux {
 
     fn tv() -> MutexGuard<'static, Option<OnTv>> {
         TV.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sound_now() -> MutexGuard<'static, Option<ToTv>> {
+        SOUND.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn can_sound() -> bool {
+        static CAN: OnceLock<bool> = OnceLock::new();
+        *CAN.get_or_init(sound::available)
     }
 
     fn note(text: Option<String>) {
@@ -163,6 +216,11 @@ mod linux {
         #[serde(flatten)]
         app: App,
         hidden: bool,
+        heard: bool,
+        playing: bool,
+        /// Its sound stays here although it is on: the app it cannot be told
+        /// from.
+        held: Option<String>,
         /// Its icon, as a data: address.
         picture: Option<String>,
     }
@@ -172,6 +230,14 @@ mod linux {
     pub struct State {
         ready: Ready,
         on: bool,
+        meeting: bool,
+        /// A TV gets a picture, not the sound only.
+        screen: bool,
+        /// This computer can send its apps' sound.
+        can_sound: bool,
+        all_heard: bool,
+        /// Sounds playing now that are of no known app: they stay here.
+        unknown: u32,
         apps: Vec<Row>,
         in_place: InPlace,
         monitors: Vec<Monitor>,
@@ -186,24 +252,45 @@ mod linux {
         let ready = ps::ready();
         let kept = read()?;
         let look = if ready == Ready::Yes { ps::look()? } else { ps::Look::default() };
-        // Those open now, then those hidden before and not open.
-        let mut apps: Vec<(App, bool)> = Vec::new();
-        for a in look.apps {
-            let hidden = kept.hidden.iter().any(|h| h.id == a.id || h.names.contains(&a.id));
-            apps.push((a, hidden));
-        }
-        for h in &kept.hidden {
-            if !apps.iter().any(|(a, _)| a.id == h.id || h.names.contains(&a.id)) {
-                apps.push((h.clone(), true));
+        let now = if can_sound() { sound::sources() } else { Ok(Sources::default()) };
+        let now = now.unwrap_or_else(|e| {
+            log(&e);
+            Sources::default()
+        });
+        // Those open now, those with a sound, and those chosen before.
+        let mut apps: Vec<App> = look.apps;
+        for a in now.apps.iter().map(|s| &s.app).chain(&kept.hidden).chain(&kept.heard).chain(&kept.quiet) {
+            if !within(&apps, a) {
+                apps.push(a.clone());
             }
         }
-        apps.sort_by_key(|(a, _)| a.name.to_lowercase());
-        let mut pictures = icons(app, apps.iter().map(|(a, _)| a.icon.clone()).collect());
-        let (on, monitor, second) = live().as_ref().map_or((false, None, None), |l| (true, l.monitor, l.second));
+        apps.sort_by_key(|a| a.name.to_lowercase());
+        let pictures = icons(app, apps.iter().map(|a| a.icon.clone()).collect());
+        let r = rules(&kept);
+        let row = |app: App| {
+            let its = now.apps.iter().find(|s| same(&s.app, &app)).map(|s| (s.app.id.clone(), s.playing));
+            let held = its.as_ref().filter(|(id, _)| now.fate(id, &r) == Some(Fate::Held)).and_then(|(id, _)| {
+                kept.hidden.iter().chain(&kept.quiet).find(|h| !same(h, &app) && now.can_be(id, &h.names)).map(|h| h.name.clone())
+            });
+            Row {
+                hidden: within(&kept.hidden, &app),
+                heard: heard(&kept, &app),
+                playing: its.is_some_and(|(_, playing)| playing),
+                held,
+                picture: pictures.get(&app.icon).cloned().flatten(),
+                app,
+            }
+        };
+        let (on, meeting, monitor, second) = live().as_ref().map_or((false, false, None, None), |l| (true, l.meeting, l.monitor, l.second));
         Ok(State {
             ready,
             on,
-            apps: apps.into_iter().map(|(app, hidden)| Row { picture: pictures.remove(&app.icon).flatten(), app, hidden }).collect(),
+            meeting,
+            screen: !kept.no_screen && ready == Ready::Yes,
+            can_sound: can_sound(),
+            all_heard: kept.all_heard,
+            unknown: now.unknown,
+            apps: apps.into_iter().map(row).collect(),
             in_place: kept.in_place,
             monitors: look.monitors,
             monitor,
@@ -310,6 +397,10 @@ mod linux {
 
     /// The list or the look, as it is now, to a copy that is on.
     fn apply(k: &Kept) -> Result<(), String> {
+        // The sound first: it is shut until the change is in effect.
+        if let Some(s) = sound_now().as_ref() {
+            s.set(rules(k));
+        }
         match live().as_ref() {
             Some(l) => l.sharing.set(&options(k, l.monitor, l.second)),
             None => Ok(()),
@@ -319,10 +410,69 @@ mod linux {
     #[tauri::command]
     pub async fn private_hide(app: AppHandle, id: String, on: bool) -> Result<State, String> {
         blocking(move || {
-            let known = ps::look().map(|l| l.apps).unwrap_or_default().into_iter().chain(read()?.hidden).find(|a| a.id == id);
-            let one = known.ok_or("that app is not open now")?;
-            let k = update(|k| hide(&mut k.hidden, one, on))?;
+            let one = known(&id)?;
+            let k = update(|k| {
+                // Hidden, it is not heard either, whatever was chosen before.
+                if on {
+                    hide(&mut k.heard, one.clone(), false);
+                }
+                hide(&mut k.hidden, one, on);
+            })?;
             applied(&app, &k)
+        })
+        .await
+    }
+
+    /// The app of that name, open now, playing or chosen before.
+    fn known(id: &str) -> Result<App, String> {
+        let k = read()?;
+        let open = ps::look().map(|l| l.apps).unwrap_or_default();
+        let find = |mut list: Box<dyn Iterator<Item = App>>| list.find(|a| a.id == id);
+        find(Box::new(open.into_iter().chain(k.hidden).chain(k.heard).chain(k.quiet)))
+            .or_else(|| find(Box::new(sound::sources().ok()?.apps.into_iter().map(|s| s.app))))
+            .ok_or_else(|| "that app is not open now".into())
+    }
+
+    /// One app's sound on the TV or here; every app's with no `id`.
+    #[tauri::command]
+    pub async fn private_sound(app: AppHandle, id: Option<String>, on: bool) -> Result<State, String> {
+        blocking(move || {
+            let one = id.as_deref().map(known).transpose()?;
+            let k = update(|k| match one {
+                None => {
+                    k.all_heard = on;
+                    k.quiet.clear();
+                    // Off is off for all; on leaves a hidden app's own yes.
+                    if !on {
+                        k.heard.clear();
+                    }
+                }
+                Some(one) => {
+                    let by_itself = !within(&k.hidden, &one) && !own(&one) && k.all_heard;
+                    hide(&mut k.heard, one.clone(), on && !by_itself);
+                    hide(&mut k.quiet, one, !on && by_itself);
+                }
+            })?;
+            applied(&app, &k)
+        })
+        .await
+    }
+
+    /// A picture for the TV, or the sound only. Turned off, the copy ends at
+    /// once wherever it is; a TV plays on.
+    #[tauri::command]
+    pub async fn private_screen(app: AppHandle, on: bool, monitor: Option<i32>) -> Result<State, String> {
+        blocking(move || {
+            if on && on_tv().is_some() {
+                self::on(&app, monitor, false)?;
+            }
+            update(|k| k.no_screen = !on)?;
+            NO_SCREEN.store(!on, Ordering::SeqCst);
+            if !on {
+                end_copy("the picture was turned off");
+                changed(&app);
+            }
+            state(&app)
         })
         .await
     }
@@ -345,22 +495,38 @@ mod linux {
         state(app)
     }
 
-    fn on(app: &AppHandle, monitor: Option<i32>, second: Option<i32>) -> Result<(), String> {
+    fn on(app: &AppHandle, monitor: Option<i32>, meeting: bool) -> Result<(), String> {
         let mut l = live();
-        if l.is_some() {
+        if let Some(l) = l.as_mut() {
+            l.meeting |= meeting;
             return Ok(());
         }
         let k = read()?;
         if k.hidden.is_empty() {
-            return Err("Choose an app to hide first.".into());
+            return Err("Turn off the screen of an app first. To show everything, use TVs & displays.".into());
         }
-        let sharing = ps::start(APP_ID, &options(&k, monitor, second))?;
+        let sharing = ps::start(APP_ID, &options(&k, monitor, None))?;
         log(&format!("on, {} app(s) hidden", k.hidden.len()));
         note(None);
-        *l = Some(Live { sharing, monitor, second, preview: None });
+        *l = Some(Live { sharing, monitor, second: None, meeting, preview: None });
         drop(l);
         watch(app.clone());
         Ok(())
+    }
+
+    fn end_copy(why: &str) {
+        let was = live().take();
+        if was.is_some() {
+            log(&format!("the copy ended: {why}"));
+        }
+        drop(was);
+    }
+
+    /// The copy ends once nothing shows it: no meeting, TV or second screen.
+    fn end_unused() {
+        if on_tv().is_none() && live().as_ref().is_some_and(|l| !l.meeting && l.second.is_none()) {
+            end_copy("nothing shows it now");
+        }
     }
 
     /// Off: the TV first, then the copy.
@@ -396,10 +562,18 @@ mod linux {
         });
     }
 
+    fn picture_wanted() -> Result<(), String> {
+        if read()?.no_screen {
+            return Err("The screen is off for all apps. Turn it on first.".into());
+        }
+        Ok(())
+    }
+
     #[tauri::command]
     pub async fn private_start(app: AppHandle, monitor: Option<i32>) -> Result<State, String> {
         blocking(move || {
-            on(&app, monitor, None)?;
+            picture_wanted()?;
+            on(&app, monitor, true)?;
             state(&app)
         })
         .await
@@ -408,7 +582,10 @@ mod linux {
     #[tauri::command]
     pub async fn private_stop(app: AppHandle) -> Result<State, String> {
         blocking(move || {
-            off(&app, None);
+            if let Some(l) = live().as_mut() {
+                l.meeting = false;
+            }
+            end_unused();
             state(&app)
         })
         .await
@@ -420,12 +597,14 @@ mod linux {
     pub async fn private_second(app: AppHandle, second: Option<i32>, monitor: Option<i32>) -> Result<State, String> {
         blocking(move || {
             if second.is_some() {
-                on(&app, monitor, None)?;
+                picture_wanted()?;
+                on(&app, monitor, false)?;
             }
             if let Some(l) = live().as_mut() {
                 l.sharing.set(&options(&read()?, l.monitor, second))?;
                 l.second = second;
             }
+            end_unused();
             state(&app)
         })
         .await
@@ -433,8 +612,7 @@ mod linux {
 
     // ---------- on a TV ----------
 
-    /// The copy on the TV called `name`: the picture only. The computer's
-    /// sound stays here, as it would carry the hidden apps' sounds too.
+    /// The copy, or only the chosen apps' sound, on the TV called `name`.
     #[tauri::command]
     pub async fn private_tv(app: AppHandle, name: String, monitor: Option<i32>) -> Result<State, String> {
         blocking(move || {
@@ -444,14 +622,27 @@ mod linux {
             if let Some(t) = on_tv() {
                 return Err(format!("It is already on {t}."));
             }
-            on(&app, monitor, None)?;
+            let k = read()?;
+            let no_screen = k.no_screen || ps::ready() != Ready::Yes;
+            if !no_screen {
+                on(&app, monitor, false)?;
+            } else if !can_sound() {
+                return Err("this computer's sound system cannot send one app's sound".into());
+            } else if k.heard.is_empty() && !k.all_heard {
+                return Err("Turn on the sound of an app first.".into());
+            }
+            NO_SCREEN.store(no_screen, Ordering::SeqCst);
+            note(None);
             *tv() = Some(OnTv { name: name.clone(), phase: "starting" });
             TV_STOP.store(false, Ordering::SeqCst);
             let a = app.clone();
             let spawned = std::thread::Builder::new().name("kagaz-private-tv".into()).spawn(move || {
                 log(&format!("to {name}"));
                 let result = session(&a, &name);
+                // The apps' sound comes back here.
+                drop(sound_now().take());
                 *tv() = None;
+                end_unused();
                 match &result {
                     Ok(l) => log(&format!("[ended] {l}")),
                     Err(e) => {
@@ -463,6 +654,7 @@ mod linux {
             });
             if let Err(e) = spawned {
                 *tv() = None;
+                end_unused();
                 return Err(e.to_string());
             }
             state(&app)
@@ -485,24 +677,55 @@ mod linux {
     fn session(app: &AppHandle, name: &str) -> Result<String, String> {
         use kagaz_core::tv::miracast::{video, Options};
         let engine = video::Engine::from_settings();
-        let mut pictures = match live().as_ref() {
-            Some(l) => l.sharing.pictures(engine.wants_gpu_pictures())?,
+        let k = read()?;
+        let sound_only = NO_SCREEN.load(Ordering::SeqCst);
+        let gpu = engine.wants_gpu_pictures();
+        let copy = match live().as_ref() {
+            _ if sound_only => None,
+            Some(l) => Some(l.sharing.pictures(gpu)?),
             None => return Err("private sharing is off".into()),
         };
+        let mut pictures = Shown::new(copy, &NO_SCREEN, || live().as_ref().and_then(|l| l.sharing.pictures(gpu).map_err(|e| log(&e)).ok()))?;
+        // Offered with every picture, as a TV cannot be asked later: the
+        // switch then works while it is on.
+        if can_sound() {
+            match ToTv::start(rules(&k)) {
+                Ok(s) => *sound_now() = Some(s),
+                Err(e) if sound_only => return Err(e),
+                Err(e) => note(Some(format!("The picture goes without sound: {e}"))),
+            }
+            // Chosen anew while it started.
+            if let (Some(s), Ok(k)) = (sound_now().as_ref(), read()) {
+                s.set(rules(&k));
+            }
+        }
         let opts = Options {
             name: "Kagaz".into(),
             max_height: 1080,
             engine,
-            priority: video::Priority::from_settings(),
+            // The sign needs no more.
+            priority: if sound_only { video::Priority::Battery } else { video::Priority::from_settings() },
             length: None,
             wait: Duration::from_secs(30),
         };
+        // Only Google Cast takes sound from Kagaz.
+        let via = sound_only.then_some(Via::Cast);
+        let mut why = None;
         let mut noted = None::<Instant>;
         let typed = tvs::typed_address(name);
-        let report = send::mirror_named(typed.as_deref().unwrap_or(name), None, &opts, &mut pictures, &TV_STOP, |s| match s {
+        let report = send::mirror_named(typed.as_deref().unwrap_or(name), via, &opts, &mut pictures, &TV_STOP, |s| match s {
             Said::Line(l) => log(&l),
             Said::Event(e) => {
                 if matches!(e, Event::Playing(_)) {
+                    if !external::sound_taken() && (sound_only || read().is_ok_and(|k| k.all_heard || !k.heard.is_empty())) {
+                        let said = "this TV takes no sound from Kagaz";
+                        if sound_only {
+                            why = Some(said.to_string());
+                            TV_STOP.store(true, Ordering::SeqCst);
+                        } else {
+                            note(Some(format!("The picture is on {name}, but {said}.")));
+                        }
+                    }
                     if let Some(t) = tv().as_mut().filter(|t| t.phase == "starting") {
                         t.phase = "playing";
                     }
@@ -510,6 +733,14 @@ mod linux {
                 }
                 // Its running numbers, every half a minute.
                 let numbers = matches!(e, Event::Progress { .. });
+                if let Some(e) = sound_now().as_ref().and_then(ToTv::failed).filter(|_| numbers && why.is_none()) {
+                    note(Some(format!("The sound is back on this computer: {e}.")));
+                    if sound_only {
+                        TV_STOP.store(true, Ordering::SeqCst);
+                    }
+                    why.get_or_insert(e);
+                    changed(app);
+                }
                 if !numbers || noted.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
                     if numbers {
                         noted = Some(Instant::now());
@@ -520,7 +751,10 @@ mod linux {
                 }
             }
         })?;
-        Ok(send::ended(&report))
+        match why {
+            Some(e) if sound_only => Err(e),
+            _ => Ok(send::ended(&report)),
+        }
     }
 
     // ---------- what the others see ----------
@@ -565,7 +799,7 @@ mod linux {
             hide(&mut list, app("notes.desktop", &["notes.desktop"]), true);
             hide(&mut list, app("chat.desktop", &["chat.desktop"]), true);
             assert_eq!(list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["chat.desktop", "notes.desktop"]);
-            let k = Kept { hidden: list.clone(), in_place: InPlace::Gone };
+            let k = Kept { hidden: list.clone(), ..Default::default() };
             let names = options(&k, None, None).hidden;
             assert!(names.contains(&"class:chat".to_string()) && names.contains(&"chat.desktop".to_string()));
             hide(&mut list, app("chat.desktop", &["chat.desktop"]), false);
@@ -591,11 +825,35 @@ mod linux {
 
         #[test]
         fn a_kept_list_is_read_back() {
-            let k = Kept { hidden: vec![app("chat.desktop", &["chat.desktop"])], in_place: InPlace::Glass };
+            let k = Kept { hidden: vec![app("chat.desktop", &["chat.desktop"])], in_place: InPlace::Glass, ..Default::default() };
             let t = serde_json::to_string(&k).unwrap();
             let back: Kept = serde_json::from_str(&t).unwrap();
             assert_eq!(back.hidden, k.hidden);
             assert_eq!(back.in_place, InPlace::Glass);
+            // 1.4.0's list, which knew no sound: read, and silent.
+            let old: Kept = serde_json::from_str(r#"{"hidden":[],"inPlace":"gone"}"#).unwrap();
+            assert!(!old.no_screen && !old.all_heard && old.heard.is_empty());
+            let r = rules(&old);
+            assert!(r.on.is_empty() && !r.others);
+        }
+
+        #[test]
+        fn whose_sound_is_chosen() {
+            let (chat, slides, music) = (app("chat.desktop", &["class:chat"]), app("slides.desktop", &[]), app("music.desktop", &[]));
+            let kagaz = app("kagaz-desktop.desktop", &[]);
+            let mut k = Kept { hidden: vec![chat.clone(), music.clone()], ..Default::default() };
+            assert!([&chat, &slides, &music, &kagaz].iter().all(|a| !heard(&k, a)), "none at first");
+            // Its window hidden, its music heard, and nothing else.
+            hide(&mut k.heard, music.clone(), true);
+            let r = rules(&k);
+            assert!(heard(&k, &music) && !heard(&k, &chat) && !heard(&k, &slides));
+            assert!(!r.others && r.on.len() == 1 && r.off.iter().any(|n| n.contains(&"class:chat".into())));
+            assert!(r.off.iter().all(|n| !n.contains(&"music.desktop".into())));
+            // Every app: not the hidden one, nor Kagaz.
+            k.all_heard = true;
+            assert!(rules(&k).others && heard(&k, &slides) && heard(&k, &music) && !heard(&k, &chat) && !heard(&k, &kagaz));
+            hide(&mut k.quiet, slides.clone(), true);
+            assert!(!heard(&k, &slides) && rules(&k).off.iter().any(|n| n.contains(&"slides.desktop".into())));
         }
     }
 }

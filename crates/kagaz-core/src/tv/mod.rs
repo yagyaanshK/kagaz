@@ -34,7 +34,7 @@ pub mod capture_mac;
 #[cfg(target_os = "linux")]
 pub mod p2p;
 #[cfg(target_os = "linux")]
-mod pw;
+pub(crate) mod pw;
 
 /// Keeps a window of Kagaz's own (the strip on top during a session) out
 /// of every screen capture, the TV's included: Windows leaves it out of

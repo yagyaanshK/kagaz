@@ -230,7 +230,7 @@ pub fn tv_showing() -> Option<String> {
 #[tauri::command]
 pub fn tv_show(app: AppHandle, name: String, what: String) -> Result<(), String> {
     if let Some(on) = super::private_share::on_tv() {
-        return Err(format!("Private sharing is on {on} now, with some apps hidden. Stop it there first."));
+        return Err(format!("Private sharing is on {on} now. Stop it there first."));
     }
     {
         let mut showing = SHOWING.lock().map_err(|e| e.to_string())?;

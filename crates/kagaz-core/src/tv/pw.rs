@@ -39,7 +39,7 @@ struct Lib {
 static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
 
 /// Whether PipeWire's library is here to open.
-pub(super) fn loads() -> bool {
+pub(crate) fn loads() -> bool {
     lib().is_ok()
 }
 
@@ -462,6 +462,7 @@ unsafe extern "C" fn on_process(data: Ptr) {
 enum Kind {
     Video { fd: Option<OwnedFd>, node: u32, size: Option<(u32, u32)>, gpu: bool },
     SoundSink { name: String, description: String },
+    SoundInput { name: String },
 }
 
 /// A stream being taken in on PipeWire's own thread. Dropping it stops
@@ -534,7 +535,18 @@ impl VideoStream {
     /// A sound output of Kagaz's own, listed by the system beside the
     /// speakers as `description`: whatever apps play into it comes to
     /// `sound` (16-bit, 48 kHz, stereo, interleaved), on PipeWire's thread.
-    pub fn sound_sink(name: &str, description: &str, mut sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+    pub fn sound_sink(name: &str, description: &str, sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+        Self::sound(Kind::SoundSink { name: name.into(), description: description.into() }, sound)
+    }
+
+    /// An input of Kagaz's own that is in no list of the system's and that
+    /// nothing is joined to by itself, the microphone neither: only the apps
+    /// pointed at it by `name` play into it.
+    pub fn sound_input(name: &str, sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+        Self::sound(Kind::SoundInput { name: name.into() }, sound)
+    }
+
+    fn sound(kind: Kind, mut sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
         let lib = lib()?;
         let err = |what: &str| format!("PipeWire {what}: {}", std::io::Error::last_os_error());
         let frame = move |f: Frame<'_>| {
@@ -567,7 +579,7 @@ impl VideoStream {
                 return Err(err("could not start its thread"));
             }
             (lib.thread_loop_lock)(thread_loop);
-            let r = s.connect(Kind::SoundSink { name: name.into(), description: description.into() });
+            let r = s.connect(kind);
             (lib.thread_loop_unlock)(thread_loop);
             r.map(|()| s)
         }
@@ -578,7 +590,7 @@ impl VideoStream {
         let lib = self.lib;
         let fd = match &mut kind {
             Kind::Video { fd, .. } => fd.take(),
-            Kind::SoundSink { .. } => None,
+            Kind::SoundSink { .. } | Kind::SoundInput { .. } => None,
         };
         // SAFETY: see `open`; the hook and callbacks are boxed, so they stay
         // put for as long as the stream.
@@ -599,6 +611,15 @@ impl VideoStream {
                         "media.type=Audio media.category=Capture media.class=Audio/Sink node.name={} node.description={} node.latency=960/48000 audio.position=[ FL FR ]",
                         quoted(name),
                         quoted(description)
+                    ),
+                    c"kagaz-sound",
+                ),
+                // "Internal": not a recording app to the desktop, which would
+                // show its microphone sign.
+                Kind::SoundInput { name } => (
+                    format!(
+                        "media.type=Audio media.category=Capture media.class=Stream/Input/Audio/Internal node.name={} node.autoconnect=false state.restore-props=false state.restore-target=false node.latency=960/48000 audio.position=[ FL FR ]",
+                        quoted(name)
                     ),
                     c"kagaz-sound",
                 ),
@@ -625,17 +646,18 @@ impl VideoStream {
                     offers.push(aligned(&video_offer(*size)));
                     *node
                 }
-                Kind::SoundSink { .. } => {
+                Kind::SoundSink { .. } | Kind::SoundInput { .. } => {
                     offers.push(aligned(&sound_offer()));
                     ID_ANY
                 }
             };
             let mut params: Vec<*const c_void> = offers.iter().map(|o| o.as_ptr() as *const c_void).collect();
+            let by_itself = if matches!(kind, Kind::SoundInput { .. }) { 0 } else { FLAG_AUTOCONNECT };
             let r = (lib.stream_connect)(
                 self.stream,
                 DIRECTION_INPUT,
                 node,
-                FLAG_AUTOCONNECT | FLAG_MAP_BUFFERS,
+                by_itself | FLAG_MAP_BUFFERS,
                 params.as_mut_ptr(),
                 params.len() as u32,
             );

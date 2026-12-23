@@ -1,7 +1,7 @@
 [package]
 name = "kagaz-desktop"
 description = "Kagaz desktop app: a small window over the core"
-version = "1.4.0"
+version = "1.5.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
