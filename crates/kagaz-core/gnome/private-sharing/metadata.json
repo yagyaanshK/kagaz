@@ -1,0 +1,7 @@
+{
+  "uuid": "private-sharing@app.kagaz",
+  "name": "Kagaz: Private sharing",
+  "description": "Makes the copy of the screen, without the apps you chose to hide, that Kagaz shares in a meeting or on a TV. Does nothing until Private sharing is turned on in Kagaz.",
+  "shell-version": ["50"],
+  "version": 1
+}

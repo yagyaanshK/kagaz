@@ -34,6 +34,7 @@ mod share;
 mod ring_notice;
 mod ringtones;
 mod prefs;
+mod private_share;
 mod tvs;
 #[cfg(not(mobile))]
 mod here;
@@ -2105,6 +2106,16 @@ pub fn run() {
             tvs::tv_phone,
             tvs::tv_controls,
             tvs::tv_control,
+            private_share::private_state,
+            private_share::private_setup,
+            private_share::private_hide,
+            private_share::private_in_place,
+            private_share::private_start,
+            private_share::private_stop,
+            private_share::private_second,
+            private_share::private_tv,
+            private_share::private_tv_stop,
+            private_share::private_preview,
             #[cfg(not(mobile))]
             here::here_status,
             #[cfg(not(mobile))]

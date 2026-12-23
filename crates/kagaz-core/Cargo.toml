@@ -171,3 +171,7 @@ objc2-core-media = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(target_os = "linux")'.dependencies]
 # NetworkManager's Wi-Fi Direct for TVs on no network (already built for btleplug).
 dbus = "0.9"
+# Private sharing's empty window, which GNOME's extension fills with the
+# copy (already built for the window's file dialogs).
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }

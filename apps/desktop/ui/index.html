@@ -38,6 +38,7 @@
           <li data-cat="add" tabindex="0" role="button" class="cat-add" title="Add a device"><span class="cat-icon" data-icon="plus" aria-hidden="true"></span><span class="cat-name">Add a device</span></li>
         </ul>
       </li>
+      <li class="hidden cat-foot" data-cat="private" tabindex="0" role="button" title="Private sharing"><span class="cat-icon" data-icon="guard" aria-hidden="true"></span><span class="cat-name">Private sharing</span><span class="cat-note muted">hide apps from a shared screen</span></li>
       <li data-cat="tools" class="cat-foot" tabindex="0" role="button" title="Tools"><span class="cat-icon" data-icon="tools" aria-hidden="true"></span><span class="cat-name">Tools</span><span class="cat-note muted">tidy, crop, compress a file</span></li>
       <li data-cat="settings" tabindex="0" role="button" title="Settings"><span class="cat-icon" data-icon="settings" aria-hidden="true"></span><span class="cat-name">Settings</span><span class="cat-note muted">accounts, power, about</span></li>
     </ul>
@@ -216,6 +217,15 @@
       <div class="rc-buttons start"><button id="tvs-add-at" type="button">Add by its address</button></div>
       <p class="muted small tv-about">The system asks before anything on this screen is shared.</p>
       <div id="tvs-toast" class="tv-toast hidden" role="status" aria-live="polite"></div>
+    </section>
+
+    <!-- Private sharing (private.js): a copy of the screen without the apps
+         the person hides, for a meeting, a TV or a second monitor. -->
+    <section id="private" class="pane hidden">
+      <button type="button" class="back to-home">&#x2190; Home</button>
+      <div class="pane-head"><h2>Private sharing</h2></div>
+      <p class="muted">Share a copy of your screen without the apps you choose. Others never see them, and your own screen stays as it is.</p>
+      <div id="private-page"></div>
     </section>
 
     <!-- Computers & phones (remote.js): the person's own devices, every way
@@ -1063,6 +1073,7 @@
   <script src="history.js"></script>
   <script src="settings.js"></script>
   <script src="prefs-android.js"></script>
+  <script src="private.js"></script>
   <script src="home.js"></script>
   <script src="nearby.js"></script>
   <script src="shell.js"></script>

@@ -30,12 +30,12 @@ const KagazShell = (() => {
     home: "Home", add: "Add a device", settings: "Settings", tools: "Tools",
     doorbell: "Doorbell", cameras: "Security cameras", print: "Printers & scanners",
     fans: "Fans", purifiers: "Air purifiers", tvs: "TVs & displays", society: "Society gate",
-    remote: "Computers & phones", nearby: "On your network",
+    remote: "Computers & phones", nearby: "On your network", private: "Private sharing",
   };
   // Places the navigation itself reaches: there, Back has nowhere to go
   // unless something is open inside the page.
   const PHONE_ROOTS = new Set(["home", "tools", "settings"]);
-  const ALL_ROOTS = new Set(["home", "tools", "settings", "doorbell", "cameras", "print", "fans", "purifiers", "tvs", "society", "remote"]);
+  const ALL_ROOTS = new Set(["home", "tools", "settings", "doorbell", "cameras", "print", "fans", "purifiers", "tvs", "society", "remote", "private"]);
 
   let view = "home";
   let layout = "";

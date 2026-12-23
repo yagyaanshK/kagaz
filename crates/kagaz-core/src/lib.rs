@@ -18,6 +18,8 @@ pub mod nearby;
 pub mod output;
 pub mod paths;
 pub mod print;
+#[cfg(target_os = "linux")]
+pub mod private_share;
 pub mod purifiers;
 pub mod remote;
 #[cfg(target_os = "linux")]

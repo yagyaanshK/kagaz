@@ -98,6 +98,12 @@ fn update(change: impl FnOnce(&mut Vec<Saved>)) -> Result<Vec<Saved>, String> {
     Ok(list)
 }
 
+/// The address a TV is reached at when the person typed it (private_share.rs).
+#[cfg(target_os = "linux")]
+pub fn typed_address(name: &str) -> Option<String> {
+    tvs_saved().into_iter().find(|s| s.name == name && s.typed).and_then(|s| s.address)
+}
+
 #[tauri::command]
 pub fn tvs_saved() -> Vec<Saved> {
     let _list = LIST.lock();
@@ -223,6 +229,9 @@ pub fn tv_showing() -> Option<String> {
 /// page (plugin `kagaz-tv|consent`).
 #[tauri::command]
 pub fn tv_show(app: AppHandle, name: String, what: String) -> Result<(), String> {
+    if let Some(on) = super::private_share::on_tv() {
+        return Err(format!("Private sharing is on {on} now, with some apps hidden. Stop it there first."));
+    }
     {
         let mut showing = SHOWING.lock().map_err(|e| e.to_string())?;
         if let Some(on) = showing.as_ref() {

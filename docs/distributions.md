@@ -40,6 +40,9 @@ with the processor's encoder when the graphics chip's stops.
 puts a switch beside each shortcut for the screen and the sound.
 **1.3.7** keeps the sound on the TV whole while the screen is hidden: it no
 longer waits for pictures, and hidden pictures no longer take half a second.
+**1.4.0** adds **Private sharing** on GNOME: a copy of the screen without the
+apps you choose, for a meeting, a TV or a second screen
+([private-sharing.md](private-sharing.md)). Regular mirroring is unchanged.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

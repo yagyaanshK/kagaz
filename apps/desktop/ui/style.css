@@ -1436,3 +1436,17 @@ body.share-sign-body { background: var(--accent); overflow: hidden; }
    16px so that focusing it does not zoom the page. */
 .rv-type-field { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; resize: none; pointer-events: none; }
 #rv-type[aria-pressed="true"] { color: var(--accent); }
+
+/* Private sharing (private.js). */
+.private-note { padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; }
+#private-page .set-section:first-child { margin-top: 12px; }
+#private-page .set-row { flex-wrap: nowrap; }
+#private-page .set-label { flex: 1 1 auto; min-width: 0; }
+#private-page .set-control { flex: none; max-width: 60%; }
+#private-page .set-control select { max-width: 100%; width: auto; }
+.private-icon { flex: none; width: 32px; height: 32px; }
+.private-icon.ic { display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
+.private-seen { margin: 10px 0 4px; }
+.private-seen img { display: block; width: 100%; max-width: 440px; aspect-ratio: 16 / 10; object-fit: contain; border: 1px solid var(--line); border-radius: 10px; background: #000; }
+.private-seen figcaption { margin-top: 4px; }
+#private-page .set-section > p.private-tip { margin: 10px 0 0; }
