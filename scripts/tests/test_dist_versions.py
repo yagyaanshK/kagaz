@@ -91,6 +91,42 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual(failure.exception.code, 2)
         self.assertFalse(self.store.manifest('1.0.0').exists())
 
+    def test_another_platform_joins_a_version_without_touching_what_is_there(self):
+        import json
+        linux, phone = 'kagaz-desktop-linux-x64-1.0.0', 'kagaz-android-arm64-1.0.0.apk'
+        self.store.stage('1.0.0', {linux: self.artifact('linux', b'linux')}, source={'commit': 'one'})
+        self.store.select('1.0.0', working=True)
+        before = self.store.read('1.0.0')['artifacts'][linux]
+        self.store.add('1.0.0', {phone: self.artifact('phone', b'phone')}, source={'commit': 'two'})
+        self.store.select('1.0.0', only=phone)
+        data = self.store.read('1.0.0')
+        self.assertEqual(data['artifacts'][linux], before)
+        self.assertEqual(data['source'], {'commit': 'one'})
+        self.assertEqual(data['artifacts'][phone]['source'], {'commit': 'two'})
+        self.assertEqual(data['artifacts'][phone]['status'], 'candidate')
+        self.assertFalse((self.store.root / 'last-working' / phone).exists())
+        channels = json.loads((self.store.root / 'channels.json').read_text())
+        self.assertEqual(channels['kagaz-android-arm64.apk'], {'candidate': '1.0.0'})
+        self.store.reject('1.0.0', only=phone)
+        self.store.select('1.0.0', working=True, only=linux)
+        with self.assertRaises(ValueError):
+            self.store.select('1.0.0', only=phone)
+        with self.assertRaises(ValueError):
+            self.store.select('1.0.0', only='kagaz-unknown')
+
+    def test_adding_never_replaces_an_archived_artifact(self):
+        name = 'kagaz-desktop-linux-x64-1.0.0'
+        self.store.stage('1.0.0', {name: self.artifact('linux', b'linux')})
+        manifest = self.store.manifest('1.0.0').read_bytes()
+        phone = self.artifact('phone', b'phone')
+        for files in ({name: self.artifact('other', b'other')},
+                      {'kagaz-android-arm64-1.0.0.apk': phone, name: self.artifact('again', b'again')}):
+            with self.assertRaises(ValueError):
+                self.store.add('1.0.0', files)
+        self.assertEqual(self.store.manifest('1.0.0').read_bytes(), manifest)
+        self.assertEqual((self.store.versions / '1.0.0' / name).read_bytes(), b'linux')
+        self.assertFalse((self.store.versions / '1.0.0' / 'kagaz-android-arm64-1.0.0.apk').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

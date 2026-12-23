@@ -78,10 +78,7 @@ class Store:
                 raise ValueError('Archived artifact checksum mismatch')
         return data
 
-    def stage(self, version, files, source=None, status='candidate'):
-        destination = self.manifest(version).parent
-        if destination.exists():
-            raise ValueError('This version already exists; archives cannot be overwritten')
+    def describe(self, version, files, status):
         if not files:
             raise ValueError('No artifacts supplied')
         artifacts = {}
@@ -92,6 +89,54 @@ class Store:
                                'sha256': digest(source_path), 'bytes': source_path.stat().st_size,
                                'status': status, 'original_modified_utc': datetime.fromtimestamp(
                                    source_path.stat().st_mtime, timezone.utc).isoformat(timespec='seconds')}
+        return artifacts
+
+    def add(self, version, files, source=None):
+        """Another platform's build of a version already archived; what is there stays as it is."""
+        data = self.read(version)
+        artifacts = self.describe(version, files, 'candidate')
+        channels = {info.get('artifact', artifact_key(name, version)) for name, info in data['artifacts'].items()}
+        for name, info in artifacts.items():
+            if name in data['artifacts'] or info['artifact'] in channels:
+                raise ValueError('This version already has that artifact; archives cannot be overwritten')
+            channels.add(info['artifact'])
+            info['source'] = source
+        folder = self.manifest(version).parent
+        copied = []
+        try:
+            for name, source_path in files.items():
+                if (folder / name).exists():
+                    raise ValueError('An unrecorded file of that name is in the archive')
+                copy_checked(Path(source_path), folder / name, artifacts[name]['sha256'])
+                copied.append(folder / name)
+            data['artifacts'].update(artifacts)
+            write_json(self.manifest(version), data)
+        except BaseException:
+            for path in copied:
+                path.unlink(missing_ok=True)
+            raise
+        return data
+
+    @staticmethod
+    def chosen(data, only):
+        """The artifacts meant: all of the version's, or the one named."""
+        if only is None:
+            return data['artifacts']
+        if only not in data['artifacts']:
+            raise ValueError('This version has no artifact of that name')
+        return {only: data['artifacts'][only]}
+
+    def reject(self, version, only=None):
+        data = self.read(version)
+        for info in self.chosen(data, only).values():
+            info['status'] = 'rejected'
+        write_json(self.manifest(version), data)
+
+    def stage(self, version, files, source=None, status='candidate'):
+        destination = self.manifest(version).parent
+        if destination.exists():
+            raise ValueError('This version already exists; archives cannot be overwritten')
+        artifacts = self.describe(version, files, status)
         destination.mkdir(parents=True)
         try:
             for name, source_path in files.items():
@@ -117,14 +162,15 @@ class Store:
         self.stage(version, files, status='unverified')
         return version
 
-    def select(self, version, working=False):
+    def select(self, version, working=False, only=None):
         data = self.read(version)
-        if any(a['status'] == 'rejected' for a in data['artifacts'].values()):
+        artifacts = self.chosen(data, only)
+        if any(a['status'] == 'rejected' for a in artifacts.values()):
             raise ValueError('Rejected builds cannot be selected')
         self.snapshot()  # Preserve any unarchived flat artifacts before replacing them.
         channels_path = self.root / 'channels.json'
         channels = json.loads(channels_path.read_text(encoding='utf-8')) if channels_path.exists() else {}
-        for name, info in data['artifacts'].items():
+        for name, info in artifacts.items():
             target = self.root / 'last-working' / name if working else self.root / name
             copy_checked(self.manifest(version).parent / name, target, info['sha256'])
             key = component(info.get('artifact', artifact_key(name, version)))
@@ -161,15 +207,19 @@ def main():
     stage = commands.add_parser('stage', help='Archive a new candidate without changing any active copy')
     stage.add_argument('version')
     stage.add_argument('--file', action='append', required=True, metavar='NAME=PATH')
+    add = commands.add_parser('add', help="Add another platform's build to an archived version")
+    add.add_argument('version')
+    add.add_argument('--file', action='append', required=True, metavar='NAME=PATH')
     for name in ('activate', 'confirm', 'reject'):
         sub = commands.add_parser(name)
         sub.add_argument('version')
+        sub.add_argument('--only', metavar='NAME', help='This artifact of the version, not all of them')
     commands.add_parser('list')
     args = parser.parse_args()
     store = Store(args.dist)
     if args.command == 'snapshot':
         print(store.snapshot() or 'All existing artifacts are already archived')
-    elif args.command == 'stage':
+    elif args.command in ('stage', 'add'):
         files = {}
         for item in args.file:
             name, separator, path = item.partition('=')
@@ -179,17 +229,14 @@ def main():
         if re.fullmatch(r'\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?', args.version):
             if any(artifact_key(name, args.version) == name for name in files):
                 parser.error('Artifact filenames must include the version, for example kagaz-desktop-windows-x64-1.0.0.exe')
-        store.stage(args.version, files, source=provenance(project))
-        print('Staged candidate ' + args.version)
+        (store.stage if args.command == 'stage' else store.add)(args.version, files, source=provenance(project))
+        print(('Staged candidate ' if args.command == 'stage' else 'Added to ') + args.version)
     elif args.command in ('activate', 'confirm'):
-        store.select(args.version, working=args.command == 'confirm')
-        print(('Confirmed working ' if args.command == 'confirm' else 'Activated candidate ') + args.version)
+        store.select(args.version, working=args.command == 'confirm', only=args.only)
+        print(('Confirmed working ' if args.command == 'confirm' else 'Activated candidate ') + (args.only or args.version))
     elif args.command == 'reject':
-        data = store.read(args.version)
-        for info in data['artifacts'].values():
-            info['status'] = 'rejected'
-        write_json(store.manifest(args.version), data)
-        print('Rejected ' + args.version)
+        store.reject(args.version, only=args.only)
+        print('Rejected ' + (args.only or args.version))
     else:
         for manifest in sorted(store.versions.glob('*/manifest.json')):
             data = store.read(manifest.parent.name)
