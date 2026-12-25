@@ -227,9 +227,56 @@ five seconds to learn that the room is quiet.
   window "Kagaz shared screen" is private.
 - An app that is not hidden can still show something private of its own.
 
+## Windows: not started, what is known
+
+Looked into on 2026-12-25; nothing is built yet. From Microsoft's pages and
+this code, not from trying it.
+
+**First version** (the owner's word): the picture on a TV, in a meeting and
+on a second screen, and the chosen apps' sound on the TV. Sound in a meeting
+comes later: a microphone of Kagaz's own needs a signed driver there. The
+one thought of is VB-CABLE, which the person would install.
+
+**The picture.** Windows' capture (`Windows.Graphics.Capture`) has no list of
+windows to leave out, and `SetWindowDisplayAffinity` works only on an app's
+own windows; tools that use it on others put code into them, which Kagaz
+does not do.
+
+- *Suggested:* capture each allowed window by itself (`CreateForWindow`) and
+  draw them, in their order on the screen, in a window of Kagaz's named
+  "Kagaz shared screen". It lets in rather than keeps out, as on GNOME: an
+  app that is not known is not drawn. No extension, no signing out. Menus and
+  dialogs are windows of their own, and need an owner that can be told.
+- *Not this:* the magnifier (`MagSetWindowFilterList`). It can leave windows
+  out, but only those already on its list (the mode that lets in is not
+  supported since Windows 7), so a hidden app just opened could show for a
+  moment.
+
+**The sound.** Windows can record one app with the programs it starts
+(process loopback, `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`).
+`tv/sound_win.rs` takes the whole computer's sound and mutes the output.
+
+**To try first, on a real Windows PC,** as the design rests on it:
+
+1. Does an app muted in the volume mixer still record at full level? If not,
+   keeping it quiet on the computer needs another way. Forum posts disagree.
+2. Do meeting apps get the picture of Kagaz's window while it lies behind
+   others?
+3. Do `tv/capture_win.rs` and `tv/sound_win.rs` work at all? Both were only
+   built from Linux, and neither is noted as run on Windows.
+
+Then the checks made for GNOME, with test apps of one plain colour and one
+tone each, and never the real screen: no picture and no sample of the hidden
+app, however often it is opened.
+
+Where to start: the whole of `private_share/` is built on Linux only
+(`lib.rs`), and `apps/desktop/src/private_share.rs` has a module `elsewhere`
+that answers "unsupported" on Windows. The page (`ui/private.js`) should need
+little change: no set-up step, and no sound in a meeting yet.
+
 ## Next
 
-Only on the owner's word: Windows and macOS (both can leave a window out of
-a capture themselves), the same list when sharing with another of the
+Only on the owner's word: Windows (above), macOS (which can leave a window
+out of a capture itself), the same list when sharing with another of the
 person's devices, sound on a screen on a cable, and then one feature with
 regular mirroring.
