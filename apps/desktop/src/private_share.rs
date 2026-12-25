@@ -4,9 +4,9 @@
 //! from ordinary mirroring (tvs.rs): its own page, its own session, its own
 //! switch. Off at every start.
 //!
-//! One list of the apps: each is in the picture or not, and heard on the TV
-//! or not. With no picture at all, a TV plays the sound and shows a plain
-//! sign.
+//! One list of the apps: each is in the picture or not, and heard by the
+//! others or not. With no picture at all, a TV plays the sound and shows a
+//! plain sign; a meeting hears it through a microphone of Kagaz's.
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
@@ -33,7 +33,7 @@ mod elsewhere {
             }
         )*};
     }
-    not_here!(private_setup, private_hide, private_in_place, private_start, private_stop, private_second, private_tv, private_tv_stop, private_preview, private_screen, private_sound);
+    not_here!(private_setup, private_hide, private_in_place, private_start, private_stop, private_second, private_tv, private_tv_stop, private_preview, private_screen, private_sound, private_voice);
 }
 
 #[cfg(target_os = "linux")]
@@ -41,6 +41,7 @@ mod linux {
     use super::super::{blocking, tvs};
     use base64::Engine as _;
     use kagaz_core::private_share::card::Shown;
+    use kagaz_core::private_share::meeting::{self, Microphone};
     use kagaz_core::private_share::sound::{self, Fate, Rules, Sources, ToTv};
     use kagaz_core::private_share::{self as ps, App, Copy, InPlace, Monitor, Options, Ready, Sharing};
     use kagaz_core::tv::miracast::{external, Event, Pictures};
@@ -69,7 +70,7 @@ mod linux {
         in_place: InPlace,
         /// No picture at all: a TV gets the sound only.
         no_screen: bool,
-        /// Heard on the TV, hidden from the picture or not.
+        /// Heard by the others, hidden from the picture or not.
         heard: Vec<App>,
         /// Every app is, but the hidden ones and those in `quiet`.
         all_heard: bool,
@@ -136,7 +137,7 @@ mod linux {
         Options { hidden: k.hidden.iter().flat_map(|a| a.names.clone()).collect(), look: k.in_place, monitor, second }
     }
 
-    /// Whether an app's sound goes to the TV, by the person's choice. With
+    /// Whether an app's sound goes to the others, by the person's choice. With
     /// every app heard, a hidden one still is not unless they say so, and
     /// neither are Kagaz's own sounds (a doorbell's ring).
     fn heard(k: &Kept, app: &App) -> bool {
@@ -183,6 +184,10 @@ mod linux {
     static SOUND: Mutex<Option<ToTv>> = Mutex::new(None);
     /// The last thing that went wrong or ended by itself, for the page.
     static NOTE: Mutex<Option<String>> = Mutex::new(None);
+    /// A meeting is on: with the copy, Kagaz's microphone, or both.
+    static MEETING: AtomicBool = AtomicBool::new(false);
+    /// The apps' sound and the person's voice, for the meeting.
+    static MIC: Mutex<Option<Microphone>> = Mutex::new(None);
 
     fn live() -> MutexGuard<'static, Option<Live>> {
         LIVE.lock().unwrap_or_else(|e| e.into_inner())
@@ -194,6 +199,51 @@ mod linux {
 
     fn sound_now() -> MutexGuard<'static, Option<ToTv>> {
         SOUND.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mic() -> MutexGuard<'static, Option<Microphone>> {
+        MIC.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn can_mic() -> bool {
+        static CAN: OnceLock<bool> = OnceLock::new();
+        *CAN.get_or_init(meeting::available)
+    }
+
+    /// Whether any app's sound is on.
+    fn any_heard(k: &Kept) -> bool {
+        k.all_heard || !k.heard.is_empty()
+    }
+
+    /// Kagaz's microphone, once a meeting is on and an app's sound is. It
+    /// then stays until the meeting is turned off: one that came and went
+    /// would have to be chosen again there each time.
+    fn mic_wanted(app: &AppHandle, k: &Kept) -> Result<(), String> {
+        let mut m = mic();
+        if let Some(m) = m.as_ref() {
+            m.set(rules(k));
+            return Ok(());
+        }
+        if !MEETING.load(Ordering::SeqCst) || !any_heard(k) {
+            return Ok(());
+        }
+        if !can_mic() {
+            return Err("this computer's sound system is too old for a microphone of Kagaz's own".into());
+        }
+        let a = app.clone();
+        *m = Some(Microphone::start(rules(k), false, move || changed(&a))?);
+        log("the meeting has Kagaz's microphone");
+        Ok(())
+    }
+
+    fn end_meeting() {
+        MEETING.store(false, Ordering::SeqCst);
+        // Not while the lock is held: what it still says is heard first.
+        let was = mic().take();
+        if was.is_some() {
+            log("Kagaz's microphone is gone");
+        }
+        drop(was);
     }
 
     fn can_sound() -> bool {
@@ -221,6 +271,9 @@ mod linux {
         /// Its sound stays here although it is on: the app it cannot be told
         /// from.
         held: Option<String>,
+        /// It listens to Kagaz's microphone: its sound is the others' own,
+        /// and is not sent back to them.
+        in_meeting: bool,
         /// Its icon, as a data: address.
         picture: Option<String>,
     }
@@ -235,6 +288,11 @@ mod linux {
         screen: bool,
         /// This computer can send its apps' sound.
         can_sound: bool,
+        /// It can be a meeting's microphone.
+        can_mic: bool,
+        /// Kagaz's microphone, while it is there, and its name.
+        mic: Option<meeting::Status>,
+        mic_title: &'static str,
         all_heard: bool,
         /// Sounds playing now that are of no known app: they stay here.
         unknown: u32,
@@ -267,6 +325,7 @@ mod linux {
         apps.sort_by_key(|a| a.name.to_lowercase());
         let pictures = icons(app, apps.iter().map(|a| a.icon.clone()).collect());
         let r = rules(&kept);
+        let mic = mic().as_ref().map(Microphone::status);
         let row = |app: App| {
             let its = now.apps.iter().find(|s| same(&s.app, &app)).map(|s| (s.app.id.clone(), s.playing));
             let held = its.as_ref().filter(|(id, _)| now.fate(id, &r) == Some(Fate::Held)).and_then(|(id, _)| {
@@ -277,20 +336,24 @@ mod linux {
                 heard: heard(&kept, &app),
                 playing: its.is_some_and(|(_, playing)| playing),
                 held,
+                in_meeting: mic.as_ref().is_some_and(|m| within(&m.used_by, &app)),
                 picture: pictures.get(&app.icon).cloned().flatten(),
                 app,
             }
         };
-        let (on, meeting, monitor, second) = live().as_ref().map_or((false, false, None, None), |l| (true, l.meeting, l.monitor, l.second));
+        let (on, monitor, second) = live().as_ref().map_or((false, None, None), |l| (true, l.monitor, l.second));
         Ok(State {
             ready,
             on,
-            meeting,
+            meeting: MEETING.load(Ordering::SeqCst),
             screen: !kept.no_screen && ready == Ready::Yes,
             can_sound: can_sound(),
+            can_mic: can_mic(),
+            mic_title: meeting::TITLE,
             all_heard: kept.all_heard,
             unknown: now.unknown,
             apps: apps.into_iter().map(row).collect(),
+            mic,
             in_place: kept.in_place,
             monitors: look.monitors,
             monitor,
@@ -401,6 +464,9 @@ mod linux {
         if let Some(s) = sound_now().as_ref() {
             s.set(rules(k));
         }
+        if let Some(m) = mic().as_ref() {
+            m.set(rules(k));
+        }
         match live().as_ref() {
             Some(l) => l.sharing.set(&options(k, l.monitor, l.second)),
             None => Ok(()),
@@ -453,6 +519,9 @@ mod linux {
                     hide(&mut k.quiet, one, !on && by_itself);
                 }
             })?;
+            if let Err(e) = mic_wanted(&app, &k) {
+                note(Some(format!("The meeting hears no app: {e}.")));
+            }
             applied(&app, &k)
         })
         .await
@@ -463,13 +532,18 @@ mod linux {
     #[tauri::command]
     pub async fn private_screen(app: AppHandle, on: bool, monitor: Option<i32>) -> Result<State, String> {
         blocking(move || {
-            if on && on_tv().is_some() {
-                self::on(&app, monitor, false)?;
+            let meeting = MEETING.load(Ordering::SeqCst);
+            if on && (on_tv().is_some() || meeting) {
+                self::on(&app, monitor, meeting)?;
             }
             update(|k| k.no_screen = !on)?;
             NO_SCREEN.store(!on, Ordering::SeqCst);
             if !on {
                 end_copy("the picture was turned off");
+                // A meeting goes on with the sound, if it has that.
+                if mic().is_none() {
+                    MEETING.store(false, Ordering::SeqCst);
+                }
                 changed(&app);
             }
             state(&app)
@@ -533,9 +607,13 @@ mod linux {
     fn off(app: &AppHandle, why: Option<String>) {
         TV_STOP.store(true, Ordering::SeqCst);
         let was = live().take();
+        if mic().is_none() {
+            MEETING.store(false, Ordering::SeqCst);
+        }
         if was.is_some() {
             log(why.as_deref().unwrap_or("off"));
-            note(why);
+            let still = if MEETING.load(Ordering::SeqCst) { " The meeting still hears you and the apps you chose." } else { "" };
+            note(why.map(|w| w + still));
         }
         drop(was);
         changed(app);
@@ -569,11 +647,38 @@ mod linux {
         Ok(())
     }
 
+    /// For a meeting: the copy as a window to share there, unless the screen
+    /// is off for all apps, and Kagaz's microphone, if an app's sound is on.
     #[tauri::command]
     pub async fn private_start(app: AppHandle, monitor: Option<i32>) -> Result<State, String> {
         blocking(move || {
-            picture_wanted()?;
-            on(&app, monitor, true)?;
+            let k = read()?;
+            let no_screen = k.no_screen || ps::ready() != Ready::Yes;
+            if no_screen && !any_heard(&k) {
+                return Err("Turn on the sound of an app first.".into());
+            }
+            note(None);
+            if !no_screen {
+                on(&app, monitor, true)?;
+            }
+            MEETING.store(true, Ordering::SeqCst);
+            if let Err(e) = mic_wanted(&app, &k) {
+                if no_screen {
+                    MEETING.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
+                note(Some(format!("The meeting sees the picture, but hears no app: {e}.")));
+            }
+            state(&app)
+        })
+        .await
+    }
+
+    /// The person's voice in the meeting; the apps go on.
+    #[tauri::command]
+    pub async fn private_voice(app: AppHandle, on: bool) -> Result<State, String> {
+        blocking(move || {
+            mic().as_ref().ok_or("Kagaz's microphone is not on")?.mute(!on);
             state(&app)
         })
         .await
@@ -585,6 +690,7 @@ mod linux {
             if let Some(l) = live().as_mut() {
                 l.meeting = false;
             }
+            end_meeting();
             end_unused();
             state(&app)
         })

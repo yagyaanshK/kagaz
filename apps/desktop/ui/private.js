@@ -15,6 +15,7 @@ const KagazPrivate = (() => {
   let seen = ""; // the latest picture of the copy
   let timer = null;
   let focus = ""; // the control in use, found again after a redraw
+  let helped = false; // the meeting apps' settings are unfolded
 
   const { el, section, row } = KagazSet;
   const here = () => !$("private").classList.contains("hidden") && !document.hidden;
@@ -87,7 +88,7 @@ const KagazPrivate = (() => {
     b.innerHTML = KagazIcons.svg(kind === "sound" ? (on ? "speaker" : "mute") : on ? "monitor" : "monitorOff");
     b.setAttribute("aria-label", name);
     b.setAttribute("aria-pressed", String(on));
-    b.title = kind === "sound" ? (on ? "Plays on the TV" : "Stays on this computer") : on ? "In the picture" : "Hidden from the picture";
+    b.title = kind === "sound" ? (on ? "Others hear it" : "Stays on this computer") : on ? "In the picture" : "Hidden from the picture";
     b.disabled = !!busy || !!off;
     b.addEventListener("click", () => run(!on));
     return b;
@@ -118,7 +119,7 @@ const KagazPrivate = (() => {
 
   function apps() {
     const box = section("Apps", s.canSound
-      ? "Choose what others see, and what a TV plays. What is off stays on this computer."
+      ? "Choose what others see and hear. What is off stays on this computer."
       : "Choose what others see. What is off stays on this computer.");
     const noPicture = s.ready !== "yes";
     const heads = el("div", "private-heads muted small");
@@ -129,14 +130,15 @@ const KagazPrivate = (() => {
     const every = icon("grid");
     every.classList.add("private-icon");
     const all = [turn("screen", s.screen, "Show the screen", (on) => ask("private_screen", { on, monitor: chosen() }, "all-screen"), noPicture)];
-    if (s.canSound) all.push(turn("sound", s.allHeard, "Hear all apps on the TV", (on) => ask("private_sound", { id: null, on }, "all-sound")));
+    if (s.canSound) all.push(turn("sound", s.allHeard, "Share the sound of all apps", (on) => ask("private_sound", { id: null, on }, "all-sound")));
     box.appendChild(line("All apps", s.screen ? (s.allHeard ? "Hidden apps stay silent unless you turn them on." : "") : "No picture is shared, only sound.", every, all));
 
     for (const a of s.apps) {
       const stays = a.heard && a.held ? `Its sound stays here: it cannot be told from ${a.held}'s.` : "";
-      const note = stays || (a.playing ? "Playing now" : a.windows ? "" : "Not open now");
+      const itself = a.inMeeting && a.heard ? "In the meeting: its sound stays out, or the others would hear themselves." : "";
+      const note = itself || stays || (a.playing ? "Playing now" : a.windows ? "" : "Not open now");
       const two = [turn("screen", s.screen && !a.hidden, `Show ${a.name}`, (on) => ask("private_hide", { id: a.id, on: !on }, "app:" + a.id), !s.screen)];
-      if (s.canSound) two.push(turn("sound", a.heard, `Hear ${a.name} on the TV`, (on) => ask("private_sound", { id: a.id, on }, "sound:" + a.id)));
+      if (s.canSound) two.push(turn("sound", a.heard, `Share the sound of ${a.name}`, (on) => ask("private_sound", { id: a.id, on }, "sound:" + a.id)));
       box.appendChild(line(a.name, note, picOf(a), two));
     }
     if (!s.apps.length) box.appendChild(el("p", "muted", "No apps are open. Open one, and it appears here."));
@@ -201,9 +203,8 @@ const KagazPrivate = (() => {
         () => (on ? ask("private_tv_stop", {}, "tv") : ask("private_tv", { name: t.name, monitor: chosen() }, "tv")), "tv",
         on ? s.tv.phase === "ending" : s.tv || (s.screen ? nothing : silent)));
     }
+    if (s.ready === "yes" || s.canMic) meeting(box, s.screen ? nothing : silent || !s.canMic, silent);
     if (s.ready === "yes") {
-      box.appendChild(place("An online meeting", s.meeting ? `Share the window “${s.title}” there, not your whole screen.` : "As a window to share there. No sound.", s.meeting, ["Turn on", "Turn off"],
-        () => (s.meeting ? ask("private_stop", {}, "power") : ask("private_start", { monitor: chosen() }, "power")), "power", !s.meeting && (!s.screen || nothing)));
       for (const m of s.monitors.filter((m) => m.index !== copied())) {
         const on = s.second === m.index;
         box.appendChild(place(called(m), on ? "Showing your screen" : "Connected screen. No sound.", on, show,
@@ -212,7 +213,7 @@ const KagazPrivate = (() => {
     }
     const tip = (text) => box.appendChild(el("p", "muted small private-tip", text));
     if (s.screen && nothing) tip("Turn off the screen of at least one app first. To show everything, use TVs & displays.");
-    else if (!s.screen && silent && !s.tv) tip("Turn on the sound of an app first.");
+    else if (!s.screen && silent && !s.tv && !s.meeting) tip("Turn on the sound of an app first.");
     if (!tvs.length) tip("To add a TV, open TVs & displays.");
     if (s.screen) {
       if (s.monitors.length > 1) {
@@ -224,6 +225,51 @@ const KagazPrivate = (() => {
         (what) => ask("private_in_place", { what }, "place"))));
     }
     return box;
+  }
+
+  // An online meeting: the copy as a window to share there, and the sound as
+  // a microphone to choose there.
+  function meeting(box, blocked, silent) {
+    const look = s.on ? `share the window “${s.title}”, not your whole screen` : "";
+    const hear = s.mic ? `choose “${s.micTitle}” as your microphone` : "";
+    const all = [look, hear].filter(Boolean).join(", and ");
+    const off = !s.canMic ? "As a window to share there. No sound." : !s.screen ? "As a microphone to choose there." : silent ? "As a window to share there." : "As a window to share there, and a microphone.";
+    box.appendChild(place("An online meeting", s.meeting ? `In the meeting, ${all}.` : off, s.meeting, ["Turn on", "Turn off"],
+      () => (s.meeting ? ask("private_stop", {}, "power") : ask("private_start", { monitor: chosen() }, "power")), "power", !s.meeting && blocked));
+    const m = s.mic;
+    if (!m) return;
+    const more = el("div", "private-mic");
+    const note = m.failed ? `The sound stopped: ${m.failed}. Turn it off and on again.`
+      : m.muted ? "Muted. The others hear only the apps."
+        : !m.voice ? "No microphone was found. The others hear only the apps."
+          : m.echoRemoved ? `From ${m.voice}` : `From ${m.voice}. Use headphones, or the others hear the apps twice.`;
+    const b = button(m.muted ? "Unmute my voice" : "Mute my voice", "with-ic", () => ask("private_voice", { on: m.muted }, "voice"), "voice");
+    b.prepend(icon(m.muted ? "micOff" : "mic"));
+    b.disabled = b.disabled || !!m.failed || !m.voice;
+    more.appendChild(row("Your voice", note, b));
+    const names = [...m.usedBy.map((a) => a.name), ...(m.usedByOthers ? [plural(m.usedByOthers, "other program")] : [])];
+    more.appendChild(row("Listening now", names.length ? names.join(", ") : `Nothing yet. Choose “${s.micTitle}” in the meeting.`, el("span")));
+    more.appendChild(help());
+    box.appendChild(more);
+  }
+
+  // Meeting apps clean a microphone's sound of all but voices.
+  function help() {
+    const d = el("details", "private-help");
+    d.open = helped;
+    d.addEventListener("toggle", () => { helped = d.open; });
+    d.appendChild(el("summary", "", "If music or videos sound thin or cut out"));
+    d.appendChild(el("p", "muted small", "Meeting apps remove what is not a voice. Turn that off there:"));
+    const list = el("dl", "small");
+    for (const [app, what] of [
+      ["Google Meet", "Settings, Audio: turn off Noise cancellation (or Studio sound)."],
+      ["Zoom", "Settings, Audio: choose Original sound for musicians. Then turn it on in the meeting too, each time."],
+      ["Microsoft Teams", "Settings, Devices: turn off Noise suppression."],
+      ["Slack", "Preferences, Audio & video: turn off noise suppression."],
+    ]) list.append(el("dt", "", app), el("dd", "muted", what));
+    d.appendChild(list);
+    d.appendChild(el("p", "muted small", "Kagaz already takes steady noise and the speakers' sound out of your voice. On speakers your voice gets quieter while something plays, so headphones are better."));
+    return d;
   }
 
   const named = (x) => (x && $("private-page").contains(x) ? x.getAttribute("aria-label") || x.id || x.textContent : "");

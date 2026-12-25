@@ -46,6 +46,8 @@ apps you choose, for a meeting, a TV or a second screen
 **1.5.0** adds sound to it: each app has a button for the picture and one for
 the sound, so a TV plays the presentation and not the chat, or music alone
 with no picture at all.
+**1.6.0** adds it to online meetings: a "Kagaz microphone" to choose there,
+with the person's voice and the chosen apps.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

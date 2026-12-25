@@ -528,19 +528,23 @@ has two buttons for each app:
 
 - **Screen**: in the picture, or hidden. In a hidden app's place is what
   lies behind it, or frosted glass with nothing of the app in it.
-- **Sound**: on the TV, or on this computer only. Every app's sound stays
-  here until you turn it on. With the screen off for all apps only the
+- **Sound**: heard by the others, or on this computer only. Every app's sound
+  stays here until you turn it on. With the screen off for all apps only the
   sound goes: music on the TV while you work.
 
 It goes to a TV on the network, to a second screen on a cable, or into an
 online meeting, where you share the window "Kagaz shared screen", not the
-whole screen. Sound goes only to a TV with Google Cast so far. Kagaz lets in
+whole screen. For the sound, choose "Kagaz microphone" there: it carries your
+voice and the apps you chose, with the speakers' sound taken out, and **Mute
+my voice** leaves only the apps. Of TVs, only those with Google Cast take
+sound; a screen on a cable gets none yet. Kagaz lets in
 only what it knows belongs to an app you share, so a window or a sound it
 cannot place stays here, as do notifications and the dock. It is off each
 time Kagaz starts, and ends when the screen locks. **Set up** adds a small
 extension to GNOME, and you sign out and in once. Its limits: a browser
-counts as one app with all its tabs; the first quarter of a second of each
-new sound plays on the computer. Tried in test desktops and against a
+counts as one app with all its tabs, and one with the meeting in it cannot
+share its other tabs' sound; meeting apps take music for noise until a
+setting of theirs is changed (the page says which). Tried in test desktops and against a
 stand-in TV, where nothing of a hidden app came through; not yet confirmed
 on a real TV or in a real meeting. How it works, and every check:
 [docs/private-sharing.md](docs/private-sharing.md).

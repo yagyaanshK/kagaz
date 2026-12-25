@@ -2118,6 +2118,7 @@ pub fn run() {
             private_share::private_preview,
             private_share::private_screen,
             private_share::private_sound,
+            private_share::private_voice,
             #[cfg(not(mobile))]
             here::here_status,
             #[cfg(not(mobile))]

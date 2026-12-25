@@ -34,6 +34,8 @@ struct Lib {
     stream_queue_buffer: unsafe extern "C" fn(Ptr, *mut PwBuffer) -> c_int,
     stream_update_params: unsafe extern "C" fn(Ptr, *mut *const c_void, u32) -> c_int,
     stream_destroy: unsafe extern "C" fn(Ptr),
+    context_load_module: unsafe extern "C" fn(Ptr, *const c_char, *const c_char, Ptr) -> Ptr,
+    get_library_version: unsafe extern "C" fn() -> *const c_char,
 }
 
 static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
@@ -41,6 +43,15 @@ static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
 /// Whether PipeWire's library is here to open.
 pub(crate) fn loads() -> bool {
     lib().is_ok()
+}
+
+/// Whether it is one Kagaz can be a source of sound for (1.0 or later).
+pub(crate) fn loads_source() -> bool {
+    lib().is_ok_and(|l| {
+        // SAFETY: a nul-ended string of the library's own, there for good.
+        let v = unsafe { std::ffi::CStr::from_ptr((l.get_library_version)()) };
+        v.to_str().ok().and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 1)
+    })
 }
 
 /// PipeWire's library, opened the first time it is wanted and kept open.
@@ -89,6 +100,8 @@ fn load() -> Result<Lib, String> {
             stream_queue_buffer: f!("pw_stream_queue_buffer"),
             stream_update_params: f!("pw_stream_update_params"),
             stream_destroy: f!("pw_stream_destroy"),
+            context_load_module: f!("pw_context_load_module"),
+            get_library_version: f!("pw_get_library_version"),
         };
         init(null_mut(), null_mut());
         Ok(lib)
@@ -132,10 +145,18 @@ static EVENTS: StreamEvents = StreamEvents {
     trigger_done: None,
 };
 
+/// The same for a stream that gives sound out.
+static SOURCE_EVENTS: StreamEvents = StreamEvents { param_changed: None, process: Some(on_fill), ..EVENTS };
+
 /// The start of `struct pw_buffer` (only read, never made here).
 #[repr(C)]
 struct PwBuffer {
     buffer: *mut SpaBuffer,
+    user_data: Ptr,
+    size: u64,
+    /// How many frames are asked for (PipeWire 0.3.50 and later; read only
+    /// by a source of sound, for which `loads_source` asks that).
+    requested: u64,
 }
 
 #[repr(C)]
@@ -166,6 +187,7 @@ struct SpaChunk {
 }
 
 const DIRECTION_INPUT: u32 = 0;
+const DIRECTION_OUTPUT: u32 = 1;
 const FLAG_AUTOCONNECT: u32 = 1 << 0;
 const FLAG_MAP_BUFFERS: u32 = 1 << 2;
 
@@ -393,6 +415,7 @@ struct Callbacks {
     stream: Ptr,
     format: Box<dyn FnMut(VideoFormat) + Send>,
     frame: Box<dyn FnMut(Frame<'_>) + Send>,
+    fill: Box<dyn FnMut(&mut [i16]) + Send>,
 }
 
 unsafe extern "C" fn on_param_changed(data: Ptr, id: u32, param: *const c_void) {
@@ -457,12 +480,42 @@ unsafe extern "C" fn on_process(data: Ptr) {
     }
 }
 
-/// What a stream is: a screen's pictures taken in, or a sound output of
-/// Kagaz's own that apps play into.
+/// PipeWire asks a source of sound for more.
+unsafe extern "C" fn on_fill(data: Ptr) {
+    // SAFETY: as in `on_process`; what is written stays within the buffer's
+    // own size, and the chunk says how much of it is sound.
+    unsafe {
+        let cb = &mut *(data as *mut Callbacks);
+        let b = (cb.lib.stream_dequeue_buffer)(cb.stream);
+        if b.is_null() {
+            return;
+        }
+        let sb = (*b).buffer;
+        if !sb.is_null() && (*sb).n_datas > 0 && !(*sb).datas.is_null() {
+            let d = &*(*sb).datas;
+            if !d.data.is_null() && !d.chunk.is_null() {
+                let room = d.maxsize as usize / 4;
+                let frames = match (*b).requested as usize {
+                    0 => room,
+                    n => n.min(room),
+                };
+                let out = std::slice::from_raw_parts_mut(d.data as *mut i16, frames * 2);
+                out.fill(0);
+                let _ = catch_unwind(AssertUnwindSafe(|| (cb.fill)(out)));
+                *d.chunk = SpaChunk { offset: 0, size: frames as u32 * 4, stride: 4, flags: 0 };
+            }
+        }
+        (cb.lib.stream_queue_buffer)(cb.stream, b);
+    }
+}
+
+/// What a stream is: a screen's pictures taken in, a sound output of
+/// Kagaz's own that apps play into, or a microphone of its own.
 enum Kind {
     Video { fd: Option<OwnedFd>, node: u32, size: Option<(u32, u32)>, gpu: bool },
     SoundSink { name: String, description: String },
-    SoundInput { name: String },
+    SoundInput { name: String, group: Option<String> },
+    SoundSource { name: String, description: String, group: String },
 }
 
 /// A stream being taken in on PipeWire's own thread. Dropping it stops
@@ -516,6 +569,7 @@ impl VideoStream {
                     stream: null_mut(),
                     format: Box::new(format),
                     frame: Box::new(frame),
+                    fill: Box::new(|_| {}),
                 }),
             };
             s.context = (lib.context_new)((lib.thread_loop_get_loop)(thread_loop), null_mut(), 0);
@@ -543,10 +597,27 @@ impl VideoStream {
     /// nothing is joined to by itself, the microphone neither: only the apps
     /// pointed at it by `name` play into it.
     pub fn sound_input(name: &str, sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
-        Self::sound(Kind::SoundInput { name: name.into() }, sound)
+        Self::sound(Kind::SoundInput { name: name.into(), group: None }, sound)
     }
 
-    fn sound(kind: Kind, mut sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+    /// The same, kept in time with the others of `group`.
+    pub fn sound_input_in(group: &str, name: &str, sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+        Self::sound(Kind::SoundInput { name: name.into(), group: Some(group.into()) }, sound)
+    }
+
+    /// A microphone of Kagaz's own, listed by the system beside the real
+    /// ones as `description`: `fill` gives the sound asked for (16-bit,
+    /// 48 kHz, stereo, interleaved), on PipeWire's thread. It never becomes
+    /// the system's own choice while there is another.
+    pub fn sound_source(group: &str, name: &str, description: &str, fill: impl FnMut(&mut [i16]) + Send + 'static) -> Result<VideoStream, String> {
+        Self::sound_stream(Kind::SoundSource { name: name.into(), description: description.into(), group: group.into() }, |_| {}, fill)
+    }
+
+    fn sound(kind: Kind, sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+        Self::sound_stream(kind, sound, |_| {})
+    }
+
+    fn sound_stream(kind: Kind, mut sound: impl FnMut(&[i16]) + Send + 'static, fill: impl FnMut(&mut [i16]) + Send + 'static) -> Result<VideoStream, String> {
         let lib = lib()?;
         let err = |what: &str| format!("PipeWire {what}: {}", std::io::Error::last_os_error());
         let frame = move |f: Frame<'_>| {
@@ -569,7 +640,7 @@ impl VideoStream {
                 core: null_mut(),
                 stream: null_mut(),
                 hook: Box::new(Hook([null_mut(); 6])),
-                callbacks: Box::new(Callbacks { lib, stream: null_mut(), format: Box::new(|_| {}), frame: Box::new(frame) }),
+                callbacks: Box::new(Callbacks { lib, stream: null_mut(), format: Box::new(|_| {}), frame: Box::new(frame), fill: Box::new(fill) }),
             };
             s.context = (lib.context_new)((lib.thread_loop_get_loop)(thread_loop), null_mut(), 0);
             if s.context.is_null() {
@@ -590,7 +661,7 @@ impl VideoStream {
         let lib = self.lib;
         let fd = match &mut kind {
             Kind::Video { fd, .. } => fd.take(),
-            Kind::SoundSink { .. } | Kind::SoundInput { .. } => None,
+            Kind::SoundSink { .. } | Kind::SoundInput { .. } | Kind::SoundSource { .. } => None,
         };
         // SAFETY: see `open`; the hook and callbacks are boxed, so they stay
         // put for as long as the stream.
@@ -616,12 +687,22 @@ impl VideoStream {
                 ),
                 // "Internal": not a recording app to the desktop, which would
                 // show its microphone sign.
-                Kind::SoundInput { name } => (
+                Kind::SoundInput { name, group } => (
                     format!(
-                        "media.type=Audio media.category=Capture media.class=Stream/Input/Audio/Internal node.name={} node.autoconnect=false state.restore-props=false state.restore-target=false node.latency=960/48000 audio.position=[ FL FR ]",
-                        quoted(name)
+                        "media.type=Audio media.category=Capture media.class=Stream/Input/Audio/Internal node.name={} node.autoconnect=false state.restore-props=false state.restore-target=false node.latency=960/48000 audio.position=[ FL FR ]{}",
+                        quoted(name),
+                        group.as_ref().map(|g| format!(" node.group={}", quoted(g))).unwrap_or_default()
                     ),
                     c"kagaz-sound",
+                ),
+                Kind::SoundSource { name, description, group } => (
+                    format!(
+                        "media.type=Audio media.category=Playback media.class=Audio/Source node.name={} node.description={} node.group={} node.virtual=true priority.session=1 priority.driver=1 state.restore-props=false node.latency=960/48000 audio.position=[ FL FR ]",
+                        quoted(name),
+                        quoted(description),
+                        quoted(group)
+                    ),
+                    c"kagaz-microphone",
                 ),
             };
             let props = std::ffi::CString::new(props).map_err(|_| "a name with a nul in it".to_string())?;
@@ -632,7 +713,8 @@ impl VideoStream {
             }
             self.callbacks.stream = self.stream;
             let data = &mut *self.callbacks as *mut Callbacks as Ptr;
-            (lib.stream_add_listener)(self.stream, &mut *self.hook, &EVENTS, data);
+            let source = matches!(kind, Kind::SoundSource { .. });
+            (lib.stream_add_listener)(self.stream, &mut *self.hook, if source { &SOURCE_EVENTS } else { &EVENTS }, data);
             let mut offers: Vec<Vec<u64>> = Vec::new();
             let node = match &kind {
                 Kind::Video { node, size, gpu, .. } => {
@@ -646,7 +728,7 @@ impl VideoStream {
                     offers.push(aligned(&video_offer(*size)));
                     *node
                 }
-                Kind::SoundSink { .. } | Kind::SoundInput { .. } => {
+                Kind::SoundSink { .. } | Kind::SoundInput { .. } | Kind::SoundSource { .. } => {
                     offers.push(aligned(&sound_offer()));
                     ID_ANY
                 }
@@ -655,7 +737,7 @@ impl VideoStream {
             let by_itself = if matches!(kind, Kind::SoundInput { .. }) { 0 } else { FLAG_AUTOCONNECT };
             let r = (lib.stream_connect)(
                 self.stream,
-                DIRECTION_INPUT,
+                if source { DIRECTION_OUTPUT } else { DIRECTION_INPUT },
                 node,
                 by_itself | FLAG_MAP_BUFFERS,
                 params.as_mut_ptr(),
@@ -666,6 +748,72 @@ impl VideoStream {
             }
         }
         Ok(())
+    }
+}
+
+/// PipeWire's own echo remover, run here: what the computer plays is taken
+/// out of what a microphone hears. Its three streams are joined to nothing
+/// by themselves but the one that listens to the computer's output, which
+/// follows the system's choice of it. Dropping it ends all three.
+pub struct EchoRemover {
+    lib: &'static Lib,
+    thread_loop: Ptr,
+    context: Ptr,
+}
+
+// SAFETY: as for VideoStream.
+unsafe impl Send for EchoRemover {}
+
+impl EchoRemover {
+    /// `heard`: the stream a microphone is to be joined to; `clean`: the one
+    /// its sound comes out of; `played`: the one that listens to the output.
+    /// `noise`: takes steady noise (a fan) out too.
+    pub fn new(group: &str, heard: &str, clean: &str, played: &str, noise: bool) -> Result<EchoRemover, String> {
+        let lib = lib()?;
+        let err = |what: &str| format!("the echo remover {what}: {}", std::io::Error::last_os_error());
+        let group = quoted(group);
+        let args = format!(
+            r#"{{ monitor.mode = true audio.rate = 48000 audio.channels = 2 audio.position = [ FL FR ]
+                aec.args = {{ webrtc.gain_control = false webrtc.noise_suppression = {noise} }}
+                capture.props = {{ node.name = {} node.description = "Kagaz" application.name = "Kagaz" node.group = {group} node.autoconnect = false state.restore-props = false state.restore-target = false }}
+                source.props = {{ node.name = {} media.class = "Stream/Output/Audio/Internal" node.group = {group} node.autoconnect = false state.restore-props = false state.restore-target = false }}
+                sink.props = {{ node.name = {} media.class = "Stream/Input/Audio/Internal" node.group = {group} state.restore-props = false state.restore-target = false }} }}"#,
+            quoted(heard),
+            quoted(clean),
+            quoted(played)
+        );
+        let args = std::ffi::CString::new(args).map_err(|_| "a name with a nul in it".to_string())?;
+        // SAFETY: each call follows its header; whatever was made so far is
+        // undone by Drop on an early return.
+        unsafe {
+            let thread_loop = (lib.thread_loop_new)(c"kagaz-echo".as_ptr(), std::ptr::null());
+            if thread_loop.is_null() {
+                return Err(err("could not start"));
+            }
+            let mut e = EchoRemover { lib, thread_loop, context: null_mut() };
+            e.context = (lib.context_new)((lib.thread_loop_get_loop)(thread_loop), null_mut(), 0);
+            if e.context.is_null() || (lib.thread_loop_start)(thread_loop) < 0 {
+                return Err(err("could not start"));
+            }
+            (lib.thread_loop_lock)(thread_loop);
+            let module = (lib.context_load_module)(e.context, c"libpipewire-module-echo-cancel".as_ptr(), args.as_ptr(), null_mut());
+            let failed = module.is_null().then(|| err("could not be loaded"));
+            (lib.thread_loop_unlock)(thread_loop);
+            failed.map_or(Ok(e), Err)
+        }
+    }
+}
+
+impl Drop for EchoRemover {
+    fn drop(&mut self) {
+        // SAFETY: as for VideoStream; the module goes with its context.
+        unsafe {
+            (self.lib.thread_loop_stop)(self.thread_loop);
+            if !self.context.is_null() {
+                (self.lib.context_destroy)(self.context);
+            }
+            (self.lib.thread_loop_destroy)(self.thread_loop);
+        }
     }
 }
 

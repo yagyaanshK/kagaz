@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -103,30 +103,30 @@ impl Rules {
 /// An app's sound. PipeWire gives a number again once it is free, and the
 /// next to have it can be a hidden app's; the serial it never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Stream {
-    id: u64,
-    serial: u64,
+pub(super) struct Stream {
+    pub(super) id: u64,
+    pub(super) serial: u64,
 }
 
 /// The objects that matter, by number.
 #[derive(Default)]
-struct Graph(HashMap<u64, Value>);
+pub(super) struct Graph(pub(super) HashMap<u64, Value>);
 
-fn text<'a>(props: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(props: &'a Value, key: &str) -> Option<&'a str> {
     props[key].as_str()
 }
 
 /// A property that is a number, or a number written out.
-fn number(props: &Value, key: &str) -> Option<u64> {
+pub(super) fn number(props: &Value, key: &str) -> Option<u64> {
     props[key].as_u64().or_else(|| props[key].as_str()?.parse().ok())
 }
 
 impl Graph {
-    fn take(&mut self, news: Value) {
+    pub(super) fn take(&mut self, news: Value) {
         for o in news.as_array().into_iter().flatten() {
             let Some(id) = o["id"].as_u64() else { continue };
             let kind = o["type"].as_str().unwrap_or("");
-            let kept = ["Node", "Link", "Client", "Metadata"].iter().any(|k| kind.ends_with(&format!(":{k}")));
+            let kept = ["Node", "Port", "Link", "Client", "Metadata"].iter().any(|k| kind.ends_with(&format!(":{k}")));
             if o["info"].is_null() && !kind.ends_with(":Metadata") {
                 self.0.remove(&id);
             } else if kept {
@@ -135,29 +135,29 @@ impl Graph {
         }
     }
 
-    fn props(&self, id: u64) -> &Value {
+    pub(super) fn props(&self, id: u64) -> &Value {
         self.0.get(&id).map_or(&Value::Null, |o| &o["info"]["props"])
     }
 
     /// The apps' sounds: each a number, and whether it plays now.
-    fn streams(&self) -> impl Iterator<Item = (Stream, bool)> + '_ {
+    pub(super) fn streams(&self) -> impl Iterator<Item = (Stream, bool)> + '_ {
         self.0
             .iter()
             .filter(|(_, o)| text(&o["info"]["props"], "media.class") == Some("Stream/Output/Audio"))
             .filter_map(|(id, o)| Some((Stream { id: *id, serial: number(&o["info"]["props"], "object.serial")? }, o["info"]["state"] == "running")))
     }
 
-    fn named(&self, node: &str) -> Option<u64> {
+    pub(super) fn named(&self, node: &str) -> Option<u64> {
         self.0.iter().find(|(_, o)| text(&o["info"]["props"], "node.name") == Some(node)).map(|(id, _)| *id)
     }
 
     /// The numbers of the streams joined to node `to`.
-    fn joined(&self, to: u64) -> impl Iterator<Item = u64> + '_ {
+    pub(super) fn joined(&self, to: u64) -> impl Iterator<Item = u64> + '_ {
         self.0.values().filter(move |o| o["info"]["input-node-id"].as_u64() == Some(to)).filter_map(|o| o["info"]["output-node-id"].as_u64())
     }
 
     /// Whose a sound is; `None` while that is not told yet.
-    fn who(&self, stream: Stream) -> Option<Who> {
+    pub(super) fn who(&self, stream: Stream) -> Option<Who> {
         let node = self.props(stream.id);
         let client = self.props(number(node, "client.id")?);
         if client.is_null() {
@@ -261,11 +261,34 @@ impl Shared {
     }
 }
 
-enum News {
+pub(super) enum News {
     Graph(Value),
     Rules,
     /// pw-dump ended.
     Gone,
+}
+
+/// PipeWire's `pw-dump`, telling what changes as it does.
+pub(super) fn follower() -> Result<(Child, ChildStdout), String> {
+    let mut c = Command::new("pw-dump")
+        .args(["-N", "-m"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("PipeWire's pw-dump did not start: {e}"))?;
+    let heard = c.stdout.take().ok_or("PipeWire's pw-dump says nothing")?;
+    Ok((c, heard))
+}
+
+/// What it tells, until it ends.
+pub(super) fn pass_on(heard: ChildStdout, tell: Sender<News>) {
+    for v in serde_json::Deserializer::from_reader(BufReader::new(heard)).into_iter::<Value>() {
+        let Ok(v) = v else { break };
+        if tell.send(News::Graph(v)).is_err() {
+            return;
+        }
+    }
+    let _ = tell.send(News::Gone);
 }
 
 /// The chosen apps' sound, on its way to the TV of the session now on.
@@ -298,14 +321,8 @@ impl ToTv {
             let extra = q.len().saturating_sub(RATE);
             q.drain(..extra);
         })?;
-        let mut follower = Command::new("pw-dump")
-            .args(["-N", "-m"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("PipeWire's pw-dump did not start: {e}"))?;
-        let heard = follower.stdout.take().ok_or("PipeWire's pw-dump says nothing")?;
         let (tell, news) = mpsc::channel();
+        let (follower, heard) = follower()?;
         // From here on a failure drops this, which puts everything back.
         let mut to = ToTv { shared: shared.clone(), tell: tell.clone(), follower: Some(follower), threads: Vec::new() };
         let mut thread = |name: &str, run: Box<dyn FnOnce() + Send>| -> Result<(), String> {
@@ -314,15 +331,7 @@ impl ToTv {
         };
         thread(
             "kagaz-sound-news",
-            Box::new(move || {
-                for v in serde_json::Deserializer::from_reader(BufReader::new(heard)).into_iter::<Value>() {
-                    let Ok(v) = v else { break };
-                    if tell.send(News::Graph(v)).is_err() {
-                        return;
-                    }
-                }
-                let _ = tell.send(News::Gone);
-            }),
+            Box::new(move || pass_on(heard, tell)),
         )?;
         let s = shared.clone();
         thread("kagaz-sound-way", Box::new(move || Way { shared: s, name, graph: Graph::default(), moved: HashMap::new(), known: HashMap::new(), playing: HashMap::new(), freed: HashSet::new() }.follow(news, input)))?;

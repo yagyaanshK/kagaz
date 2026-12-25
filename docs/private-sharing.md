@@ -5,7 +5,8 @@ and are never in what others see. Asked for on 2026-12-23, for presenting
 from a laptop in a conference room while a chat app is open, and for online
 meetings. In 1.4.0, on GNOME 50 only (Ubuntu 26.04). Since 1.5.0 the sound
 of chosen apps goes to a TV too, with the picture or without any: a
-presentation's video is heard there, a chat's calls stay here. Update this
+presentation's video is heard there, a chat's calls stay here. Since 1.6.0
+an online meeting hears them as well, with the person's voice. Update this
 file as steps land.
 
 **It is a feature apart from regular mirroring** (TVs & displays), on the
@@ -21,7 +22,8 @@ Private sharing, in the sidebar:
 1. **Set up**, once, then sign out and back in. GNOME loads a new extension
    only at sign-in.
 2. **Apps**: one list, two buttons an app. *Screen*: in the picture, or
-   hidden. *Sound*: plays on the TV (and is quiet here), or stays here. An
+   hidden. *Sound*: the others hear it (on a TV it is then quiet here; in a
+   meeting it plays here too), or it stays here. An
    app starts in the picture and silent. The choice is kept, and holds for an
    app opened later. The first row is for all apps: its Screen button off
    means no picture at all, only sound; its Sound button on means every app
@@ -31,7 +33,12 @@ Private sharing, in the sidebar:
      its name. Both columns can be changed while it is on. With no picture
      the TV shows a small sign, which moves about so that it burns no mark.
    - **An online meeting:** Turn on, then share the *window* called "Kagaz
-     shared screen", not the whole screen. No sound yet.
+     shared screen", not the whole screen. With an app's sound on, also
+     choose "Kagaz microphone" as the microphone there: it carries the
+     person's voice and those apps. *Mute my voice* leaves the apps; the
+     meeting's own mute silences both. The page shows which microphone the
+     voice comes from, who listens, and the setting of each meeting app that
+     else takes music for noise.
    - **A screen on a cable:** Show here, beside its name. The desktop has to
      be extended to it (Settings, Displays, Join): mirrored by GNOME it
      shows everything. No sound yet.
@@ -86,6 +93,31 @@ play on as before. So a hidden, unknown or new app is never sent by default.
 - An app returns to the output it was on; should Kagaz end suddenly, its
   sound comes back to the computer by itself.
 - Only Google Cast takes sound from Kagaz, so sound alone goes that way.
+
+**Sound in a meeting** (`private_share/meeting.rs`, apart from the TV's,
+with its choices and its view of the sound system). A microphone of Kagaz's
+own, there only while a meeting is on and an app's sound has been turned on.
+Nothing is moved: the chosen apps' sound is copied, each way joined by Kagaz
+itself (`pw-link`), so it is heard here from the first moment.
+
+- The same rules and the same gate as for a TV: nothing joins by itself, and
+  the sound is shut while an app's way changes, until PipeWire has told whose
+  each one is.
+- An app that listens to Kagaz's microphone is in the meeting: its own sound
+  stays out, chosen or not, or the others would hear themselves. So a
+  browser with the meeting in one tab cannot share another tab's sound.
+- The voice comes from the system's microphone, and follows another choice
+  of it. Kagaz's own is never taken for it, so there is no loop.
+- PipeWire's echo remover (WebRTC's) takes what the computer plays out of
+  the voice, and steady noise. Without it, on speakers, the others would hear
+  an app twice, and a hidden one at all. Where it is missing the page says to
+  use headphones.
+- The real microphone is open only while Kagaz's is there. When Kagaz ends,
+  however it does, the meeting app goes on with the system's microphone.
+- The microphone stays until the meeting is turned off, also if every app's
+  sound is turned off meanwhile: one that came and went would have to be
+  chosen again in the meeting each time. The desktop ending the picture (a
+  locked screen) does not end it.
 
 Learnt about WirePlumber 0.5: it keeps the output an app was last pointed at,
 by the name the app gives itself, which several apps can share ("Chromium"),
@@ -159,11 +191,38 @@ slice cut short of a tenth of a second reads other tones as that one.
 
 **Not tried yet:** the sound on a real TV.
 
+The microphone (`crates/kagaz-core/tests/private-sound/run.sh meeting`), in
+a sealed PipeWire, with a pretend room in which the microphone hears the
+speakers, and a meeting app that listens and plays the others' voices:
+
+| Tried | Result |
+|---|---|
+| The hidden app started ten times, the voice muted | not one sample of it (0) |
+| Allowed, hidden and unlisted apps, and the meeting's own sound | the meeting has only the allowed ones; the speakers play them all |
+| A tone listened to for 30 s | no gap |
+| An app hidden meanwhile; the meeting app chosen itself; another output chosen | as asked, at once |
+| A film on the speakers, nobody speaking | 3245 at the microphone, 0 in the meeting |
+| A voice alone; beside a film on headphones | as strong as in the room |
+| The voice muted | the apps go on, nothing of the voice |
+| Kagaz's microphone chosen as the system's; a headset chosen | no loop; the voice follows |
+| A TV and a meeting at the same time | each has the allowed apps |
+| Kagaz killed | nothing of it is left, the apps play on |
+| Chromium as the meeting app | it lists the microphone and hears the allowed app only; its own clean-up of the sound makes a tone 20 dB weaker unless turned off |
+
+On speakers a voice gets weaker while something plays: to a half where the
+film is half as loud at the microphone, to a quarter where it is louder.
+Every echo remover does this. After headphones are put in it takes about
+five seconds to learn that the room is quiet.
+
+**Not tried yet:** a real meeting app, a real microphone, real speech.
+
 ## Limits
 
 - One site in a browser cannot be hidden: open it in a window of its own
   (the browser's "Install" or "Create shortcut"), or hide the browser.
-- The first quarter of a second of each new sound plays on the computer.
+- To a TV, the first quarter of a second of each new sound plays on the
+  computer.
+- A meeting in a browser: that browser's other tabs cannot be heard there.
 - Sharing the *whole screen* in a meeting still shows everything. Only the
   window "Kagaz shared screen" is private.
 - An app that is not hidden can still show something private of its own.
@@ -172,6 +231,5 @@ slice cut short of a tenth of a second reads other tones as that one.
 
 Only on the owner's word: Windows and macOS (both can leave a window out of
 a capture themselves), the same list when sharing with another of the
-person's devices, sound in a meeting (as a microphone, with the person's
-voice) and on a screen on a cable, and then one feature with regular
-mirroring.
+person's devices, sound on a screen on a cable, and then one feature with
+regular mirroring.

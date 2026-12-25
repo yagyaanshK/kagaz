@@ -12,6 +12,7 @@
 pub mod canvas;
 pub mod card;
 pub mod launchers;
+pub mod meeting;
 pub mod sound;
 
 use crate::tv::capture::{GpuPicture, Screen};

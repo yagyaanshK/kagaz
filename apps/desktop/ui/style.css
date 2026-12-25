@@ -1457,3 +1457,10 @@ body.share-sign-body { background: var(--accent); overflow: hidden; }
 .private-seen img { display: block; width: 100%; max-width: 440px; aspect-ratio: 16 / 10; object-fit: contain; border: 1px solid var(--line); border-radius: 10px; background: #000; }
 .private-seen figcaption { margin-top: 4px; }
 #private-page .set-section > p.private-tip { margin: 10px 0 0; }
+.private-mic { margin: 0 0 6px 14px; padding-left: 14px; border-left: 2px solid var(--line); }
+.private-mic button .ic { width: 18px; height: 18px; margin-right: 8px; vertical-align: -4px; }
+.private-help summary { cursor: pointer; padding: 8px 0; }
+.private-help p { margin: 4px 0; }
+.private-help dl { margin: 4px 0 8px; }
+.private-help dt { font-weight: 600; }
+.private-help dd { margin: 0 0 6px; }
