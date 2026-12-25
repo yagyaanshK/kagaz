@@ -297,6 +297,25 @@ passwords are never in it. Plan:
 [docs/remote-connection.md](docs/remote-connection.md).
 
 ```
+kagaz tvs
+kagaz tv "Living room" mirror
+kagaz tv "Living room" mirror --window
+kagaz tv "Living room" extend
+```
+
+This computer's screen on a TV, with nothing to install on the TV. `tvs`
+lists the TVs nearby and the ways each one answers. `mirror` shows the
+screen, or one window, and picks the route itself: Miracast over the
+network, Google Cast, or Wi-Fi Direct for a TV on no network (from Linux);
+`--via` chooses. `mirror --pattern` sends a test picture instead of the
+screen. `extend` makes the TV a second monitor (GNOME). The graphics chip
+makes the picture where it can, up to 1080p at 60 pictures a second.
+Seen on real TVs so far: from Ubuntu, an LG by Miracast and a Google TV by
+Cast; from an Android phone, the LG by Cast. The Windows version is built
+but not yet confirmed on a TV, and the Mac one is written but not yet built
+or run. Notes: [docs/tv-displays.md](docs/tv-displays.md).
+
+```
 kagaz tapo login
 kagaz cameras
 ```
@@ -353,10 +372,10 @@ built with it, for `kagaz-cli` too.
 
 The window opens on **Home**: the devices set up on this computer or
 phone, grouped by kind (doorbell, security cameras, printers and
-scanners, ceiling fans), each kind collapsed until you tap it. **Add a device** starts
+scanners, ceiling fans, TVs), each kind collapsed until you tap it. **Add a device** starts
 from the kind of device, then its brand: brands Kagaz works with show in
 colour, the ones planned show greyed as "coming soon" (cameras such as
-DSLRs, robot vacuums, TVs, fridges, washing machines and air conditioners
+DSLRs, robot vacuums, fridges, washing machines and air conditioners
 are listed the same way). Each kind of device keeps its own settings on
 its page, behind its gear: the doorbell's hold the ring sounds (calm tones
 Kagaz makes itself, or your own songs), first for every doorbell, then
@@ -485,6 +504,47 @@ there. A **pinch** on the
 touchpad zooms what is under the pointer on the device (it goes there as
 Ctrl + wheel, as Windows makes of a pinch itself), not Kagaz's own page.
 
+On **TVs & displays**, the TVs you added show at once, and **Mirror** puts
+this computer's or phone's screen on one. **Add** takes a TV found nearby,
+or its address where the network keeps TVs from being found; a nickname
+can stand in for the TV's own name. **Every session starts hidden**: the TV
+shows frosted glass, with no detail of the screen in it, and the sound
+stays here until you show it. The screen and the sound each have a switch
+of their own, so the sound can play on the TV while the screen stays
+hidden. The same switches are in the tray and on keyboard shortcuts on a
+computer (Ctrl + Alt + H for everything, Ctrl + Alt + S for the sound), and
+in the notification, the quick panel and a floating button on a phone. The
+sound needs a TV with Google Cast; Miracast carries only the picture for
+now. An app may forbid its sound or picture to others (Spotify's sound on
+Android, films in some streaming services); that is the app's choice. An
+iPhone uses its own Screen Mirroring, which Kagaz only points to. A
+computer can also be the screen that phones and computers with Kagaz show
+theirs on: off until you turn it on, and it asks about each one (built,
+not yet tried on real devices).
+
+**Private sharing** (Ubuntu 26.04, GNOME 50) shares the screen without the
+apps you choose: present from a laptop while the chat stays on it. One list
+has two buttons for each app:
+
+- **Screen**: in the picture, or hidden. In a hidden app's place is what
+  lies behind it, or frosted glass with nothing of the app in it.
+- **Sound**: on the TV, or on this computer only. Every app's sound stays
+  here until you turn it on. With the screen off for all apps only the
+  sound goes: music on the TV while you work.
+
+It goes to a TV on the network, to a second screen on a cable, or into an
+online meeting, where you share the window "Kagaz shared screen", not the
+whole screen. Sound goes only to a TV with Google Cast so far. Kagaz lets in
+only what it knows belongs to an app you share, so a window or a sound it
+cannot place stays here, as do notifications and the dock. It is off each
+time Kagaz starts, and ends when the screen locks. **Set up** adds a small
+extension to GNOME, and you sign out and in once. Its limits: a browser
+counts as one app with all its tabs; the first quarter of a second of each
+new sound plays on the computer. Tried in test desktops and against a
+stand-in TV, where nothing of a hidden app came through; not yet confirmed
+on a real TV or in a real meeting. How it works, and every check:
+[docs/private-sharing.md](docs/private-sharing.md).
+
 Each page keeps its place: leave a printer's page with a scan under way
 for the cameras, and coming back finds the scan where it was. Camera
 pictures play only while their page is chosen (on a phone, also only
@@ -495,7 +555,8 @@ that kind's own settings. Wide windows have a sidebar; phones a bottom
 bar. The sidebar lists
 Home, then only the kinds of device you have added, by name, with **Add
 a device** at their end (every kind Kagaz knows is behind it), and Tools
-and Settings at its foot; a long list of kinds scrolls between the two.
+and Settings at its foot (and Private sharing, where it works); a long list
+of kinds scrolls between the two.
 A narrower window shows the same as icons. A phone's bar stays Home,
 Tools and Settings, and Home lists your kinds by name.
 
@@ -591,6 +652,9 @@ still needs verification with a real account. See [protocol notes and limits](do
   > follow by protocol family: Android TV / Google TV (one pairing
   > protocol covers Xiaomi, TCL, Sony, OnePlus and some Hisense and
   > Philips), Samsung Tizen, Roku, Sony Bravia, Hisense VIDAA.
+  > *Update, 2026-12-25:* mirroring came first after all, and is in, with
+  > sound over Google Cast, for TVs of any brand that take Miracast or
+  > Cast. Sending files and the remote come next.
   >
   > **Ceiling fans, Atomberg first** (Bluetooth route in since 2026-10-21:
   > find, remember by room and name, control; Wi-Fi written, unverified).
