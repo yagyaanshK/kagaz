@@ -272,6 +272,9 @@ const KagazLights = (() => {
 
     const n = drawConnect();
     $("lights-empty").classList.toggle("hidden", !!(lights.length || n || scanning));
+    // Once there are lights, a quiet way to add more stays, so another
+    // account or a sign-in from a different network is always one tap away.
+    $("lights-more").classList.toggle("hidden", !lights.length);
     const note = $("lights-note");
     note.classList.toggle("working", scanning);
     note.textContent = scanning && !lights.length ? "Looking for lights on this network…" : note.dataset.trouble || "";
@@ -567,7 +570,7 @@ const KagazLights = (() => {
         img.src = picture;
         img.alt = "Code for the lights' app to scan";
         const help = el("details", "light-help");
-        help.append(el("summary", "", "The app refuses the code?"), el("p", "small muted", "Some brands' apps do not allow this. Then set the lights up once in the Smart Life app, and connect with its user code. If Alexa controls them, link it to Smart Life too."));
+        help.append(el("summary", "", "\u201cPlease use the designated app\u201d?"), el("p", "small muted", "Some brands' own apps (Wipro among them) allow only their own kind to scan. Install the Tuya Smart app, sign in to the same account, and scan with it instead \u2014 your lights stay where they are. Then type that app's user code here. Smart Life works the same way."));
         const parts = [steps("In the same app, go to *Me* and tap the *scan* icon at the top.", "Point the phone at this code, then tap *Confirm*."), img, help];
         if (OS === "android" || OS === "ios") parts.splice(2, 0, el("p", "small muted", "This phone cannot scan its own screen: open Kagaz on a computer or another phone for this."));
         const mine = page("Scan this code", parts, [press("", "Back", () => { invoke("lights_qr_stop"); first(); }), press("", "New code", () => again())]);
@@ -726,6 +729,8 @@ const KagazLights = (() => {
 
   $("lights-rescan").addEventListener("click", rescan);
   $("lights-connect").querySelector("button").addEventListener("click", () => connect());
+  $("lights-empty-connect").addEventListener("click", () => connect());
+  $("lights-more").addEventListener("click", () => connect());
 
   return { show, rescan, homeWords, connect };
 })();

@@ -1389,3 +1389,9 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-join-note { min-height: 1.4em; margin: 12px 0 0; }
 .light-done { margin: 0; }
 .light-join .actions .light-other { margin-right: auto; }
+
+/* The quiet "Connect more lights" button under the rooms. */
+.light-more { display: block; margin: 8px auto 0; padding: 8px 16px; font: inherit; font-size: 14px; font-weight: 500; color: var(--accent); background: none; border: 1px solid var(--tile-line, var(--line, #2a2a2a)); border-radius: var(--r-pill, 999px); cursor: pointer; }
+.light-more:hover { background: var(--tile-bg); }
+.light-more.hidden { display: none; }
+.rc-empty .accent { margin-top: 14px; }
