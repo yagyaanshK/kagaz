@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 mod bench;
+mod attempt;
 mod calls;
 mod doorbell;
 mod fans;

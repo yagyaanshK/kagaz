@@ -6,6 +6,7 @@
 //! has one.
 
 use super::blocking;
+use super::attempt::Attempt;
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
 use kagaz_core::lights::store::{Keys, StoreError};
 use kagaz_core::lights::wire::Trouble;
@@ -21,7 +22,7 @@ type Slot = Arc<Mutex<Option<Talk>>>;
 /// The kept connections, one light each, so lights do not wait on each other.
 static TALKS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 /// The sign-in whose code is on the page.
-static SIGN_IN: Mutex<Option<QrSignIn>> = Mutex::new(None);
+static SIGN_IN: Mutex<Attempt<QrSignIn>> = Mutex::new(Attempt::new());
 const IDLE: Duration = Duration::from_secs(30);
 
 #[derive(Serialize)]
@@ -126,13 +127,15 @@ fn take(haul: Haul) -> Result<Connected, String> {
 #[tauri::command]
 pub async fn lights_qr_start(user_code: String) -> Result<String, String> {
     blocking(move || {
-        *SIGN_IN.lock().map_err(|e| e.to_string())? = None;
+        let turn=SIGN_IN.lock().map_err(|e| e.to_string())?.begin();
         let s = QrSignIn::begin(&user_code, &connect::fetch).map_err(|e| match e {
             Refused::Code => "code".to_string(),
             Refused::Other(t) => t,
         })?;
         let picture = picture(&s.says())?;
-        *SIGN_IN.lock().map_err(|e| e.to_string())? = Some(s);
+        if !SIGN_IN.lock().map_err(|e| e.to_string())?.install(turn,s) {
+            return Err("This sign-in was cancelled or replaced. Use the code currently shown.".into());
+        }
         Ok(picture)
     })
     .await
@@ -160,21 +163,43 @@ fn picture(says: &str) -> Result<String, String> {
 /// lights, with Kagaz signed out of the account again.
 #[tauri::command]
 pub async fn lights_qr_check() -> Result<Option<Connected>, String> {
-    blocking(|| {
-        let Some(s) = SIGN_IN.lock().map_err(|e| e.to_string())?.clone() else { return Ok(None) };
-        let Some(account) = s.done(&connect::fetch)? else { return Ok(None) };
-        *SIGN_IN.lock().map_err(|e| e.to_string())? = None;
-        let haul = account.lights(&connect::fetch);
-        account.leave(&connect::fetch);
-        take(haul?).map(Some)
-    })
-    .await
+    blocking(|| finish_qr(&SIGN_IN, &connect::fetch, take)).await
+}
+
+fn finish_qr<T>(
+    pending: &Mutex<Attempt<QrSignIn>>,
+    fetch: connect::Fetch<'_>,
+    save: impl FnOnce(Haul) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    // Moving the request out also prevents overlapping polls from
+    // signing out the account while another poll fetches its lights.
+    let Some((turn, s)) = pending.lock().map_err(|e| e.to_string())?.take() else {
+        return Ok(None);
+    };
+    let account = match s.done(fetch) {
+        Ok(Some(account)) => account,
+        other => {
+            pending.lock().map_err(|e| e.to_string())?.install(turn, s);
+            return other.map(|_| None);
+        }
+    };
+    let haul = account.lights(fetch);
+    account.leave(fetch);
+    // Cancellation remains possible throughout both network calls.
+    // Hold this lock until saving finishes, so a stale account can
+    // neither clear a newer code nor import lights after Cancel.
+    let mut pending = pending.lock().map_err(|e| e.to_string())?;
+    if !pending.current(turn) {
+        return Ok(None);
+    }
+    pending.begin();
+    save(haul?).map(Some)
 }
 
 #[tauri::command]
 pub fn lights_qr_stop() {
     if let Ok(mut s) = SIGN_IN.lock() {
-        *s = None;
+        s.begin();
     }
 }
 
@@ -309,6 +334,50 @@ pub fn light_room_remove(name: String) -> Result<View, String> {
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+
+    fn request() -> super::QrSignIn {
+        super::QrSignIn::begin("ExampleUser", &|_| Ok(serde_json::json!({"success":true,"result":{"qrcode":"example-token"}}))).unwrap()
+    }
+    fn account() -> serde_json::Value {
+        serde_json::json!({"success":true,"result":{"endpoint":"https://openapi.tuyaeu.com","access_token":"synthetic-access","refresh_token":"synthetic-refresh","terminal_id":"example-terminal"}})
+    }
+
+    #[test]
+    fn replacing_the_code_while_fetching_does_not_import_the_old_accounts_lights() {
+        use std::sync::{Mutex,atomic::{AtomicUsize,Ordering}};
+        let pending=Mutex::new(super::Attempt::new());
+        {let mut s=pending.lock().unwrap();let turn=s.begin();s.install(turn,request());}
+        let left=AtomicUsize::new(0);
+        let fetch=|ask:&super::connect::Ask| {
+            if ask.url.contains("qrcode/tokens/") {return Ok(account());}
+            if ask.url.ends_with("/users/homes") {
+                let mut s=pending.lock().unwrap();let next=s.begin();s.install(next,request());
+            }
+            if ask.url.ends_with("/terminal/expire") {left.fetch_add(1,Ordering::SeqCst);}
+            Ok(serde_json::json!({"success":true,"result":[]}))
+        };
+        let done=super::finish_qr(&pending,&fetch,|_|->Result<(),String>{panic!("a cancelled account must not be saved")}).unwrap();
+        assert_eq!(done,None);assert!(pending.lock().unwrap().get().is_some(),"the newer code stays active");
+        assert_eq!(left.load(Ordering::SeqCst),1,"the old account still signs out");
+    }
+
+    #[test]
+    fn overlapping_polls_cannot_fetch_and_sign_out_the_same_account_twice() {
+        use std::sync::{Mutex,atomic::{AtomicUsize,Ordering}};
+        let pending=Mutex::new(super::Attempt::new());
+        {let mut s=pending.lock().unwrap();let turn=s.begin();s.install(turn,request());}
+        let polls=AtomicUsize::new(0);
+        let fetch=|ask:&super::connect::Ask| {
+            if ask.url.contains("qrcode/tokens/") {
+                polls.fetch_add(1,Ordering::SeqCst);
+                assert!(super::finish_qr(&pending,&|_|panic!("a second poll must not touch the account"),|_|Ok(())).unwrap().is_none());
+                return Ok(account());
+            }
+            Ok(serde_json::json!({"success":true,"result":[]}))
+        };
+        assert_eq!(super::finish_qr(&pending,&fetch,|_|Ok(7)).unwrap(),Some(7));
+        assert_eq!(polls.load(Ordering::SeqCst),1);
+    }
 
     /// The drawing, read back by a reader of such codes.
     #[test]
