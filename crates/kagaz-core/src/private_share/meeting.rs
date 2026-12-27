@@ -25,6 +25,7 @@
 use super::launchers::{self, Launcher, Who};
 use super::sound::{follower, number, pass_on, text, Fate, Graph, News, Rules, Stream};
 use super::App;
+use super::gate::{Buffer, Gate};
 use crate::tv::pw::{self, EchoRemover, VideoStream};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -72,6 +73,10 @@ struct Pipe {
     flowing: bool,
 }
 
+impl Buffer for Pipe {
+    fn clear(&mut self) { Pipe::clear(self); }
+}
+
 impl Pipe {
     const SPARE: usize = 10 * MS;
     const MOST: usize = 120 * MS;
@@ -117,13 +122,9 @@ fn within_range(x: i32) -> i16 {
 
 struct Shared {
     stop: AtomicBool,
-    /// The apps' sound passes.
-    open: AtomicBool,
-    /// The voice does.
-    speaking: AtomicBool,
     rules: Mutex<Rules>,
-    apps: Mutex<Pipe>,
-    voice: Mutex<Pipe>,
+    apps: Gate<Pipe>,
+    voice: Gate<Pipe>,
     status: Mutex<Status>,
 }
 
@@ -146,24 +147,19 @@ impl Microphone {
         let names = Names { apps: format!("{id}-apps"), voice: format!("{id}-voice"), heard: format!("{id}-heard"), clean: format!("{id}-clean"), played: format!("{id}-played") };
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            open: AtomicBool::new(false),
-            speaking: AtomicBool::new(!muted),
             rules: Mutex::new(rules),
-            apps: Mutex::default(),
-            voice: Mutex::default(),
+            apps: Gate::default(),
+            voice: Gate::default(),
             status: Mutex::new(Status { muted, ..Default::default() }),
         });
+        shared.voice.set_open(!muted);
         let s = shared.clone();
         let apps = VideoStream::sound_input_in(&id, &names.apps, move |x| {
-            if s.open.load(Ordering::SeqCst) {
-                lock(&s.apps).push(x);
-            }
+            s.apps.with_open(|pipe| pipe.push(x));
         })?;
         let s = shared.clone();
         let voice = VideoStream::sound_input_in(&id, &names.voice, move |x| {
-            if s.speaking.load(Ordering::SeqCst) {
-                lock(&s.voice).push(x);
-            }
+            s.voice.with_open(|pipe| pipe.push(x));
         })?;
         // Without it the voice goes as it is, and the page says so.
         let echo = EchoRemover::new(&id, &names.heard, &names.clean, &names.played, true).map_err(|e| eprintln!("kagaz: {e}")).ok();
@@ -172,12 +168,8 @@ impl Microphone {
         let out = VideoStream::sound_source(&id, NODE, TITLE, move |out| {
             mix.clear();
             mix.resize(out.len(), 0);
-            if s.open.load(Ordering::SeqCst) {
-                lock(&s.apps).add_to(&mut mix);
-            }
-            if s.speaking.load(Ordering::SeqCst) {
-                lock(&s.voice).add_to(&mut mix);
-            }
+            s.apps.with_open(|pipe| pipe.add_to(&mut mix));
+            s.voice.with_open(|pipe| pipe.add_to(&mut mix));
             for (o, m) in out.iter_mut().zip(&mix) {
                 *o = within_range(*m);
             }
@@ -212,16 +204,14 @@ impl Microphone {
                 return;
             }
             *now = rules;
-            self.shared.open.store(false, Ordering::SeqCst);
+            self.shared.apps.set_open(false);
         }
-        lock(&self.shared.apps).clear();
         let _ = self.tell.send(News::Rules);
     }
 
     /// The voice off or on; the apps go on.
     pub fn mute(&self, on: bool) {
-        self.shared.speaking.store(!on, Ordering::SeqCst);
-        lock(&self.shared.voice).clear();
+        self.shared.voice.set_open(!on);
         lock(&self.shared.status).muted = on;
     }
 
@@ -232,8 +222,8 @@ impl Microphone {
 
 impl Drop for Microphone {
     fn drop(&mut self) {
-        self.shared.open.store(false, Ordering::SeqCst);
-        self.shared.speaking.store(false, Ordering::SeqCst);
+        self.shared.apps.set_open(false);
+        self.shared.voice.set_open(false);
         self.shared.stop.store(true, Ordering::SeqCst);
         let _ = self.tell.send(News::Rules);
         if let Some(mut c) = self.follower.take() {
@@ -313,8 +303,8 @@ impl Ways {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Ok(News::Gone) | Err(RecvTimeoutError::Disconnected) => {
                     if !self.shared.stop.load(Ordering::SeqCst) {
-                        self.shared.open.store(false, Ordering::SeqCst);
-                        self.shared.speaking.store(false, Ordering::SeqCst);
+                        self.shared.apps.set_open(false);
+                        self.shared.voice.set_open(false);
                         lock(&self.shared.status).failed = Some("the computer's sound system stopped answering".into());
                         changed();
                     }
@@ -399,7 +389,7 @@ impl Ways {
         let an_apps = |c: &&Change| apps.is_some() && owner(&self.graph, c.1) == apps;
         let still = !changes.iter().filter(an_apps).any(|c| self.asked.on_its_way(c, Instant::now()));
         if !still {
-            self.shared.open.store(false, Ordering::SeqCst);
+            self.shared.apps.set_open(false);
         }
         for (a, b, on) in due {
             link(a, b, on);
@@ -408,7 +398,7 @@ impl Ways {
         {
             // Under the lock, so that a choice made meanwhile keeps it shut.
             let now = lock(&self.shared.rules);
-            self.shared.open.store(still && only && *now == rules && !self.shared.stop.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.shared.apps.set_open(still && only && *now == rules && !self.shared.stop.load(Ordering::SeqCst));
         }
         let mut was = lock(&self.shared.status);
         status.muted = was.muted;
@@ -612,7 +602,7 @@ mod tests {
         assert!(!in_meeting(&file("/opt/music/music"), &[&meet], &ls));
         assert!(!in_meeting(&file("/opt/music/music"), &[], &ls));
         // One the system does not list is still itself.
-        let odd = file("/home/user/tool/tool");
+        let odd = file("/opt/unknown/tool");
         assert!(in_meeting(&odd, &[&odd], &ls));
     }
 }

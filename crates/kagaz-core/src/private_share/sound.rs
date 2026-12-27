@@ -23,6 +23,7 @@
 
 use super::launchers::{self, Launcher, Who};
 use super::App;
+use super::gate::Gate;
 use crate::tv::miracast::external;
 use crate::tv::pw::VideoStream;
 use serde::Serialize;
@@ -244,20 +245,14 @@ impl Sources {
 
 struct Shared {
     stop: AtomicBool,
-    /// Sound passes.
-    open: AtomicBool,
     rules: Mutex<Rules>,
-    samples: Mutex<VecDeque<i16>>,
+    samples: Gate<VecDeque<i16>>,
     failed: Mutex<Option<String>>,
 }
 
 impl Shared {
     fn rules(&self) -> MutexGuard<'_, Rules> {
         self.rules.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn samples(&self) -> MutexGuard<'_, VecDeque<i16>> {
-        self.samples.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -305,21 +300,18 @@ impl ToTv {
         let name = format!("kagaz-private-{:016x}", u64::from_be_bytes(crate::tv::miracast::random_bytes()));
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            open: AtomicBool::new(false),
             rules: Mutex::new(rules),
-            samples: Mutex::default(),
+            samples: Gate::default(),
             failed: Mutex::default(),
         });
         let s = shared.clone();
         let input = VideoStream::sound_input(&name, move |x| {
-            if !s.open.load(Ordering::SeqCst) {
-                return;
-            }
-            let mut q = s.samples();
-            q.extend(x.iter().copied());
-            // More than half a second waiting: nobody is taking it.
-            let extra = q.len().saturating_sub(RATE);
-            q.drain(..extra);
+            s.samples.with_open(|q| {
+                q.extend(x.iter().copied());
+                // More than half a second waiting: nobody is taking it.
+                let extra = q.len().saturating_sub(RATE);
+                q.drain(..extra);
+            });
         })?;
         let (tell, news) = mpsc::channel();
         let (follower, heard) = follower()?;
@@ -348,9 +340,8 @@ impl ToTv {
                 return;
             }
             *now = rules;
-            self.shared.open.store(false, Ordering::SeqCst);
+            self.shared.samples.set_open(false);
         }
-        self.shared.samples().clear();
         let _ = self.tell.send(News::Rules);
     }
 
@@ -363,7 +354,7 @@ impl ToTv {
 impl Drop for ToTv {
     fn drop(&mut self) {
         external::offer_sound(false);
-        self.shared.open.store(false, Ordering::SeqCst);
+        self.shared.samples.set_open(false);
         self.shared.stop.store(true, Ordering::SeqCst);
         let _ = self.tell.send(News::Rules);
         if let Some(mut c) = self.follower.take() {
@@ -403,7 +394,7 @@ impl Way {
                 Ok(News::Rules) => {}
                 Ok(News::Gone) | Err(RecvTimeoutError::Disconnected) => {
                     if !self.shared.stop.load(Ordering::SeqCst) {
-                        self.shared.open.store(false, Ordering::SeqCst);
+                        self.shared.samples.set_open(false);
                         *self.shared.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some("the computer's sound system stopped answering".into());
                     }
                     break;
@@ -471,7 +462,7 @@ impl Way {
         }
         // Under the lock, so that a choice made meanwhile keeps it shut.
         let now = self.shared.rules();
-        self.shared.open.store(right && *now == rules && !self.shared.stop.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.shared.samples.set_open(right && *now == rules && !self.shared.stop.load(Ordering::SeqCst));
     }
 }
 
@@ -501,28 +492,29 @@ fn send(shared: &Shared) {
     while !shared.stop.load(Ordering::SeqCst) {
         let due = (start.elapsed().as_micros() as u64 * RATE as u64 / 1_000_000) * 2;
         loop {
-            {
-                let mut q = shared.samples();
-                if q.len() >= PACKET {
+            let progress = shared.samples.with(|open, q| {
+                if open && q.len() >= PACKET {
                     for (f, s) in frame.iter_mut().zip(q.drain(..PACKET)) {
                         *f = s;
                     }
                     // Late: its time is filled already. Dropped, so that it
                     // does not run behind from then on.
                     if made >= due + PACKET as u64 * 2 {
-                        continue;
+                        return true;
                     }
                 } else if due.saturating_sub(made) >= PACKET as u64 * 3 {
                     frame.fill(0);
                 } else {
-                    break;
+                    return false;
                 }
-            }
-            match encoder.encode(&frame, &mut packet) {
-                Ok(n) => external::push_sound(packet[..n].to_vec()),
-                Err(e) => eprintln!("kagaz: a sound packet could not be made: {e}"),
-            }
-            made += PACKET as u64;
+                match encoder.encode(&frame, &mut packet) {
+                    Ok(n) => external::push_sound(packet[..n].to_vec()),
+                    Err(e) => eprintln!("kagaz: a sound packet could not be made: {e}"),
+                }
+                made += PACKET as u64;
+                true
+            });
+            if !progress { break; }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
