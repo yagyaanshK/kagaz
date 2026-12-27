@@ -518,7 +518,47 @@ body {
 /* A TV's card in the grid: its tile, its volume, its switches. */
 .tv-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .tv-card .tv-switches { margin: 0 0 4px; }
-.tv-volume { display: flex; align-items: center; gap: 4px; padding: 0 8px; }
+.tv-volume { display: flex; flex: 1 1 180px; align-items: center; gap: 4px; padding: 0 4px; min-width: 0; }
+dialog .tv-volume { margin: 12px -8px 8px; }
+.tv-quick { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.tv-remote-open { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 8px; }
+.tv-remote-open .ic, .tv-key-btn .ic { display: inline-flex; }
+.tv-remote-open svg { width: 18px; height: 18px; }
+/* The TV's remote: the pad, three rows of three, a line to type, apps. */
+.tv-remote-head { display: flex; align-items: flex-start; gap: 12px; }
+.tv-remote-words { flex: 1 1 auto; min-width: 0; }
+.tv-remote-body { display: flex; flex-direction: column; align-items: center; gap: 16px; margin-top: 16px; }
+.tv-remote-body > p { margin: 0; align-self: stretch; text-align: center; }
+.tv-remote .tv-key-btn { display: inline-flex; align-items: center; justify-content: center; width: 56px; min-width: 56px; height: 48px; min-height: 48px; padding: 0; border: none; border-radius: 999px; background: rgba(127, 127, 127, 0.16); color: var(--text); font-weight: 600; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.tv-remote .tv-key-btn:hover { background: rgba(127, 127, 127, 0.26); }
+.tv-remote .tv-key-btn:active { background: var(--accent); color: var(--accent-text); }
+.tv-key-btn svg { width: 22px; height: 22px; }
+.tv-remote .tv-key-btn.tv-power { width: 48px; min-width: 48px; color: var(--bad); }
+.tv-pad { display: grid; grid-template: repeat(3, 64px) / repeat(3, 64px); padding: 4px; border-radius: 50%; background: rgba(127, 127, 127, 0.12); touch-action: none; }
+.tv-remote .tv-pad .tv-key-btn { width: 64px; min-width: 64px; height: 64px; background: none; }
+.tv-remote .tv-pad .tv-key-btn:hover { background: rgba(127, 127, 127, 0.2); }
+.tv-remote .tv-pad .tv-key-btn:active { background: var(--accent); }
+.tv-pad-up { grid-area: 1 / 2; }
+.tv-pad-left { grid-area: 2 / 1; }
+.tv-remote .tv-pad .tv-pad-ok { grid-area: 2 / 2; background: var(--accent); color: var(--accent-text); }
+.tv-remote .tv-pad .tv-pad-ok:hover { background: var(--accent); filter: brightness(1.1); }
+.tv-pad-right { grid-area: 2 / 3; }
+.tv-pad-down { grid-area: 3 / 2; }
+.tv-keys { display: flex; gap: 20px; }
+.tv-type, .tv-code { display: flex; align-self: stretch; align-items: flex-end; gap: 8px; }
+.tv-type { align-items: center; }
+.tv-type input, .tv-code label { flex: 1 1 auto; min-width: 0; }
+.tv-code input { display: block; width: 100%; margin-top: 6px; font-size: 20px; letter-spacing: 0.25em; text-transform: uppercase; }
+.tv-apps { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.tv-apps .tv-chip { color: var(--text); }
+/* A short window on a computer: a little closer together, so it needs no scrolling. */
+@media (max-height: 820px) and (min-width: 600px) {
+  .tv-remote-body { gap: 10px; margin-top: 4px; }
+  .tv-pad { grid-template: repeat(3, 56px) / repeat(3, 56px); }
+  .tv-remote .tv-pad .tv-key-btn { width: 56px; min-width: 56px; height: 56px; }
+  .tv-remote .tv-key-btn { height: 44px; min-height: 44px; }
+}
+.tv-apps .tv-chip.now { border-color: var(--accent); color: var(--accent); }
 .tv-volume button.icon { display: inline-flex; flex: none; align-items: center; justify-content: center; border: none; background: none; color: var(--text); }
 .tv-volume button.icon:hover { background: var(--hover, rgba(127, 127, 127, 0.12)); }
 .tv-volume button.icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: var(--icon-stroke, 1.75); stroke-linecap: round; stroke-linejoin: round; }

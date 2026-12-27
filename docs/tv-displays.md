@@ -426,9 +426,22 @@ nearby.
 
 ### 4. Control
 
-- Pairing through the TV's own prompt (webOS, Android TV, Samsung); the
-  key goes in the system's password store, as the other kinds keep
-  theirs.
+- **A remote for Google TV and Android TV: in, 1.8.0** (2026-12-27, asked for
+  by the owner; `tv/google_remote.rs`, `tv_remote.rs`). **Remote** under the
+  TV's card, or "Remote control" in its sheet: arrows and OK, Back, Home,
+  input, volume, mute, play keys, power, text into the TV's own text box, and
+  five apps; on a computer the arrow keys, Enter and Backspace too. Also
+  `kagaz tv NAME pair` and `kagaz tv NAME press KEY...`. Paired once by the
+  code the TV shows (port 6467; keys go to 6466, encrypted both ways). The
+  TV's certificate is remembered and nothing else is answered as that TV. The
+  pairing is in Kagaz's settings folder, `tv-remote.json`, readable by this
+  user only, not in the system's password store; removing the TV removes it.
+  Kagaz is connected only while the remote is open.
+  Tried: with a pretend TV (pairing, a wrong code, another certificate, keys,
+  text, the TV going away) and, on a real Google TV, the encrypted connection
+  up to where it asks to be paired. **Not tried yet:** pairing and pressing
+  keys on a real TV; turning one on from standby, which not every TV allows.
+- Other TVs: pairing through the TV's own prompt (webOS, Samsung), not built.
 - **Volume and mute: in, 1.7.0** (2026-12-27, asked for by the owner), over
   Google Cast (`tv/cast/volume.rs`: `GET_STATUS` and `SET_VOLUME` to the
   receiver itself). No pairing, nothing is started on the TV, and what plays
@@ -439,8 +452,6 @@ nearby.
   "fixed" and gets no row. A Google TV's first answer to a change can still
   be the volume before it: Kagaz asks again until it has moved. A TV without
   Cast has none yet: that needs its maker's remote (LG's webOS).
-- Power, input, the arrow and OK keys, Back and Home,
-  typing text into the TV's search field, launching an app.
 - Turning on by Wake-on-LAN where the TV allows it; where it does not,
   Kagaz says so.
 - Keyboard on the computer (arrows, Enter, Escape, typing); touch-sized

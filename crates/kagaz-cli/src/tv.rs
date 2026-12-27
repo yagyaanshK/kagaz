@@ -3,6 +3,7 @@
 use anyhow::{anyhow, bail, Result};
 use clap::{Subcommand, ValueEnum};
 use kagaz_core::tv::cast::volume::{self, Change};
+use kagaz_core::tv::google_remote::{self, Key, Pairing, Remote};
 use kagaz_core::tv::miracast::{video, Event, Options, Pictures};
 use kagaz_core::tv::send::{self, Said};
 use kagaz_core::tv::{self, Tv};
@@ -136,6 +137,16 @@ pub enum TvAction {
         #[arg(allow_hyphen_values = true, value_parser = loudness)]
         to: Option<Change>,
     },
+    /// Pair this computer as a remote control of a Google TV or Android TV:
+    /// the TV shows a code, to be typed here. Once for each TV.
+    Pair,
+    /// Press buttons of a paired TV's remote, one after another: power, home,
+    /// back, up, down, left, right, ok, volume-up, volume-down, mute,
+    /// play-pause, rewind, forward, input, settings, enter
+    Press {
+        #[arg(required = true, value_parser = button)]
+        keys: Vec<Key>,
+    },
     /// Open the system's own screen sender instead of Kagaz's: Windows' Cast
     /// panel (Win+K), GNOME Network Displays on Linux where installed, AirPlay
     /// on a Mac
@@ -165,6 +176,20 @@ pub enum TvAction {
         #[arg(long, value_enum)]
         encoder: Option<EncoderChoice>,
     },
+}
+
+fn button(s: &str) -> Result<Key, String> {
+    Key::named(s).ok_or_else(|| Key::ALL.map(|k| k.name()).join(", "))
+}
+
+/// The one TV of this name, or at this address, with its own name.
+fn found(name: &str) -> Result<(String, std::net::IpAddr)> {
+    let t = match name.parse() {
+        Ok(ip) => tv::at(ip).ok_or_else(|| anyhow!("no TV answered at {ip}"))?,
+        Err(_) => tv::nearby(Duration::from_secs(4), false).and_then(|t| send::find_one(t, name)).map_err(|e| anyhow!(e))?,
+    };
+    let ip = t.address.ok_or_else(|| anyhow!("{} is not on this network", t.name))?;
+    Ok((t.name, ip))
 }
 
 fn loudness(s: &str) -> Result<Change, String> {
@@ -300,6 +325,36 @@ pub fn tv(name: &str, action: TvAction) -> Result<()> {
             }
             .map_err(|e| anyhow!(e))?;
             println!("Volume {}{}.", v.level, if v.muted { ", muted" } else { "" });
+            Ok(())
+        }
+        TvAction::Pair => {
+            let (name, ip) = found(name)?;
+            let mut p = Pairing::begin(ip).map_err(|e| anyhow!(e))?;
+            loop {
+                println!("Type the code {name} shows (nothing to give up):");
+                let mut code = String::new();
+                std::io::stdin().read_line(&mut code)?;
+                if code.trim().is_empty() {
+                    bail!("not paired");
+                }
+                match p.finish(&name, &code) {
+                    Ok(()) => break,
+                    Err(e) => println!("{e}"),
+                }
+            }
+            println!("Paired: `kagaz tv \"{name}\" press home` works now.");
+            Ok(())
+        }
+        TvAction::Press { keys } => {
+            let (name, ip) = found(name)?;
+            let r = Remote::open(&name, ip, |_| {}).map_err(|e| match e {
+                google_remote::Trouble::NotPaired => anyhow!("{name} is not paired with this computer: `kagaz tv \"{name}\" pair` first"),
+                e => anyhow!("{e}"),
+            })?;
+            for k in keys {
+                r.press(k).map_err(|e| anyhow!(e))?;
+                std::thread::sleep(Duration::from_millis(250));
+            }
             Ok(())
         }
         TvAction::System => {

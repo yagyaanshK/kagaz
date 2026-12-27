@@ -264,6 +264,21 @@ impl Link {
     fn heard(&mut self) -> Result<Vec<(String, String, Value)>, String> {
         let mut closed = false;
         loop {
+            // Before the network: words that came along with the end of the
+            // handshake have been read from it already, and a sender may
+            // wait for the answer before it says more.
+            let mut buf = [0u8; 16384];
+            loop {
+                match self.tls.reader().read(&mut buf) {
+                    Ok(0) => {
+                        closed = true;
+                        break;
+                    }
+                    Ok(n) => self.inbox.extend(&buf[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
             match self.tls.read_tls(&mut self.tcp) {
                 Ok(0) => {
                     closed = true;
@@ -271,18 +286,6 @@ impl Link {
                 }
                 Ok(_) => {
                     self.tls.process_new_packets().map_err(|e| e.to_string())?;
-                    let mut buf = [0u8; 16384];
-                    loop {
-                        match self.tls.reader().read(&mut buf) {
-                            Ok(0) => {
-                                closed = true;
-                                break;
-                            }
-                            Ok(n) => self.inbox.extend(&buf[..n]),
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e.to_string()),
-                        }
-                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::ConnectionReset => {

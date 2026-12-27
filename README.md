@@ -302,6 +302,8 @@ kagaz tv "Living room" mirror
 kagaz tv "Living room" mirror --window
 kagaz tv "Living room" extend
 kagaz tv "Living room" volume -5
+kagaz tv "Living room" pair
+kagaz tv "Living room" press home down ok
 ```
 
 This computer's screen on a TV, with nothing to install on the TV. `tvs`
@@ -311,7 +313,9 @@ network, Google Cast, or Wi-Fi Direct for a TV on no network (from Linux);
 `--via` chooses. `mirror --pattern` sends a test picture instead of the
 screen. `extend` makes the TV a second monitor (GNOME). `volume` tells how
 loud the TV is, or sets it: 0 to 100, +5, -5, mute or unmute, on TVs with
-Google Cast; what plays there goes on. The graphics chip
+Google Cast; what plays there goes on. `press` presses keys of the remote on
+a Google TV or Android TV, after `pair` once, with the code the TV shows
+(new, not yet confirmed on a real TV). The graphics chip
 makes the picture where it can, up to 1080p at 60 pictures a second.
 Seen on real TVs so far: from Ubuntu, an LG by Miracast and a Google TV by
 Cast; from an Android phone, the LG by Cast. The Windows version is built
@@ -511,7 +515,10 @@ On **TVs & displays**, the TVs you added show at once, and **Mirror** puts
 this computer's or phone's screen on one. **Add** takes a TV found nearby,
 or its address where the network keeps TVs from being found; a nickname
 can stand in for the TV's own name. A TV with Google Cast has its **volume**
-under its card: mute, quieter, louder and a slider, mirroring or not.
+under its card: mute, quieter, louder and a slider, mirroring or not. A Google
+TV or Android TV has a **Remote** there too, paired once by a code on the TV:
+arrows, Back, Home, input, play keys, power, typing and apps, with the arrow
+keys and Enter on a computer.
 **Every session starts hidden**: the TV shows frosted glass, with no detail of the screen in it, and the sound
 stays here until you show it. The screen and the sound each have a switch
 of their own, so the sound can play on the TV while the screen stays
@@ -663,7 +670,8 @@ still needs verification with a real account. See [protocol notes and limits](do
   > *Update, 2026-12-25:* mirroring came first after all, and is in, with
   > sound over Google Cast, for TVs of any brand that take Miracast or
   > Cast. Sending files and the remote come next.
-  > *Update, 2026-12-27:* a TV's volume is in, over Google Cast.
+  > *Update, 2026-12-27:* a TV's volume is in, over Google Cast, and a
+  > remote for Google TV and Android TV.
   >
   > **Ceiling fans, Atomberg first** (Bluetooth route in since 2026-10-21:
   > find, remember by room and name, control; Wi-Fi written, unverified).

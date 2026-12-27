@@ -104,6 +104,8 @@ pub struct Found {
     /// (Miracast or Google Cast).
     pub mirror: bool,
     pub added: bool,
+    /// It is a Google TV or Android TV: Kagaz can be its remote.
+    pub remote: bool,
     /// How loud it is (an added TV with Google Cast that lets it be set).
     pub volume: Option<Volume>,
 }
@@ -192,6 +194,7 @@ pub async fn tvs_search() -> Result<Vec<Found>, String> {
             .zip(loud)
             .map(|(t, volume)| Found {
                 volume,
+                remote: t.has(Way::AndroidTvRemote),
                 added: saved.iter().any(|s| s.name == t.name),
                 mirror: t.has(Way::MiracastNetwork) || t.has(Way::GoogleCast),
                 ways: t.ways.iter().map(|w| w.label().to_string()).collect(),
@@ -252,6 +255,7 @@ pub fn tv_nickname(name: String, nickname: String) -> Result<Vec<Saved>, String>
 
 #[tauri::command]
 pub fn tv_forget(name: String) -> Result<Vec<Saved>, String> {
+    super::tv_remote::forget(&name);
     update(|list| list.retain(|s| s.name != name))
 }
 

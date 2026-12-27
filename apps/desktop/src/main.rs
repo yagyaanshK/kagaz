@@ -35,6 +35,7 @@ mod ring_notice;
 mod ringtones;
 mod prefs;
 mod private_share;
+mod tv_remote;
 mod tvs;
 #[cfg(not(mobile))]
 mod here;
@@ -2099,6 +2100,13 @@ pub fn run() {
             tvs::tv_add_at,
             tvs::tv_nickname,
             tvs::tv_volume,
+            tv_remote::tv_remote_open,
+            tv_remote::tv_remote_pair,
+            tv_remote::tv_remote_code,
+            tv_remote::tv_remote_press,
+            tv_remote::tv_remote_text,
+            tv_remote::tv_remote_app,
+            tv_remote::tv_remote_close,
             tvs::tv_forget,
             tvs::tv_show,
             tvs::tv_showing,

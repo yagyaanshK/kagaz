@@ -246,19 +246,22 @@ impl Channel {
     /// and asks the same every five seconds (the TV drops a silent sender).
     pub fn heard(&mut self) -> Result<Vec<Said>, String> {
         loop {
+            // Before the network: words that came along with the end of the
+            // handshake have been read from it already, and nothing more
+            // need follow them.
+            let mut buf = [0u8; 16384];
+            loop {
+                match self.tls.reader().read(&mut buf) {
+                    Ok(0) => return Err("the TV closed the Cast connection".into()),
+                    Ok(n) => self.inbox.extend(&buf[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(format!("the Cast connection to the TV broke: {e}")),
+                }
+            }
             match self.tls.read_tls(&mut self.tcp) {
                 Ok(0) => return Err("the TV closed the Cast connection".into()),
                 Ok(_) => {
                     self.tls.process_new_packets().map_err(|e| format!("the Cast connection to the TV broke: {e}"))?;
-                    let mut buf = [0u8; 16384];
-                    loop {
-                        match self.tls.reader().read(&mut buf) {
-                            Ok(0) => return Err("the TV closed the Cast connection".into()),
-                            Ok(n) => self.inbox.extend(&buf[..n]),
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(format!("the Cast connection to the TV broke: {e}")),
-                        }
-                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(format!("the Cast connection to the TV broke: {e}")),
@@ -320,6 +323,46 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sender's first words that reach a screen in one piece with the end
+    /// of the handshake are heard at once, not when more comes.
+    #[test]
+    fn words_that_come_with_the_handshake_are_heard() {
+        use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let at = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let t = std::thread::spawn(move || {
+            let _ = crate::tv::cast::stand_in::serve(listener, &s, &mut |_| {}, None);
+        });
+        let mut tcp = TcpStream::connect(at).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let name = rustls::pki_types::ServerName::IpAddress(at.ip().into());
+        let mut tls = rustls::ClientConnection::new(tls_setup().unwrap(), name).unwrap();
+        while tls.wants_write() {
+            tls.write_tls(&mut tcp).unwrap();
+        }
+        while tls.is_handshaking() {
+            tls.read_tls(&mut tcp).unwrap();
+            tls.process_new_packets().unwrap();
+        }
+        let ask = json!({ "type": "GET_STATUS", "requestId": 7 });
+        tls.writer().write_all(&record(ME, TV, RECEIVER, &ask)).unwrap();
+        let mut piece = Vec::new();
+        while tls.wants_write() {
+            tls.write_tls(&mut piece).unwrap();
+        }
+        tcp.write_all(&piece).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let now = Instant::now();
+        let mut c = Channel { tcp, tls, inbox: Vec::new(), last_ping: now, last_heard: now };
+        let answered = c.until(Duration::from_secs(2), &AtomicBool::new(false), |s| (s.json["requestId"] == 7).then_some(Ok(())));
+        stop.store(true, Ordering::SeqCst);
+        drop(c);
+        t.join().unwrap();
+        assert_eq!(answered, Ok(Some(())));
+    }
 
     #[test]
     fn a_record_round_trips() {

@@ -63,6 +63,7 @@ const KagazIcons = (() => {
     back: '<path d="M15 5l-7 7 7 7"/>',
     forward: '<path d="M9 5l7 7-7 7"/>',
     down: '<path d="M5 9l7 7 7-7"/>',
+    up: '<path d="M5 15l7-7 7 7"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7"/>',
     bolt: '<path d="M13 3 5.5 13.5H11L10 21l8.5-11H13z"/>',
@@ -83,6 +84,14 @@ const KagazIcons = (() => {
     cast: '<path d="M3 9V6.5A1.5 1.5 0 0 1 4.5 5h15A1.5 1.5 0 0 1 21 6.5v11a1.5 1.5 0 0 1-1.5 1.5H14"/><path d="M3 12.5a6.5 6.5 0 0 1 6.5 6.5M3 16a3 3 0 0 1 3 3"/><path d="M3.25 18.75h.01" class="dot"/>',
     bin: '<path d="M4.5 6.5h15M9.5 6.5V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.5M6.5 6.5l.9 12.6A1.5 1.5 0 0 0 8.9 20.5h6.2a1.5 1.5 0 0 0 1.5-1.4l.9-12.6M10 10.5v6M14 10.5v6"/>',
     floating: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><circle cx="14" cy="9" r="2.5" class="fill"/>',
+
+    // A TV's remote control (tvs.js).
+    remote: '<rect x="7.5" y="2.5" width="9" height="19" rx="3"/><circle cx="12" cy="8" r="2"/><path d="M12 13.5h.01M12 17h.01" class="dot"/>',
+    power: '<path d="M12 3.5V12M7 6.6a7.5 7.5 0 1 0 10 0"/>',
+    goBack: '<path d="M8.5 5 4 9.5 8.5 14M4 9.5h10.5a5 5 0 0 1 0 10H8"/>',
+    rewind: '<path d="M11.5 6.5v11L4 12zM20 6.5v11L12.5 12z" class="fill"/>',
+    fastForward: '<path d="M12.5 6.5v11L20 12zM4 6.5v11l7.5-5.5z" class="fill"/>',
+    playPause: '<path d="M4.5 6v12l8.5-6zM16 6v12M20 6v12"/>',
 
     // ---- calls and sound ----
     phone: `<path d="${HANDSET}"/>`,

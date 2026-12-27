@@ -3731,6 +3731,7 @@ dependencies = [
  "des 0.8.1",
  "flate2",
  "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hayro",
  "hmac 0.13.0",
  "if-addrs",
@@ -3768,6 +3769,7 @@ dependencies = [
  "rcgen",
  "ringbuf",
  "roxmltree",
+ "rsa",
  "rustls",
  "rustls-pki-types",
  "salsa20",
@@ -3795,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "kagaz-desktop"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "gtk",

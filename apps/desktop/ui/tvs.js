@@ -169,6 +169,8 @@ const KagazTvs = (() => {
       sheetLine.classList.toggle("hidden", showing !== t.name || !line);
       dlg.appendChild(sheetLine);
       if (failed[t.name]) dlg.appendChild(el("p", "cap-warn small", failed[t.name]));
+      const at = found.find((f) => f.name === t.name);
+      if (at && at.volume) dlg.appendChild(volumeRow(t, "sheet").row);
       const list = el("div", "tv-ways");
       const section = (text) => list.appendChild(el("div", "tv-way-section", text));
       // One row: icon, name and line, then the row's end (an arrow, a
@@ -232,6 +234,16 @@ const KagazTvs = (() => {
         };
         syncSheet();
       };
+      // Its remote control: for TVs with Google's system so far, and said
+      // where there is none, so that nobody looks for it.
+      const can = at && at.remote;
+      opens({
+        icon: "remote",
+        name: "Remote control",
+        what: can ? "Arrows, volume, power, typing and apps" : at ? "Kagaz has one for Google TV and Android TV so far" : "When the TV is on this network",
+        go: () => remote(t),
+        disabled: !can,
+      });
       // A TV that is mirroring: what it gets comes first.
       const first = !PHONE && showing === t.name;
       if (first) controls();
@@ -295,6 +307,228 @@ const KagazTvs = (() => {
       }
     });
   }
+
+  // The apps a TV most likely has, by the package Android TV knows them by.
+  const APPS = [
+    ["YouTube", "com.google.android.youtube.tv"],
+    ["Netflix", "com.netflix.ninja"],
+    ["Prime Video", "com.amazon.amazonvideo.livingroom"],
+    ["JioHotstar", "in.startv.hotstar"],
+    ["Spotify", "com.spotify.tv.android"],
+  ];
+  let remoteNews = null; // the open remote's ear for the TV's news
+
+  // The TV's remote control: paired once with a code the TV shows, then
+  // connected for as long as this is open. On a computer the arrow keys,
+  // Enter and Backspace work it too.
+  function remote(t) {
+    let away = false;
+    const ask = KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "tv-remote");
+      const head = el("div", "tv-remote-head");
+      const words = el("div", "tv-remote-words");
+      const state = el("p", "tv-sheet-state muted small", "Connecting…");
+      state.setAttribute("role", "status");
+      words.append(el("h3", "ask-title", shown(t)), state);
+      head.append(words);
+      const body = el("div", "tv-remote-body");
+      dlg.append(head, body);
+      if (!PHONE) {
+        const actions = el("div", "actions");
+        actions.append(button("", "Close", () => finish(null)));
+        dlg.append(actions);
+      }
+      const bad = (e) => {
+        state.textContent = String(e);
+        state.className = "tv-sheet-state small cap-warn";
+      };
+      const calm = (text) => {
+        state.textContent = text;
+        state.className = "tv-sheet-state muted small";
+      };
+      let live = false;
+      const send = (what, args) => {
+        if (live) invoke(what, args).catch(bad);
+      };
+      const press = (key) => send("tv_remote_press", { key });
+
+      // A button of the remote. Held down, an arrow or the volume goes on.
+      const key = (name, face, label, cls, repeats) => {
+        const b = el("button", "tv-key-btn" + (cls ? " " + cls : ""));
+        b.type = "button";
+        b.append(typeof face === "string" ? icon(face) : face);
+        b.setAttribute("aria-label", label);
+        b.title = label;
+        let timer = null;
+        const stop = () => {
+          clearTimeout(timer);
+          timer = null;
+        };
+        b.addEventListener("pointerdown", (e) => {
+          if (e.button) return;
+          press(name);
+          if (!repeats) return;
+          const again = () => {
+            if (!live || !b.isConnected) return stop();
+            press(name);
+            timer = setTimeout(again, 130);
+          };
+          stop();
+          timer = setTimeout(again, 450);
+        });
+        ["pointerup", "pointerleave", "pointercancel"].forEach((n) => b.addEventListener(n, stop));
+        // The focus stays where it was, so that Enter keeps meaning OK.
+        b.addEventListener("mousedown", (e) => e.preventDefault());
+        // A press by the keyboard or a screen reader has no pointer.
+        b.addEventListener("click", (e) => e.detail === 0 && press(name));
+        return b;
+      };
+
+      const controls = () => {
+        live = true;
+        calm("Connected");
+        const pad = el("div", "tv-pad");
+        const ok = key("ok", el("span", "", "OK"), "OK", "tv-pad-ok");
+        pad.append(
+          key("up", "up", "Up", "tv-pad-up", true),
+          key("left", "back", "Left", "tv-pad-left", true),
+          ok,
+          key("right", "forward", "Right", "tv-pad-right", true),
+          key("down", "down", "Down", "tv-pad-down", true)
+        );
+        const row = (...b) => {
+          const r = el("div", "tv-keys");
+          r.append(...b);
+          return r;
+        };
+        const nav = row(key("back", "goBack", "Back"), key("home", "home", "Home"), key("input", "enter", "Input"));
+        const sound = row(key("volume-down", "minus", "Quieter", "", true), key("mute", "mute", "Mute"), key("volume-up", "plus", "Louder", "", true));
+        const play = row(key("rewind", "rewind", "Rewind", "", true), key("play-pause", "playPause", "Play or pause"), key("forward", "fastForward", "Fast forward", "", true));
+        const form = el("form", "tv-type");
+        const input = el("input");
+        input.type = "text";
+        input.placeholder = "Type on the TV";
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.setAttribute("aria-label", "Text for the TV");
+        input.setAttribute("enterkeyhint", "send");
+        const go = el("button", "", "Send");
+        go.type = "submit";
+        form.append(input, go);
+        const hint = el("p", "muted small", "Open a search or a text box on the TV first; what you send takes the place of what is in it.");
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          send("tv_remote_text", { text: input.value });
+        });
+        const apps = el("div", "tv-apps");
+        for (const [name, app] of APPS) {
+          const b = button("tv-chip", name, () => send("tv_remote_app", { app }), `Open ${name} on the TV`);
+          b.dataset.app = app;
+          apps.append(b);
+        }
+        // On a phone a finger that slips on the pad is not a drag of the sheet.
+        pad.addEventListener("touchstart", (e) => e.stopPropagation(), { passive: true });
+        head.append(key("power", "power", "Turn the TV on or off", "tv-power"));
+        body.replaceChildren(pad, nav, sound, play, form, hint, apps);
+        if (!PHONE) body.append(el("p", "muted small", "The arrow keys, Enter and Backspace work too."));
+        dlg.scrollTop = 0;
+        ok.focus({ preventScroll: true });
+      };
+
+      dlg.addEventListener("keydown", (e) => {
+        if (!live || e.ctrlKey || e.altKey || e.metaKey || e.target.tagName === "INPUT") return;
+        const to = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Backspace: "back" }[e.key];
+        if (!to) return;
+        e.preventDefault();
+        press(to);
+      });
+
+      // Asked for by a button: only then does the TV show anything.
+      const pairing = () => {
+        live = false;
+        calm("Not paired yet");
+        const why = el("p", "", "Pair once, and this " + DEVICE + " is a remote for the TV. The TV will show a code to type here.");
+        const show = button("accent", "Show the code on the TV", async () => {
+          show.disabled = true;
+          calm("Asking the TV…");
+          try {
+            await invoke("tv_remote_pair", { name: t.name });
+            if (away) return invoke("tv_remote_close").catch(() => {});
+            typing();
+          } catch (e) {
+            bad(e);
+            show.disabled = false;
+          }
+        });
+        body.replaceChildren(why, show);
+        show.focus();
+      };
+      const typing = () => {
+        calm("The TV shows a code");
+        const form = el("form", "tv-code");
+        const label = el("label", "", "The code on the TV");
+        const input = el("input");
+        input.type = "text";
+        input.maxLength = 6;
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.setAttribute("autocapitalize", "characters");
+        input.setAttribute("enterkeyhint", "done");
+        label.append(input);
+        const go = el("button", "accent", "Pair");
+        go.type = "submit";
+        form.append(label, go);
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          if (go.disabled) return;
+          go.disabled = true;
+          calm("Pairing…");
+          try {
+            await invoke("tv_remote_code", { code: input.value.trim() });
+            await connect();
+          } catch (err) {
+            bad(err);
+            go.disabled = false;
+            input.select();
+          }
+        });
+        body.replaceChildren(form, button("link", "Show a new code", pairing));
+        input.focus();
+      };
+      const connect = async () => {
+        live = false;
+        calm("Connecting…");
+        try {
+          const paired = await invoke("tv_remote_open", { name: t.name });
+          // Put away while it was connecting.
+          if (away) return invoke("tv_remote_close").catch(() => {});
+          paired ? controls() : pairing();
+        } catch (e) {
+          bad(e);
+          body.replaceChildren(button("accent", "Try again", connect));
+        }
+      };
+      remoteNews = (n) => {
+        if (n.kind === "on" && live) calm(n.on ? "On" : "Asleep: press the power button to turn it on");
+        if (n.kind === "app") body.querySelectorAll(".tv-apps button").forEach((b) => b.classList.toggle("now", b.dataset.app === n.app));
+        if (n.kind === "volume") hearVolumes();
+        if (n.kind === "closed") {
+          live = false;
+          head.querySelectorAll(".tv-power").forEach((b) => b.remove());
+          bad(n.why);
+          body.replaceChildren(button("accent", "Connect again", connect));
+        }
+      };
+      connect();
+    });
+    ask.then(() => {
+      away = true;
+      remoteNews = null;
+      invoke("tv_remote_close").catch(() => {});
+    });
+    return ask;
+  }
+  listen("tv-remote", (e) => remoteNews && remoteNews(e.payload.news));
 
   async function rename(t) {
     const nickname = await KagazAsk.name("Nickname for this TV", shown(t), "Save", `Leave it empty to use the TV's own name, ${t.name}.`);
@@ -384,12 +618,15 @@ const KagazTvs = (() => {
     return row;
   }
 
-  // The TV's own volume, under its card while it is on the network: mute,
-  // quieter, a slider, louder, the number. Each TV's row is made once and
-  // kept, so that drawing the page again does not take it from the hand.
-  const loud = new Map(); // TV name -> { row, stands(volume) }
-  function volumeRow(t) {
-    let v = loud.get(t.name);
+  // The TV's own volume, under its card while it is on the network, and in
+  // its sheet: mute, quieter, a slider, louder, the number. Each row is made
+  // once and kept, so that drawing the page again does not take it from the
+  // hand.
+  const loud = new Map(); // place and TV name -> { row, stands(volume) }
+  const places = ["card", "sheet"];
+  const heardLoud = (name, is) => places.forEach((p) => loud.has(p + name) && loud.get(p + name).stands(is));
+  function volumeRow(t, place) {
+    let v = loud.get(place + t.name);
     if (!v) {
       let now = { level: 0, muted: false };
       let sure = now; // as the TV itself last said
@@ -412,7 +649,10 @@ const KagazTvs = (() => {
           try {
             const is = await invoke("tv_volume", { name: t.name, level: null, muted: null, ...order });
             sure = is || sure;
-            if (!wanted) draw(sure);
+            if (!wanted) {
+              draw(sure);
+              places.forEach((p) => p !== place && loud.has(p + t.name) && loud.get(p + t.name).stands(sure));
+            }
           } catch (e) {
             if (!wanted) {
               toast(`Could not change the volume: ${e}`, true);
@@ -452,6 +692,7 @@ const KagazTvs = (() => {
           more.setAttribute("aria-label", `${name} louder`);
           slide.setAttribute("aria-label", `Volume of ${name}`);
         },
+        now: () => sure,
         // What the TV says, unless a change is on its way there.
         stands(is) {
           if (sending) return;
@@ -459,7 +700,9 @@ const KagazTvs = (() => {
           draw(is);
         },
       };
-      loud.set(t.name, v);
+      const other = places.map((p) => loud.get(p + t.name)).find(Boolean);
+      if (other) v.stands(other.now());
+      loud.set(place + t.name, v);
     }
     v.named(shown(t));
     return v;
@@ -470,7 +713,7 @@ const KagazTvs = (() => {
     for (const f of found) {
       if (!f.volume || !saved.some((s) => s.name === f.name)) continue;
       invoke("tv_volume", { name: f.name, level: null, muted: null })
-        .then((is) => is && loud.get(f.name) && loud.get(f.name).stands(is))
+        .then((is) => is && heardLoud(f.name, is))
         .catch(() => {});
     }
   }
@@ -480,7 +723,12 @@ const KagazTvs = (() => {
     const c = el("div", "tv-card");
     c.append(tile(t));
     const here = found.find((f) => f.name === t.name);
-    if (here && here.volume) c.append(volumeRow(t).row);
+    if (here && (here.volume || here.remote)) {
+      const quick = el("div", "tv-quick");
+      if (here.volume) quick.append(volumeRow(t, "card").row);
+      if (here.remote) quick.append(button("tv-remote-open", withIcon("remote", "Remote"), () => remote(t), `Remote control of ${shown(t)}`));
+      c.append(quick);
+    }
     if (showing === t.name && playing && sw && sw.live) c.append(switches());
     return c;
   }
@@ -588,7 +836,10 @@ const KagazTvs = (() => {
       lastScan = Date.now();
       for (const f of found) {
         const t = f.volume && saved.find((s) => s.name === f.name);
-        if (t) volumeRow(t).stands(f.volume);
+        if (t) {
+          volumeRow(t, "card");
+          heardLoud(t.name, f.volume);
+        }
       }
       if (!found.length) toast("No TV answered on this network. Is it on, and on this Wi-Fi? It can also be added by its address.", true);
     } catch (e) {

@@ -11,6 +11,8 @@ pub mod miracast;
 pub mod cast;
 #[cfg(not(target_os = "ios"))]
 pub mod send;
+#[cfg(not(target_os = "ios"))]
+pub mod google_remote;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod picture;
 #[cfg(not(target_os = "ios"))]
@@ -236,6 +238,10 @@ fn try_ports(tv: &mut Tv) {
     let Some(a) = tv.address else { return };
     if answers(a, WEBOS_PORT) && !tv.has(Way::Webos) {
         tv.ways.push(Way::Webos);
+    }
+    #[cfg(not(target_os = "ios"))]
+    if !tv.has(Way::AndroidTvRemote) && answers(a, google_remote::PORT) {
+        tv.ways.push(Way::AndroidTvRemote);
     }
     // The announcement of network mirroring comes and goes; the port says
     // it for sure.

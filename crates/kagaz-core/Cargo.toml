@@ -91,6 +91,11 @@ ringbuf = "0.5"
 # for redirected devices; Kagaz offers it with no device on it.
 ironrdp-rdpdr = "0.9"
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# A Google TV's remote control takes only an RSA certificate from this
+# device, made once here (rsa, MIT or Apache-2.0; the version IronRDP
+# already brings).
+rsa = "=0.10.0-rc.18"
+getrandom04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 # Reaching a paired computer from another network (remote/far.rs): an
 # encrypted connection over UDP (quinn, MIT or Apache-2.0) through a door
 # that answers paired devices only; BitTorrent's address book (mainline,
