@@ -76,7 +76,7 @@ pub enum Trouble {
 
 pub(super) fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    getrandom04::fill(&mut b).expect("the system gives random numbers");
+    getrandom::fill(&mut b).expect("the system gives random numbers");
     b
 }
 

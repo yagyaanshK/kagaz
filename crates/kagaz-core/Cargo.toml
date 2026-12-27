@@ -22,6 +22,7 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 uuid = { version = "1", features = ["v4"] }
 hayro = "0.8.0"
 sha2 = "0.11.0"
+getrandom = "0.3"
 toml = "1.1.6"
 hmac = "0.13.0"
 # Pairing with a computer that runs Kagaz: the code goes into SPAKE2
@@ -94,10 +95,11 @@ ringbuf = "0.5"
 ironrdp-rdpdr = "0.9"
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 # A Google TV's remote control takes only an RSA certificate from this
-# device, made once here (rsa, MIT or Apache-2.0; the version IronRDP
-# already brings).
-rsa = "=0.10.0-rc.18"
-getrandom04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+# device, made once here. Use the key API of Picky, which IronRDP already
+# brings, rather than pinning its transitive RSA prerelease. This API
+# works with both connector versions and keeps their crypto dependencies
+# compatible (Picky, MIT).
+picky = { version = "7.0.0-rc.26", default-features = false }
 # Reaching a paired computer from another network (remote/far.rs): an
 # encrypted connection over UDP (quinn, MIT or Apache-2.0) through a door
 # that answers paired devices only; BitTorrent's address book (mainline,
@@ -107,7 +109,6 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "net", "sync", "io-util", "macros"] }
 mainline = { version = "8", default-features = false, features = ["node"] }
 chacha20poly1305 = "0.10"
-getrandom = "0.3"
 
 # Folders of this computer shown to a Remote Desktop computer as drives
 # (files sent from here, a shared folder): IronRDP's filesystem backend

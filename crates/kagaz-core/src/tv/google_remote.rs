@@ -202,11 +202,8 @@ struct Identity {
 impl Identity {
     /// A new one. TVs take only RSA here.
     fn make() -> Result<Identity, String> {
-        use rsa::pkcs8::EncodePrivateKey;
         let no = |e: &dyn std::fmt::Display| format!("could not make this device's certificate: {e}");
-        let mut rng = getrandom04::rand_core::UnwrapErr(getrandom04::SysRng);
-        let key = rsa::RsaPrivateKey::new(&mut rng, 2048).map_err(|e| no(&e))?;
-        let der = key.to_pkcs8_der().map_err(|e| no(&e))?.as_bytes().to_vec();
+        let der = picky::key::PrivateKey::generate_rsa(2048).and_then(|key| key.to_pkcs8()).map_err(|e| no(&e))?;
         let pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&der.clone().into(), &rcgen::PKCS_RSA_SHA256).map_err(|e| no(&e))?;
         let mut p = rcgen::CertificateParams::default();
         p.distinguished_name = rcgen::DistinguishedName::new();
