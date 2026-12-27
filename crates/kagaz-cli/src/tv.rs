@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Subcommand, ValueEnum};
+use kagaz_core::tv::cast::volume::{self, Change};
 use kagaz_core::tv::miracast::{video, Event, Options, Pictures};
 use kagaz_core::tv::send::{self, Said};
 use kagaz_core::tv::{self, Tv};
@@ -128,6 +129,13 @@ pub enum TvAction {
         #[arg(long, value_enum)]
         encoder: Option<EncoderChoice>,
     },
+    /// The TV's own volume: how loud it is, or a new one (TVs with Google
+    /// Cast). What plays on the TV goes on.
+    Volume {
+        /// 0 to 100, or +5 and -5 for louder and quieter, or mute and unmute
+        #[arg(allow_hyphen_values = true, value_parser = loudness)]
+        to: Option<Change>,
+    },
     /// Open the system's own screen sender instead of Kagaz's: Windows' Cast
     /// panel (Win+K), GNOME Network Displays on Linux where installed, AirPlay
     /// on a Mac
@@ -157,6 +165,19 @@ pub enum TvAction {
         #[arg(long, value_enum)]
         encoder: Option<EncoderChoice>,
     },
+}
+
+fn loudness(s: &str) -> Result<Change, String> {
+    let whole = |n: &str| n.parse::<u8>().ok().filter(|n| *n <= 100).ok_or("0 to 100, +5, -5, mute or unmute".to_string());
+    match s {
+        "mute" => Ok(Change::Mute(true)),
+        "unmute" => Ok(Change::Mute(false)),
+        _ => match (s.strip_prefix('+'), s.strip_prefix('-')) {
+            (Some(n), _) => Ok(Change::By(whole(n)? as i16)),
+            (_, Some(n)) => Ok(Change::By(-(whole(n)? as i16))),
+            _ => Ok(Change::To(whole(s)?)),
+        },
+    }
 }
 
 fn height(size: Size) -> u32 {
@@ -264,6 +285,22 @@ pub fn tv(name: &str, action: TvAction) -> Result<()> {
             };
             stop_on_ctrl_c();
             mirror(name, via, &opts, pictures.as_mut())
+        }
+        TvAction::Volume { to } => {
+            let ip = match name.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    let t = tv::nearby(Duration::from_secs(4), false).and_then(|t| send::find_one(t, name)).map_err(|e| anyhow!(e))?;
+                    t.address.ok_or_else(|| anyhow!("{} is not on this network", t.name))?
+                }
+            };
+            let v = match to {
+                Some(c) => volume::change(ip, c),
+                None => volume::read(ip),
+            }
+            .map_err(|e| anyhow!(e))?;
+            println!("Volume {}{}.", v.level, if v.muted { ", muted" } else { "" });
+            Ok(())
         }
         TvAction::System => {
             let said = kagaz_core::tv::open_system_sender().map_err(|e| anyhow!(e))?;
@@ -380,4 +417,20 @@ fn mirror(name: &str, via: Option<Via>, opts: &Options, pictures: &mut dyn Pictu
     })?;
     println!("{}", send::ended(&report));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_is_read_as_typed() {
+        assert_eq!(loudness("15"), Ok(Change::To(15)));
+        assert_eq!(loudness("+5"), Ok(Change::By(5)));
+        assert_eq!(loudness("-10"), Ok(Change::By(-10)));
+        assert_eq!(loudness("mute"), Ok(Change::Mute(true)));
+        for wrong in ["101", "--5", "-", "", "loud"] {
+            assert!(loudness(wrong).is_err(), "{wrong}");
+        }
+    }
 }

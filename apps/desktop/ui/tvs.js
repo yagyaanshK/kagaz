@@ -384,6 +384,107 @@ const KagazTvs = (() => {
     return row;
   }
 
+  // The TV's own volume, under its card while it is on the network: mute,
+  // quieter, a slider, louder, the number. Each TV's row is made once and
+  // kept, so that drawing the page again does not take it from the hand.
+  const loud = new Map(); // TV name -> { row, stands(volume) }
+  function volumeRow(t) {
+    let v = loud.get(t.name);
+    if (!v) {
+      let now = { level: 0, muted: false };
+      let sure = now; // as the TV itself last said
+      let wanted = null; // the newest choice, sent once the last is done
+      let sending = false;
+      const row = el("div", "tv-volume");
+      row.setAttribute("role", "group");
+      const say = (order) => {
+        // Shown at once; the TV's answer settles it.
+        const level = order.level ?? now.level;
+        draw({ level, muted: order.muted ?? (now.muted && level <= now.level) });
+        wanted = order;
+        if (!sending) send();
+      };
+      const send = async () => {
+        sending = true;
+        while (wanted) {
+          const order = wanted;
+          wanted = null;
+          try {
+            const is = await invoke("tv_volume", { name: t.name, level: null, muted: null, ...order });
+            sure = is || sure;
+            if (!wanted) draw(sure);
+          } catch (e) {
+            if (!wanted) {
+              toast(`Could not change the volume: ${e}`, true);
+              draw(sure);
+            }
+          }
+        }
+        sending = false;
+      };
+      const step = (by) => say({ level: Math.max(0, Math.min(100, now.level + by)) });
+      const mute = button("icon", null, () => say({ muted: !now.muted }));
+      const less = button("icon", icon("minus"), () => step(-2));
+      const more = button("icon", icon("plus"), () => step(2));
+      const slide = el("input");
+      slide.type = "range";
+      slide.min = 0;
+      slide.max = 100;
+      slide.step = 1;
+      slide.addEventListener("input", () => say({ level: Number(slide.value) }));
+      const number = el("output", "tv-volume-number");
+      const draw = (is) => {
+        now = is;
+        slide.value = is.level;
+        number.textContent = is.muted ? "Muted" : String(is.level);
+        mute.replaceChildren(icon(is.muted ? "mute" : "speaker"));
+        mute.setAttribute("aria-pressed", String(is.muted));
+        slide.setAttribute("aria-valuetext", is.muted ? `${is.level}, muted` : String(is.level));
+      };
+      row.append(mute, less, slide, more, number);
+      v = {
+        row,
+        named(name) {
+          row.setAttribute("aria-label", `Volume of ${name}`);
+          mute.setAttribute("aria-label", `Mute ${name}`);
+          mute.title = "Mute the TV";
+          less.setAttribute("aria-label", `${name} quieter`);
+          more.setAttribute("aria-label", `${name} louder`);
+          slide.setAttribute("aria-label", `Volume of ${name}`);
+        },
+        // What the TV says, unless a change is on its way there.
+        stands(is) {
+          if (sending) return;
+          sure = is;
+          draw(is);
+        },
+      };
+      loud.set(t.name, v);
+    }
+    v.named(shown(t));
+    return v;
+  }
+
+  // How loud the TVs are now: their own remotes change it too.
+  function hearVolumes() {
+    for (const f of found) {
+      if (!f.volume || !saved.some((s) => s.name === f.name)) continue;
+      invoke("tv_volume", { name: f.name, level: null, muted: null })
+        .then((is) => is && loud.get(f.name) && loud.get(f.name).stands(is))
+        .catch(() => {});
+    }
+  }
+
+  // A TV's card and what belongs to it, in one place of the grid.
+  function card(t) {
+    const c = el("div", "tv-card");
+    c.append(tile(t));
+    const here = found.find((f) => f.name === t.name);
+    if (here && here.volume) c.append(volumeRow(t).row);
+    if (showing === t.name && playing && sw && sw.live) c.append(switches());
+    return c;
+  }
+
   // A TV found nearby, as Computers & phones lists them.
   function foundRow(f) {
     const li = el("li", "rc-row");
@@ -464,7 +565,7 @@ const KagazTvs = (() => {
   }
 
   function render() {
-    $("tvs-tiles").replaceChildren(...saved.flatMap((t) => (showing === t.name && playing && sw && sw.live ? [tile(t), switches()] : [tile(t)])));
+    $("tvs-tiles").replaceChildren(...saved.map(card));
     $("tvs-tiles").classList.toggle("hidden", saved.length === 0);
     $("tvs-empty").classList.toggle("hidden", saved.length > 0);
     // This computer itself, listed as a screen, is not one to show on.
@@ -485,6 +586,10 @@ const KagazTvs = (() => {
       found = await invoke("tvs_search");
       saved = await invoke("tvs_saved");
       lastScan = Date.now();
+      for (const f of found) {
+        const t = f.volume && saved.find((s) => s.name === f.name);
+        if (t) volumeRow(t).stands(f.volume);
+      }
       if (!found.length) toast("No TV answered on this network. Is it on, and on this Wi-Fi? It can also be added by its address.", true);
     } catch (e) {
       toast("Could not search: " + e, true);
@@ -506,6 +611,7 @@ const KagazTvs = (() => {
     }
     render();
     if (Date.now() - lastScan > 2 * 60 * 1000) rescan();
+    else hearVolumes();
   }
 
   // A session's news: the card says connecting, then mirroring; the
@@ -603,6 +709,8 @@ const KagazTvs = (() => {
   }
 
   $("tvs").addEventListener("refresh", rescan);
+  // Back in this window, on this page: the volume may be another by now.
+  window.addEventListener("focus", () => $("tvs").classList.contains("hidden") || hearVolumes());
   $("tvs-add-at").addEventListener("click", addAt);
 
   return { show: showPage, rescan, homeWords, shown, saved: () => invoke("tvs_saved").catch(() => []) };

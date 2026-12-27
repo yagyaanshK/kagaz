@@ -515,6 +515,17 @@ body {
 .tv-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 16px; border: 1px solid var(--line); border-radius: 8px; background: none; color: var(--muted); font-size: var(--small, 14px); font-weight: 500; }
 .tv-chip.on { padding-left: 8px; border-color: transparent; background: var(--nav-active-bg, var(--accent-soft)); color: var(--nav-active-fg, var(--text)); }
 .tv-chip svg { width: 18px; height: 18px; }
+/* A TV's card in the grid: its tile, its volume, its switches. */
+.tv-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.tv-card .tv-switches { margin: 0 0 4px; }
+.tv-volume { display: flex; align-items: center; gap: 4px; padding: 0 8px; }
+.tv-volume button.icon { display: inline-flex; flex: none; align-items: center; justify-content: center; border: none; background: none; color: var(--text); }
+.tv-volume button.icon:hover { background: var(--hover, rgba(127, 127, 127, 0.12)); }
+.tv-volume button.icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: var(--icon-stroke, 1.75); stroke-linecap: round; stroke-linejoin: round; }
+.tv-volume button.icon .ic { display: inline-flex; }
+.tv-volume button.icon[aria-pressed="true"] { color: var(--accent); }
+.tv-volume input[type="range"] { flex: 1 1 60px; min-width: 60px; margin: 0; accent-color: var(--accent); }
+.tv-volume-number { flex: none; width: 3.4em; text-align: right; color: var(--muted); font-size: var(--small, 14px); font-variant-numeric: tabular-nums; }
 /* One-off news: Android's snackbar (inverse surface, 4 px corners), a
    floating toast elsewhere (GNOME's and Fluent's are rounded pills). */
 .tv-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; max-width: min(560px, calc(100vw - 32px)); padding: 12px 18px; border-radius: 999px; background: #2E3230; color: #EFF1EE; font-size: var(--small, 14px); box-shadow: 0 3px 8px rgba(0, 0, 0, 0.3); }

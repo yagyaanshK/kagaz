@@ -429,7 +429,17 @@ nearby.
 - Pairing through the TV's own prompt (webOS, Android TV, Samsung); the
   key goes in the system's password store, as the other kinds keep
   theirs.
-- Power, volume and mute, input, the arrow and OK keys, Back and Home,
+- **Volume and mute: in, 1.7.0** (2026-12-27, asked for by the owner), over
+  Google Cast (`tv/cast/volume.rs`: `GET_STATUS` and `SET_VOLUME` to the
+  receiver itself). No pairing, nothing is started on the TV, and what plays
+  there goes on: seen on a Google TV with a video app open, 25 to 15. A row
+  under the TV's card (mute, quieter, slider, louder), there while the TV is
+  on the network, and `kagaz tv NAME volume`. It is separate from mirroring,
+  on a connection of its own. A TV whose sound system sets the volume says
+  "fixed" and gets no row. A Google TV's first answer to a change can still
+  be the volume before it: Kagaz asks again until it has moved. A TV without
+  Cast has none yet: that needs its maker's remote (LG's webOS).
+- Power, input, the arrow and OK keys, Back and Home,
   typing text into the TV's search field, launching an app.
 - Turning on by Wake-on-LAN where the TV allows it; where it does not,
   Kagaz says so.

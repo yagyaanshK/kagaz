@@ -15,6 +15,7 @@ pub mod stream;
 mod fit;
 mod line;
 pub mod stand_in;
+pub mod volume;
 
 use super::miracast::rtsp::Mode;
 use super::miracast::{external, video, Event, Options, Pictures, Report};

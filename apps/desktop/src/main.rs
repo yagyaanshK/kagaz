@@ -2098,6 +2098,7 @@ pub fn run() {
             tvs::tv_add,
             tvs::tv_add_at,
             tvs::tv_nickname,
+            tvs::tv_volume,
             tvs::tv_forget,
             tvs::tv_show,
             tvs::tv_showing,

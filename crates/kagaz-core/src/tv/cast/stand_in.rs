@@ -340,7 +340,7 @@ fn session(mut tcp: TcpStream, address: IpAddr, config: Arc<rustls::ServerConfig
         } else {
             json!([])
         };
-        json!({ "type": "RECEIVER_STATUS", "requestId": 0, "status": { "applications": apps, "volume": { "level": 1.0, "muted": false } } })
+        json!({ "type": "RECEIVER_STATUS", "requestId": 0, "status": { "applications": apps, "volume": { "level": 1.0, "muted": false, "controlType": "fixed" } } })
     };
     let mut udp: Option<UdpSocket> = None;
     let mut taken: Vec<Taken> = Vec::new();

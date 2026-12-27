@@ -315,7 +315,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// One TV: show this computer's picture on it
+    /// One TV: show this computer's picture on it, or set its volume
     Tv {
         /// Part of the TV's name, or its address (`kagaz tvs` lists them)
         tv: String,

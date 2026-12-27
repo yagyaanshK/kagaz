@@ -57,6 +57,42 @@ fn nickname(list: &mut [Saved], name: &str, nickname: &str) -> Result<(), String
 }
 
 /// A TV found nearby, for the window.
+/// A TV's own volume.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Volume {
+    /// 0 to 100.
+    pub level: u8,
+    pub muted: bool,
+}
+
+/// Reads a TV's volume, or changes it; `None` where it cannot be set.
+#[cfg(not(target_os = "ios"))]
+fn volume(ip: IpAddr, level: Option<u8>, muted: Option<bool>) -> Result<Option<Volume>, String> {
+    use kagaz_core::tv::cast::volume::{change, read, Change};
+    let v = match (level, muted) {
+        (Some(l), _) => change(ip, Change::To(l))?,
+        (_, Some(m)) => change(ip, Change::Mute(m))?,
+        _ => read(ip)?,
+    };
+    Ok((!v.fixed).then_some(Volume { level: v.level, muted: v.muted }))
+}
+
+#[cfg(target_os = "ios")]
+fn volume(_: IpAddr, _: Option<u8>, _: Option<bool>) -> Result<Option<Volume>, String> {
+    Ok(None)
+}
+
+/// An added TV's volume: set to `level`, or muted or not, or only read.
+#[tauri::command]
+pub async fn tv_volume(name: String, level: Option<u8>, muted: Option<bool>) -> Result<Option<Volume>, String> {
+    blocking(move || {
+        let at = tvs_saved().into_iter().find(|s| s.name == name).and_then(|s| s.address);
+        let ip = at.and_then(|a| a.parse().ok()).ok_or("this TV has not been found on the network yet")?;
+        volume(ip, level, muted).inspect_err(|e| log(&format!("the volume of {name}: {e}")))
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Found {
     pub name: String,
@@ -68,6 +104,8 @@ pub struct Found {
     /// (Miracast or Google Cast).
     pub mirror: bool,
     pub added: bool,
+    /// How loud it is (an added TV with Google Cast that lets it be set).
+    pub volume: Option<Volume>,
 }
 
 static LIST: Mutex<()> = Mutex::new(());
@@ -138,9 +176,22 @@ pub async fn tvs_search() -> Result<Vec<Found>, String> {
                 }
             }
         })?;
+        // How loud the added ones are, asked of all at once.
+        let loud: Vec<Option<Volume>> = std::thread::scope(|s| {
+            let asked: Vec<_> = tvs
+                .iter()
+                .map(|t| {
+                    let ip = t.address.filter(|_| t.has(Way::GoogleCast) && saved.iter().any(|s| s.name == t.name));
+                    ip.map(|ip| s.spawn(move || volume(ip, None, None).ok().flatten()))
+                })
+                .collect();
+            asked.into_iter().map(|a| a.and_then(|a| a.join().ok().flatten())).collect()
+        });
         Ok(tvs
             .into_iter()
-            .map(|t| Found {
+            .zip(loud)
+            .map(|(t, volume)| Found {
+                volume,
                 added: saved.iter().any(|s| s.name == t.name),
                 mirror: t.has(Way::MiracastNetwork) || t.has(Way::GoogleCast),
                 ways: t.ways.iter().map(|w| w.label().to_string()).collect(),
