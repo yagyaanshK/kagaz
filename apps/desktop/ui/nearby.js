@@ -155,7 +155,7 @@ const KagazNearby = (() => {
   async function lookForUsable() {
     const out = [];
     const ok = (p) => p.catch(() => null);
-    const [printers, tvs, tvSaved, purifiers, fans, remote, door, cams, onetouch, remoteSaved] = await Promise.all([
+    const [printers, tvs, tvSaved, purifiers, fans, remote, door, cams, onetouch, remoteSaved, lit] = await Promise.all([
       ok(invoke("discover", { timeout: 3 })),
       ok(invoke("tvs_search")),
       ok(invoke("tvs_saved")),
@@ -166,6 +166,7 @@ const KagazNearby = (() => {
       ok(invoke("cameras_status")),
       ok(invoke("onetouch_peek")),
       ok(invoke("remote_saved")),
+      ok(invoke("lights_scan", { seconds: 6 })),
     ]);
 
     known = new Map();
@@ -236,6 +237,25 @@ const KagazNearby = (() => {
           add: async () => {
             await invoke("purifier_add", { found: f, name: null });
             return "In your purifiers";
+          },
+        });
+      }
+    }
+
+    // Smart lights: one row for all of them, as one sign-in connects all.
+    if (lit) {
+      for (const l of lit.lights || []) knownAs(l.address, "Your light");
+      const fresh = lit.found || [];
+      for (const f of fresh) knownAs(f.address, "Smart light");
+      if (fresh.length) {
+        out.push({
+          key: "lights:" + fresh.map((f) => f.id).sort().join(","), kind: "lights", icon: "bulb", ip: fresh.length === 1 ? fresh[0].address : "",
+          name: fresh.length === 1 ? "Smart light" : `${fresh.length} smart lights`,
+          sub: ["Lights", fresh.length === 1 ? fresh[0].address : "connected together"].join(" · "),
+          add: async () => {
+            selectCategory("lights");
+            KagazLights.connect();
+            return null;
           },
         });
       }
@@ -517,8 +537,8 @@ const KagazNearby = (() => {
 
   // ---------- one device's sheet: what to do with it ----------
 
-  const PAGE_OF = { "Your printer": "print", "Your TV": "tvs", "Your Kagaz screen": "tvs", "Your purifier": "purifiers", "Your computer": "remote", "Your door station": "doorbell", "Your camera": "cameras" };
-  const PAGE_NAME = { print: "Printers & scanners", tvs: "TVs & displays", purifiers: "Air purifiers", remote: "Computers & phones", doorbell: "Doorbell", cameras: "Security cameras" };
+  const PAGE_OF = { "Your printer": "print", "Your TV": "tvs", "Your Kagaz screen": "tvs", "Your purifier": "purifiers", "Your computer": "remote", "Your door station": "doorbell", "Your camera": "cameras", "Your light": "lights", "Smart light": "lights" };
+  const PAGE_NAME = { print: "Printers & scanners", tvs: "TVs & displays", purifiers: "Air purifiers", remote: "Computers & phones", doorbell: "Doorbell", cameras: "Security cameras", lights: "Lights" };
 
   // What can be done with a device, the likeliest first: what Kagaz does
   // with its kind, then its web page, then asking it what it is.

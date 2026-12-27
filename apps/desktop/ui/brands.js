@@ -17,6 +17,7 @@ const KagazBrands = (() => {
     ac: KagazIcons.svg("ac"),
     society: KagazIcons.svg("society"),
     purifier: KagazIcons.svg("purifier"),
+    light: KagazIcons.svg("bulb"),
     fan: KagazIcons.svg("fan"),
     computer: KagazIcons.svg("computer"),
     room: KagazIcons.svg("home"),
@@ -29,6 +30,7 @@ const KagazBrands = (() => {
     { id: "security", name: "Security cameras", note: "Home and shop cameras", page: "cameras", supported: true },
     { id: "print", name: "Printers & scanners", note: "On the network and USB", page: "print", supported: true },
     { id: "fan", name: "Fans", note: "Over Bluetooth, and Wi-Fi", page: "fans", supported: true },
+    { id: "light", name: "Lights", note: "Wi-Fi bulbs", page: "lights", supported: true },
     { id: "purifier", name: "Air purifiers", note: "Philips, on the Wi-Fi network", page: "purifiers", supported: true },
     { id: "computer", name: "Computers & phones", note: "See and use your own from here", page: "remote", supported: true },
     { id: "society", name: "Society gate", note: "Visitors and vehicles at your gate", page: "society", supported: true },
@@ -162,6 +164,17 @@ const KagazBrands = (() => {
     society: [
       B("mygate", "MyGate", "", "#ff6f00", true),
       B("parkplus", "Park+", "", "#1a73e8", true),
+    ],
+    // Wi-Fi bulbs built on Tuya's platform, whatever name is on the box.
+    light: [
+      B("wipro", "Wipro", "", "#7a2a90", true),
+      B("smartlife", "Smart Life / Tuya", "", "#ff4800", true, /\b(tuya|smart\W*life)\b/i),
+      B("philipshue", "Philips Hue", "", "#0b5ed7"),
+      B("wiz", "WiZ", "", "#00a3e0"),
+      B("tapo", "Tapo", "", "#1ba0a8"),
+      B("syska", "Syska", "", "#e4002b"),
+      B("yeelight", "Yeelight", "", "#d0021b"),
+      B("lifx", "LIFX", "", "#1a1a1a"),
     ],
     purifier: [
       B("philips", "Philips", "philips", "#0b5ed7", true),

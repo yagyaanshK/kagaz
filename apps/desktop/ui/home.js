@@ -222,6 +222,19 @@ const KagazHome = (() => {
     return { id: "fans", icon: "fan", title: "Fans", status: `Atomberg · ${on} of ${fans.length} on`, devices: devs, open, chips, count: devs.length };
   }
 
+  // The lights the person added, as last seen, each with its switch.
+  async function lightsKind() {
+    const data = await invoke("lights_saved").catch(() => null);
+    if (!data || !data.lights.length) return null;
+    const open = () => selectCategory("lights");
+    const lights = data.lights.slice().sort((a, b) => (a.room || "\uffff").localeCompare(b.room || "\uffff") || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    const lit = (l) => !!(l.last_state && l.last_state.on);
+    const on = lights.filter(lit).length;
+    const devs = lights.map((l) => ({ key: favKey("lights", l.name), name: l.name, sub: KagazLights.homeWords(l), icon: "bulb", tone: lit(l) ? "on" : "", open }));
+    const chips = on ? [{ icon: "bulb", text: `${on} light${on === 1 ? "" : "s"} on`, open }] : [];
+    return { id: "lights", icon: "bulb", title: "Lights", status: `${on} of ${lights.length} on`, devices: devs, open, chips, count: devs.length };
+  }
+
   // The purifiers the person added, as last seen (the page looks for
   // them; Home does not).
   async function purifiersKind() {
@@ -280,7 +293,7 @@ const KagazHome = (() => {
   // and so does the navigation (shell.js), each by the name it shows.
   const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
   async function kindsNow() {
-    const kinds = await Promise.all([doorbellKind(), camerasKind(), printersKind(), fansKind(), purifiersKind(), tvsKind(), remoteKind(), societyKind()]);
+    const kinds = await Promise.all([doorbellKind(), camerasKind(), printersKind(), fansKind(), lightsKind(), purifiersKind(), tvsKind(), remoteKind(), societyKind()]);
     return kinds.filter(Boolean).sort(byTitle);
   }
   function tellShell(kinds) {
@@ -351,7 +364,7 @@ const KagazHome = (() => {
 
   // The navigation's kinds carry a short note ("2 devices", "none added
   // yet"); the sidebar shows it where it has room for it.
-  const KIND_EMPTY = { doorbell: "not set up yet", cameras: "not signed in yet", print: "none added yet", fans: "none added yet", purifiers: "none added yet", tvs: "none added yet", remote: "none added yet", society: "not signed in yet" };
+  const KIND_EMPTY = { doorbell: "not set up yet", cameras: "not signed in yet", print: "none added yet", fans: "none added yet", lights: "none added yet", purifiers: "none added yet", tvs: "none added yet", remote: "none added yet", society: "not signed in yet" };
   function kindNotes(kinds) {
     for (const [cat, empty] of Object.entries(KIND_EMPTY)) {
       const note = document.querySelector(`#categories li[data-cat="${cat}"] .cat-note`);
@@ -420,6 +433,9 @@ const KagazHome = (() => {
     } else if (kind.id === "fan") {
       selectCategory("fans");
       KagazFans.rescan();
+    } else if (kind.id === "light") {
+      selectCategory("lights");
+      KagazLights.rescan();
     } else if (kind.id === "purifier") {
       selectCategory("purifiers");
       KagazPurifiers.rescan();

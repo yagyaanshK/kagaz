@@ -1,7 +1,7 @@
 [package]
 name = "kagaz-desktop"
 description = "Kagaz desktop app: a small window over the core"
-version = "1.8.0"
+version = "1.9.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -33,6 +33,8 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 quircs = "0.10.3"
+# The code shown for the lights' app to scan (MIT or Apache-2.0).
+qrcode = { version = "0.14", default-features = false }
 
 # Use the OS credential store on desktop platforms; never the mock backend.
 # The tray icon while sharing this computer is on (desktop only).

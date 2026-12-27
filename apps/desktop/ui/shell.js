@@ -29,13 +29,13 @@ const KagazShell = (() => {
   const TITLES = {
     home: "Home", add: "Add a device", settings: "Settings", tools: "Tools",
     doorbell: "Doorbell", cameras: "Security cameras", print: "Printers & scanners",
-    fans: "Fans", purifiers: "Air purifiers", tvs: "TVs & displays", society: "Society gate",
+    fans: "Fans", lights: "Lights", purifiers: "Air purifiers", tvs: "TVs & displays", society: "Society gate",
     remote: "Computers & phones", nearby: "On your network", private: "Private sharing",
   };
   // Places the navigation itself reaches: there, Back has nowhere to go
   // unless something is open inside the page.
   const PHONE_ROOTS = new Set(["home", "tools", "settings"]);
-  const ALL_ROOTS = new Set(["home", "tools", "settings", "doorbell", "cameras", "print", "fans", "purifiers", "tvs", "society", "remote", "private"]);
+  const ALL_ROOTS = new Set(["home", "tools", "settings", "doorbell", "cameras", "print", "fans", "lights", "purifiers", "tvs", "society", "remote", "private"]);
 
   let view = "home";
   let layout = "";
@@ -216,7 +216,7 @@ const KagazShell = (() => {
     b.disabled = refreshFor.disabled;
     b.classList.toggle("hidden", refreshFor.classList.contains("hidden"));
   }).observe($("main"), { attributes: true, attributeFilter: ["disabled", "class"], subtree: true });
-  const SHORT = { cameras: "Cameras", print: "Print & scan", fans: "Fans", purifiers: "Purifiers", tvs: "TVs", remote: "Computers" };
+  const SHORT = { cameras: "Cameras", print: "Print & scan", fans: "Fans", lights: "Lights", purifiers: "Purifiers", tvs: "TVs", remote: "Computers" };
   const shortTitle = (v) => SHORT[v] || TITLES[v];
 
   $("bar-back").addEventListener("click", () => {

@@ -16,6 +16,7 @@ mod bench;
 mod calls;
 mod doorbell;
 mod fans;
+mod lights;
 mod media;
 mod onetouch;
 mod otqr;
@@ -2181,6 +2182,19 @@ pub fn run() {
             printers::printer_forget,
             printers::printers_seen,
             printers::printer_state,
+            lights::lights_saved,
+            lights::lights_scan,
+            lights::lights_qr_start,
+            lights::lights_qr_check,
+            lights::lights_qr_stop,
+            lights::lights_project,
+            lights::light_key,
+            lights::light_send,
+            lights::light_rename,
+            lights::light_set_room,
+            lights::light_forget,
+            lights::light_room_rename,
+            lights::light_room_remove,
             fans::fans_saved,
             fans::fans_scan,
             fans::fans_bluetooth_ready,

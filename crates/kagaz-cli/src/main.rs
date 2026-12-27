@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod fans;
+mod lights;
 mod remote;
 mod tv;
 
@@ -289,6 +290,19 @@ enum Command {
         fan: String,
         #[command(subcommand)]
         action: fans::FanAction,
+    },
+    /// Smart lights (Tuya: Wipro, Smart Life and others): the ones you added, and those on the network
+    Lights {
+        /// Seconds to listen for them
+        #[arg(long, default_value_t = 7.0)]
+        seconds: f32,
+    },
+    /// One light: how it is, or change it (on, off, 40%, warm, soft, cool, daylight, blue)
+    Light {
+        /// The light's name
+        light: String,
+        /// What to tell it, in this order
+        to: Vec<String>,
     },
     /// The rooms the fans are in: list, add, rename, remove
     Rooms {
@@ -1305,6 +1319,8 @@ fn main() -> Result<()> {
             json,
         } => fans::list(seconds, no_scan, read, json),
         Command::Fan { fan, action } => fans::fan(&fan, action),
+        Command::Lights { seconds } => lights::list(seconds),
+        Command::Light { light, to } => lights::light(&light, &to),
         Command::Rooms { action } => fans::rooms(action),
         Command::Remote { action } => remote::run(action),
         Command::Tvs { action: Some(a), .. } => tv::settings(a),

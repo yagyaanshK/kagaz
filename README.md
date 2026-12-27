@@ -189,6 +189,20 @@ Light, colour, brightness, sleep and timer are still from the community's
 notes, as is Wi-Fi, which awaits a fan on the network.
 
 ```
+kagaz lights
+kagaz light "Floor lamp" 40%
+kagaz light "Floor lamp" warm
+kagaz light "Floor lamp" off
+```
+
+Wi-Fi lights made on Tuya's platform (Wipro, Smart Life, Tuya Smart and many
+other brands), over the home network. `lights` lists the ones you connected,
+by room, then those found that are not connected yet. `light <name>` takes
+`on`, `off`, a brightness, `warm`, `soft`, `cool`, `daylight` or a colour.
+Connecting them is done once, in the app. Found on a real network; controlling
+a real light is not tried yet.
+
+```
 kagaz remote add study-laptop.local --name "Study laptop"
 kagaz remote
 kagaz remote paths "Study laptop"
@@ -379,7 +393,7 @@ built with it, for `kagaz-cli` too.
 
 The window opens on **Home**: the devices set up on this computer or
 phone, grouped by kind (doorbell, security cameras, printers and
-scanners, ceiling fans, TVs), each kind collapsed until you tap it. **Add a device** starts
+scanners, ceiling fans, lights, TVs), each kind collapsed until you tap it. **Add a device** starts
 from the kind of device, then its brand: brands Kagaz works with show in
 colour, the ones planned show greyed as "coming soon" (cameras such as
 DSLRs, robot vacuums, fridges, washing machines and air conditioners
@@ -532,6 +546,17 @@ iPhone uses its own Screen Mirroring, which Kagaz only points to. A
 computer can also be the screen that phones and computers with Kagaz show
 theirs on: off until you turn it on, and it asks about each one (built,
 not yet tried on real devices).
+
+On **Lights**, each light has its switch and brightness, and a room with
+several has one switch for all; tap a light for warm to cool white, colours,
+its name and room. **Connect** brings all of an account's lights at once:
+type the user code the lights' own app shows, and scan the code Kagaz shows
+with that app. Kagaz takes the names, rooms and keys, signs out again, and
+from then on talks to the lights on your own Wi-Fi. Your own Tuya developer
+project or a light's own key work as well. The lights stay in their app and
+in Alexa. Not tried yet: the scan with a brand's own app, which may refuse it
+(Smart Life is made to allow it), and controlling a real light. More:
+[docs/lights.md](docs/lights.md).
 
 **Private sharing** (Ubuntu 26.04, GNOME 50) shares the screen without the
 apps you choose: present from a laptop while the chat stays on it. One list

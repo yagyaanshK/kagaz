@@ -3720,6 +3720,7 @@ name = "kagaz-core"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "aes-gcm",
  "base64 0.22.1",
  "block2",
  "btleplug",
@@ -3797,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "kagaz-desktop"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "base64 0.22.1",
  "gtk",
@@ -3806,6 +3807,7 @@ dependencies = [
  "kagaz-core",
  "keyring",
  "notify-rust",
+ "qrcode",
  "quircs",
  "serde",
  "serde_json",

@@ -11,6 +11,7 @@ pub mod extras;
 pub mod fans;
 pub mod intercom;
 pub mod ipp;
+pub mod lights;
 pub mod localtime;
 pub mod media;
 pub mod mp4;

@@ -471,6 +471,7 @@ const KagazSettings = (() => {
     cameras: ["Playback, tiles in a row", () => setTimeout(() => $("cam-gear").click(), 0)],
     doorbell: ["Ringtones, ringing here, door stations", () => doorSettings(true)],
     fans: ["Names and rooms", null],
+    lights: ["Names and rooms", null],
     print: ["Your printers, the Scan button", null],
     purifiers: ["Names", null],
     remote: ["Session windows, keyboard, sound", () => KagazRemote.openSettings()],

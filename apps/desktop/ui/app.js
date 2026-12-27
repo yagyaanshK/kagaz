@@ -714,7 +714,7 @@ function showCameras() {
 // device (each with its own settings). The sidebar (wide windows) and the
 // bottom bar (phones) switch between them; every kind's page has a way
 // back to Home.
-const PANES = ["empty", "home", "add", "settings", "tools", "picker", "detail", "cameras", "doorbell", "fans", "purifiers", "tvs", "society", "remote", "nearby", "private"];
+const PANES = ["empty", "home", "add", "settings", "tools", "picker", "detail", "cameras", "doorbell", "fans", "lights", "purifiers", "tvs", "society", "remote", "nearby", "private"];
 let currentView = null;
 
 function selectCategory(cat) {
@@ -768,6 +768,7 @@ function selectCategory(cat) {
     checkRings();
   }
   if (cat === "fans" && typeof KagazFans !== "undefined") KagazFans.show();
+  if (cat === "lights" && typeof KagazLights !== "undefined") KagazLights.show();
   if (cat === "purifiers" && typeof KagazPurifiers !== "undefined") KagazPurifiers.show();
   if (cat === "tvs" && typeof KagazTvs !== "undefined") KagazTvs.show();
   if (cat === "private" && typeof KagazPrivate !== "undefined") KagazPrivate.show();
