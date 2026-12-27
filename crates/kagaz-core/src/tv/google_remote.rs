@@ -154,8 +154,24 @@ fn path() -> PathBuf {
     crate::paths::config_dir().join("tv-remote.json")
 }
 
-fn load() -> Paired {
-    std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+fn load_at(path: &std::path::Path) -> Result<Paired, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let saved: Paired = serde_json::from_str(&text).map_err(|_| {
+                "Saved TV pairing data is damaged. Restore its backup before pairing again.".to_string()
+            })?;
+            if saved.cert.is_empty() && saved.key.is_empty() && saved.tvs.is_empty() {
+                return Err("Saved TV pairing data has no identity. Restore its backup before pairing again.".into());
+            }
+            Ok(saved)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Paired::default()),
+        Err(_) => Err("Saved TV pairing data could not be read. Check its permissions before pairing again.".into()),
+    }
+}
+
+fn load() -> Result<Paired, String> {
+    load_at(&path())
 }
 
 fn save(p: &Paired) -> Result<(), String> {
@@ -180,14 +196,14 @@ fn save(p: &Paired) -> Result<(), String> {
 /// Whether the TV called `name` was paired with.
 pub fn is_paired(name: &str) -> bool {
     let _f = FILE.lock();
-    load().tvs.contains_key(name)
+    load().is_ok_and(|p| p.tvs.contains_key(name))
 }
 
 /// Forgets the pairing with a TV (the TV keeps its side until it is
 /// removed there).
 pub fn forget(name: &str) {
     let _f = FILE.lock();
-    let mut p = load();
+    let Ok(mut p) = load() else { return };
     if p.tvs.remove(name).is_some() {
         let _ = save(&p);
     }
@@ -200,6 +216,20 @@ struct Identity {
 }
 
 impl Identity {
+    fn saved(p: &Paired) -> Result<Option<Identity>, String> {
+        use base64::Engine as _;
+        if p.cert.is_empty() && p.key.is_empty() && p.tvs.is_empty() {
+            return Ok(None);
+        }
+        let b64 = base64::engine::general_purpose::STANDARD;
+        if let (Ok(cert), Ok(key)) = (b64.decode(&p.cert), b64.decode(&p.key)) {
+            if !cert.is_empty() && !key.is_empty() {
+                return Ok(Some(Identity { cert, key }));
+            }
+        }
+        Err("Saved TV identity is incomplete or damaged. Restore its backup before pairing again.".into())
+    }
+
     /// A new one. TVs take only RSA here.
     fn make() -> Result<Identity, String> {
         let no = |e: &dyn std::fmt::Display| format!("could not make this device's certificate: {e}");
@@ -217,12 +247,8 @@ impl Identity {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
         let _f = FILE.lock();
-        let mut p = load();
-        if let (Ok(cert), Ok(key)) = (b64.decode(&p.cert), b64.decode(&p.key)) {
-            if !cert.is_empty() && !key.is_empty() {
-                return Ok(Identity { cert, key });
-            }
-        }
+        let mut p = load()?;
+        if let Some(identity) = Identity::saved(&p)? { return Ok(identity); }
         let made = Identity::make()?;
         // TVs knew the old one, if there was one.
         p = Paired { cert: b64.encode(&made.cert), key: b64.encode(&made.key), tvs: BTreeMap::new() };
@@ -524,7 +550,7 @@ impl Pairing {
     pub fn finish(&mut self, name: &str, code: &str) -> Result<(), String> {
         let tv = self.answer(code)?;
         let _f = FILE.lock();
-        let mut p = load();
+        let mut p = load()?;
         p.tvs.insert(name.to_string(), tv);
         save(&p)
     }
@@ -632,7 +658,7 @@ impl Remote {
     pub fn open(name: &str, tv: IpAddr, on: impl FnMut(News) + Send + 'static) -> Result<Remote, Trouble> {
         let known = {
             let _f = FILE.lock();
-            load().tvs.get(name).cloned()
+            load()?.tvs.get(name).cloned()
         };
         let known = known.ok_or(Trouble::NotPaired)?;
         Remote::open_at(SocketAddr::new(tv, PORT), &Identity::kept()?, known, on)
@@ -859,6 +885,46 @@ mod tests {
         assert!(Fields::read(&[0xff; 12]).is_none());
         // A mute, whose number takes two bytes.
         assert_eq!(Msg::default().num(1, Key::Mute.code()).num(2, 3).0, [8, 164, 1, 16, 3]);
+    }
+
+    #[test]
+    fn an_unreadable_or_damaged_pairing_store_is_not_an_empty_identity() {
+        let folder = std::env::temp_dir().join(format!("kagaz-tv-pairing-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("pairing.json");
+        assert!(Identity::saved(&load_at(&file).unwrap()).unwrap().is_none());
+        assert!(
+            load_at(&folder).is_err(),
+            "a read failure must not be a new pairing store"
+        );
+        let broken = b"{ incomplete synthetic JSON";
+        std::fs::write(&file, broken).unwrap();
+        assert!(load_at(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), broken);
+        std::fs::write(&file, b"{}").unwrap();
+        assert!(
+            load_at(&file).is_err(),
+            "an existing empty or unknown schema must not rotate the identity"
+        );
+        let partial = Paired {
+            cert: String::new(),
+            key: String::new(),
+            tvs: BTreeMap::from([("Test display".into(), "synthetic-pin".into())]),
+        };
+        let text = serde_json::to_vec(&partial).unwrap();
+        std::fs::write(&file, &text).unwrap();
+        assert!(
+            Identity::saved(&load_at(&file).unwrap()).is_err(),
+            "existing pairings must not be silently discarded"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), text);
+        assert!(Identity::saved(&Paired {
+            cert: "not base64".into(),
+            key: "not base64".into(),
+            ..Default::default()
+        })
+        .is_err());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
