@@ -10,8 +10,9 @@ use tauri::AppHandle;
 mod here {
     use super::super::tvs;
     use kagaz_core::tv::google_remote::{self, Key, Pairing, Remote, Trouble};
+    use std::collections::HashSet;
     use std::net::IpAddr;
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
     use tauri::{AppHandle, Emitter};
 
     use super::super::attempt::Attempt;
@@ -25,11 +26,15 @@ mod here {
         owner: Option<String>,
         name: Option<String>,
         attempt: Attempt<Connection>,
+        closed: HashSet<String>,
     }
-    static SESSION: Mutex<Sessions> = Mutex::new(Sessions {
-        owner: None,
-        name: None,
-        attempt: Attempt::new(),
+    static SESSION: LazyLock<Mutex<Sessions>> = LazyLock::new(|| {
+        Mutex::new(Sessions {
+            owner: None,
+            name: None,
+            attempt: Attempt::new(),
+            closed: HashSet::new(),
+        })
     });
     const CANCELLED: &str = "This remote was closed or replaced.";
 
@@ -47,6 +52,9 @@ mod here {
             return Err("Invalid remote request".into());
         }
         let mut session = SESSION.lock().map_err(|e| e.to_string())?;
+        if session.closed.contains(owner) {
+            return Err(CANCELLED.into());
+        }
         session.owner = Some(owner.into());
         session.name = Some(name.into());
         Ok(session.attempt.begin())
@@ -150,7 +158,13 @@ mod here {
         with(owner, |r| r.app(app))
     }
     pub fn close(owner: &str) {
+        if owner.is_empty() || owner.len() > 128 {
+            return;
+        }
         if let Ok(mut s) = SESSION.lock() {
+            // Close may reach us before the queued blocking job starts.
+            // Its owner remains cancelled even when another dialog is open.
+            s.closed.insert(owner.into());
             if s.owner.as_deref() == Some(owner) {
                 s.attempt.begin();
                 s.owner = None;
@@ -161,12 +175,37 @@ mod here {
     pub fn forget(name: &str) {
         if let Ok(mut s) = SESSION.lock() {
             if s.name.as_deref() == Some(name) {
+                if let Some(owner) = s.owner.take() {
+                    s.closed.insert(owner);
+                }
                 s.attempt.begin();
                 s.owner = None;
                 s.name = None;
             }
         }
         google_remote::forget(name);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn a_job_queued_before_close_cannot_start_after_it() {
+            let owner = uuid::Uuid::new_v4().to_string();
+            close(&owner);
+            assert!(begin(&owner, "Test display").is_err());
+        }
+        #[test]
+        fn closing_an_older_owner_cannot_cancel_the_next_dialog() {
+            let owner = uuid::Uuid::new_v4().to_string();
+            let older = uuid::Uuid::new_v4().to_string();
+            let turn = begin(&owner, "Test display").unwrap();
+            close(&older);
+            assert!(current(&owner, turn));
+            assert!(begin(&older, "Other display").is_err());
+            assert!(current(&owner, turn));
+            close(&owner);
+        }
     }
 }
 

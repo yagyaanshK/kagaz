@@ -126,8 +126,8 @@ fn take(haul: Haul) -> Result<Connected, String> {
 /// that account's app to scan. "code" when Tuya does not know the code.
 #[tauri::command]
 pub async fn lights_qr_start(user_code: String) -> Result<String, String> {
+    let turn=SIGN_IN.lock().map_err(|e| e.to_string())?.begin();
     blocking(move || {
-        let turn=SIGN_IN.lock().map_err(|e| e.to_string())?.begin();
         let s = QrSignIn::begin(&user_code, &connect::fetch).map_err(|e| match e {
             Refused::Code => "code".to_string(),
             Refused::Other(t) => t,
