@@ -16,6 +16,7 @@ pub use drives::{
 };
 pub(crate) mod play;
 mod sound;
+mod training;
 mod theirs;
 
 use super::keys;
@@ -1802,7 +1803,7 @@ pub fn open(
             RdpsndDvcState::new(Box::new(sound::Sound::new("newer channel", fast, quiet.clone(), numbers.clone())))
                 .with_clock(clock())
                 .with_quality_mode(quality);
-        dynamic = dynamic.with_dynamic_channel(newer.channel()).with_dynamic_channel(newer.lossy_channel());
+        dynamic = dynamic.with_dynamic_channel(training::Dynamic(newer.channel())).with_dynamic_channel(newer.lossy_channel());
     }
     let mut connector =
         ClientConnector::new(config(user.trim(), password, size, scale, newer_picture, with_sound)?, local)
@@ -1848,7 +1849,7 @@ pub fn open(
             Box::new(sound::Silent)
         };
         connector = connector
-            .with_static_channel(Rdpsnd::new(older).with_clock(clock()).with_quality_mode(quality))
+            .with_static_channel(training::Static(Rdpsnd::new(older).with_clock(clock()).with_quality_mode(quality)))
             .with_static_channel(devices);
     }
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).map_err(refusal)?;
