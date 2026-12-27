@@ -57,6 +57,28 @@ order at a time goes out, and only the newest waits.
 Alexa and the brand's app go on working. A change made there shows in Kagaz
 within some seconds while the Lights page is open.
 
+## Schedules
+
+A light's sheet has **Schedules**. Each schedule turns a light — or its whole
+room — on or off and sets a shade (brightness, warm–cool white, or a colour),
+at a trigger, on chosen weekdays:
+
+- **a clock time**, or
+- **sunrise or sunset**, shifted by an offset (e.g. 15 minutes before sunset).
+
+Sunrise and sunset need the home's latitude and longitude, asked for once when
+the first sun schedule is saved and kept in `settings.toml` on this device
+only (the longitude is prefilled from the time zone; no location permission,
+no network lookup). The sun maths is the standard sunrise equation, in
+`lights/schedule.rs`, checked against an almanac in its tests.
+
+Schedules live in `<config>/light-schedules.toml`. The engine is a quiet timer
+in the desktop app that ticks each minute and applies a schedule the moment it
+comes due, once (a per-id record stops a double-fire inside the catch-up
+window). It runs **only while Kagaz is open and on the lights' Wi-Fi** — there
+is no always-on server. A light out of reach when a schedule fires is passed
+over. Away-from-home firing needs the cloud and is not done yet.
+
 ## What has been tried
 
 - Seen on a real network: four Wipro bulbs found, all version 3.5.
@@ -65,6 +87,8 @@ within some seconds while the Lights page is open.
   published library makes.
 - Everything else against stand-ins: a pretend light for each version, a
   pretend Tuya, and the page on the Ubuntu, Windows and Android layouts.
+- Schedule maths (sun times, the day mask, the fire window) is tested; a
+  schedule firing on a real light is not tried yet.
 - **Not yet:** the scan with a real app, a developer project with real
   details, and changing a real light.
 

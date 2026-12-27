@@ -553,10 +553,20 @@ its name and room. **Connect** brings all of an account's lights at once:
 type the user code the lights' own app shows, and scan the code Kagaz shows
 with that app. Kagaz takes the names, rooms and keys, signs out again, and
 from then on talks to the lights on your own Wi-Fi. Your own Tuya developer
-project or a light's own key work as well. The lights stay in their app and
-in Alexa. Not tried yet: the scan with a brand's own app, which may refuse it
-(Smart Life is made to allow it), and controlling a real light. More:
-[docs/lights.md](docs/lights.md).
+project or a light's own key work as well. **Connect** is on the page whether
+or not a light is found, so you can sign in from any network; to switch a
+light you are on its Wi-Fi. The lights stay in their app and in Alexa.
+
+A light's sheet also has **Schedules**: turn it, or its whole room, on or off
+and set its shade at a time of day, or at sunrise or sunset with an offset, on
+the weekdays you choose. Sunrise and sunset come from a place you give once
+(latitude and longitude, kept on this device only; no location permission).
+Schedules run while Kagaz is open on the lights' Wi-Fi — there is no always-on
+server, so away-from-home firing waits for the cloud.
+
+Not tried yet: the scan with a brand's own app, which may refuse it with
+"please use the designated app" (Tuya Smart and Smart Life accept the code),
+and controlling a real light. More: [docs/lights.md](docs/lights.md).
 
 **Private sharing** (Ubuntu 26.04, GNOME 50) shares the screen without the
 apps you choose: present from a laptop while the chat stays on it. One list

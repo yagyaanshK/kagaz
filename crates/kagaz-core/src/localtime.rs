@@ -108,9 +108,36 @@ fn utc_now() -> LocalTime {
     }
 }
 
+/// The local clock's offset from UTC in seconds (local = UTC + offset),
+/// including daylight saving, to the nearest minute. Found by comparing the
+/// platform's local time with UTC, so it needs no extra platform calls;
+/// falls back to 0 where the local-time shim is missing.
+pub fn utc_offset_secs() -> i64 {
+    fn epoch(t: &LocalTime) -> i64 {
+        let m = t.month as i64;
+        let y = if m <= 2 { t.year as i64 - 1 } else { t.year as i64 };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + t.day as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        days * 86_400 + t.hour as i64 * 3_600 + t.minute as i64 * 60 + t.second as i64
+    }
+    let d = epoch(&now()) - epoch(&utc_now());
+    // Round to the nearest minute to shed the odd sampling second.
+    (d + if d >= 0 { 30 } else { -30 }) / 60 * 60
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_is_a_whole_number_of_minutes_within_a_day() {
+        let o = utc_offset_secs();
+        assert_eq!(o % 60, 0);
+        assert!((-14 * 3600..=14 * 3600).contains(&o));
+    }
 
     #[test]
     fn stamp_is_sortable() {

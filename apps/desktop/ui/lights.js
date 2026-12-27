@@ -17,6 +17,8 @@ const KagazLights = (() => {
   let lights = [];
   let connected = new Set(); // ids Kagaz has the key of
   let found = []; // on the network, not listed
+  let schedules = []; // every saved schedule
+  let place = null; // the home's latitude and longitude, once set
   const away = new Map(); // id -> what is wrong ("away", "key", "other") and its words
   let scanning = false;
   let lastScan = 0;
@@ -376,6 +378,8 @@ const KagazLights = (() => {
       else if (away.has(l.id)) row("reload", "Try again", "", () => { away.delete(l.id); read(l); });
       row("tag", "Name", l.name, () => rename(l));
       row("home", "Room", l.room || "None yet", () => chooseRoom(l));
+      const mine = schedulesFor(l);
+      row("clock", "Schedules", mine.length ? mine.length === 1 ? "1 set" : `${mine.length} set` : "At a time, sunrise or sunset", () => openSchedules(l));
       row("bin", "Remove from Kagaz", "", () => forget(l), true);
       dlg.appendChild(list);
       const actions = el("div", "actions");
@@ -417,6 +421,290 @@ const KagazLights = (() => {
       dressSheet();
       sheetPaint = (id) => { if (id === l.id) dressSheet(); };
       dlg.addEventListener("close", () => { sheetPaint = null; held = false; if (redraw) render(); });
+    });
+  }
+
+  // ---------- schedules ----------
+
+  const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  // The schedules that touch this light: its own, and its room's.
+  const schedulesFor = (l) => schedules.filter((s) => (s.target.of === "light" && s.target.name === l.id) || (s.target.of === "room" && !!l.room && s.target.name === l.room));
+
+  function clockText(minute) {
+    const h = Math.floor(minute / 60), m = minute % 60;
+    const h12 = ((h + 11) % 12) + 1;
+    return `${h12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+  }
+  function whenText(when) {
+    if (when.at === "clock") return clockText(when.minute);
+    const base = when.at === "sunrise" ? "Sunrise" : "Sunset";
+    const o = when.offset;
+    if (!o) return `At ${base.toLowerCase()}`;
+    const mins = Math.abs(o), h = Math.floor(mins / 60), m = mins % 60;
+    const span = [h ? `${h} h` : "", m ? `${m} min` : ""].filter(Boolean).join(" ");
+    return `${span} ${o < 0 ? "before" : "after"} ${base.toLowerCase()}`;
+  }
+  function daysText(days) {
+    if (!days || days === 0x7f) return "Every day";
+    if (days === 0b0111110) return "Weekdays";
+    if (days === 0b1000001) return "Weekends";
+    return [...Array(7)].map((_, i) => (days & (1 << i) ? DAYS[i] : null)).filter(Boolean).join(" ");
+  }
+  function sceneText(scene) {
+    if (!scene.on) return "Turn off";
+    const bits = [];
+    if (scene.colour) bits.push(hueName(scene.colour.hue));
+    else if (scene.white != null) bits.push(whiteName(scene.white));
+    if (scene.brightness != null) bits.push(`${scene.brightness}%`);
+    return "Turn on" + (bits.length ? " · " + bits.join(" · ") : "");
+  }
+
+  async function saveSchedule(s) {
+    schedules = await invoke("light_schedule_set", { schedule: s });
+  }
+  async function removeSchedule(id) {
+    schedules = await invoke("light_schedule_remove", { id });
+  }
+
+  // The list of a light's schedules, with a switch, edit and Add.
+  function openSchedules(l) {
+    KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "light-scheds");
+      const title = el("h3", "ask-title", `Schedules · ${l.name}`);
+      const body = el("div", "light-sched-list");
+      const note = el("p", "small muted");
+      const actions = el("div", "actions");
+      dlg.append(title, body, note, actions);
+      function paint() {
+        const mine = schedulesFor(l);
+        body.replaceChildren();
+        if (!mine.length) body.append(el("p", "muted light-sched-empty", "No schedules yet. Add one to turn this light on or off, or change its shade, at a time of day or at sunrise and sunset."));
+        for (const s of mine) {
+          const r = el("div", "light-sched" + (s.on ? "" : " off"));
+          const left = el("button", "light-sched-main");
+          left.type = "button";
+          const ic = s.when.at === "clock" ? "clock" : s.when.at;
+          const words = el("span", "light-sched-words");
+          words.append(el("span", "light-sched-when", whenText(s.when)), el("span", "light-sched-what", `${sceneText(s.scene)} · ${daysText(s.days)}${s.target.of === "room" ? " · whole room" : ""}`));
+          left.append(icon(ic), words);
+          left.addEventListener("click", () => { finish(null); editSchedule(l, s); });
+          const on = toggle(s.on, "On or off", async (v) => { try { await saveSchedule({ ...s, on: v }); } catch (e) { note.textContent = String(e); } paint(); });
+          r.append(left, on);
+          body.appendChild(r);
+        }
+        note.textContent = place ? "" : "Set where you are (in Add) for sunrise and sunset. Schedules run while Kagaz is open on your lights' Wi-Fi.";
+      }
+      const add = el("button", "accent", "Add a schedule");
+      add.type = "button";
+      add.addEventListener("click", () => { finish(null); editSchedule(l, null); });
+      const close = el("button", "", "Close");
+      close.type = "button";
+      close.addEventListener("click", () => finish(null));
+      actions.append(close, add);
+      paint();
+    });
+  }
+
+  // Add or change one schedule.
+  function editSchedule(l, existing) {
+    KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "light-sched-edit");
+      const s = existing
+        ? JSON.parse(JSON.stringify(existing))
+        : { id: "", name: "", target: { of: "light", name: l.id }, when: { at: "clock", minute: 7 * 60 }, days: 0x7f, scene: { on: true, brightness: 80, white: 35, colour: null }, on: true };
+      // Remember both triggers so switching tabs keeps what was typed.
+      let sunOffset = s.when.at === "clock" ? 0 : s.when.offset;
+      let clockMin = s.when.at === "clock" ? s.when.minute : 7 * 60;
+      let sunKind = s.when.at === "clock" ? "sunset" : s.when.at;
+
+      const title = el("h3", "ask-title", existing ? "Change schedule" : "Add a schedule");
+      const body = el("div", "light-edit-body");
+      const note = el("p", "small cap-warn");
+      note.hidden = true;
+      const actions = el("div", "actions");
+      dlg.append(title, body, note, actions);
+
+      const field = (name, ...parts) => {
+        const d = el("div", "light-edit-field");
+        d.append(el("span", "light-label", name), ...parts);
+        return d;
+      };
+
+      // --- when ---
+      const whenTabs = el("div", "light-seg");
+      whenTabs.setAttribute("role", "group");
+      const whenBtns = {};
+      for (const [k, name] of [["clock", "Time"], ["sunrise", "Sunrise"], ["sunset", "Sunset"]]) {
+        const b = el("button", "light-seg-btn", name);
+        b.type = "button";
+        b.addEventListener("click", () => { s.when.at = k; dress(); });
+        whenBtns[k] = b;
+        whenTabs.appendChild(b);
+      }
+      const time = el("input", "light-time");
+      time.type = "time";
+      time.addEventListener("change", () => { const [h, m] = time.value.split(":").map(Number); clockMin = h * 60 + m; });
+      const offWrap = el("div", "light-offset");
+      const offMinus = el("button", "light-step", "−"); offMinus.type = "button";
+      const offPlus = el("button", "light-step", "+"); offPlus.type = "button";
+      const offText = el("span", "light-offset-text");
+      offMinus.addEventListener("click", () => { sunOffset = Math.max(-120, sunOffset - 15); dress(); });
+      offPlus.addEventListener("click", () => { sunOffset = Math.min(120, sunOffset + 15); dress(); });
+      offWrap.append(offMinus, offText, offPlus);
+      body.append(field("When", whenTabs, time, offWrap));
+
+      // --- days ---
+      const dayRow = el("div", "light-days");
+      const dayBtns = DAYS.map((d, i) => {
+        const b = el("button", "light-day", d[0]);
+        b.type = "button";
+        b.setAttribute("aria-label", d);
+        b.addEventListener("click", () => { s.days ^= 1 << i; if (!(s.days & 0x7f)) s.days = 1 << i; dress(); });
+        dayRow.appendChild(b);
+        return b;
+      });
+      body.append(field("On these days", dayRow));
+
+      // --- action ---
+      const onOff = el("div", "light-seg");
+      const onBtn = el("button", "light-seg-btn", "Turn on"); onBtn.type = "button";
+      const offBtn = el("button", "light-seg-btn", "Turn off"); offBtn.type = "button";
+      onBtn.addEventListener("click", () => { s.scene.on = true; dress(); });
+      offBtn.addEventListener("click", () => { s.scene.on = false; dress(); });
+      onOff.append(onBtn, offBtn);
+      body.append(field("Do", onOff));
+
+      const sceneBox = el("div", "light-edit-scene");
+      // brightness
+      const bright = slider("light-bright", "Brightness", 1, 100, (v) => { s.scene.brightness = v; bright.style.setProperty("--glow", sceneGlow()); });
+      const brightBox = el("div", "light-block"); brightBox.append(el("span", "light-label", "Brightness"), bright);
+      // white or colour
+      const seg = el("div", "light-seg");
+      const whiteTab = el("button", "light-seg-btn", "White"); whiteTab.type = "button";
+      const colourTab = el("button", "light-seg-btn", "Colour"); colourTab.type = "button";
+      whiteTab.addEventListener("click", () => { s.scene.colour = null; if (s.scene.white == null) s.scene.white = 35; dress(); });
+      colourTab.addEventListener("click", () => { if (!s.scene.colour) s.scene.colour = { hue: 40, strength: 100 }; s.scene.white = null; dress(); });
+      seg.append(whiteTab, colourTab);
+      const whites = el("div", "light-picks");
+      for (const [v, name] of WHITES) {
+        const p = el("button", "light-pick-white"); p.type = "button";
+        const dot = el("span", "light-dot"); dot.style.background = white(v);
+        p.append(dot, el("span", "", name));
+        p.addEventListener("click", () => { s.scene.white = v; s.scene.colour = null; dress(); });
+        p._v = v;
+        whites.appendChild(p);
+      }
+      const swatches = el("div", "light-picks light-swatches");
+      for (const [hue, strength] of COLOURS) {
+        const p = el("button", "light-swatch"); p.type = "button";
+        p.title = hueName(hue); p.setAttribute("aria-label", hueName(hue));
+        p.style.backgroundColor = colour({ hue, strength });
+        p.addEventListener("click", () => { s.scene.colour = { hue, strength }; s.scene.white = null; dress(); });
+        p._c = { hue, strength };
+        swatches.appendChild(p);
+      }
+      sceneBox.append(brightBox, seg, whites, swatches);
+      body.appendChild(sceneBox);
+
+      // --- whole room ---
+      let roomWrap = null;
+      if (l.room) {
+        const toRoom = toggle(s.target.of === "room", "Whole room", (v) => { s.target = v ? { of: "room", name: l.room } : { of: "light", name: l.id }; });
+        roomWrap = field(`Apply to the whole ${l.room}`, toRoom);
+        roomWrap.classList.add("light-edit-room");
+        body.appendChild(roomWrap);
+      }
+
+      const sceneGlow = () => (s.scene.colour ? colour(s.scene.colour) : white(s.scene.white ?? 35));
+      function dress() {
+        for (const [k, b] of Object.entries(whenBtns)) b.setAttribute("aria-pressed", String(s.when.at === k));
+        time.hidden = s.when.at !== "clock";
+        offWrap.hidden = s.when.at === "clock";
+        if (s.when.at === "clock") time.value = `${String(Math.floor(clockMin / 60)).padStart(2, "0")}:${String(clockMin % 60).padStart(2, "0")}`;
+        else { sunKind = s.when.at; offText.textContent = whenText({ at: s.when.at, offset: sunOffset }); }
+        dayBtns.forEach((b, i) => b.setAttribute("aria-pressed", String(!!(s.days & (1 << i)))));
+        onBtn.setAttribute("aria-pressed", String(s.scene.on));
+        offBtn.setAttribute("aria-pressed", String(!s.scene.on));
+        sceneBox.hidden = !s.scene.on;
+        const isColour = !!s.scene.colour;
+        whiteTab.setAttribute("aria-pressed", String(!isColour));
+        colourTab.setAttribute("aria-pressed", String(isColour));
+        whites.hidden = isColour;
+        swatches.hidden = !isColour;
+        setSlider(bright, s.scene.brightness ?? 80);
+        bright.style.setProperty("--glow", sceneGlow());
+        for (const p of whites.children) p.setAttribute("aria-pressed", String(!isColour && s.scene.white != null && Math.abs(s.scene.white - p._v) <= 2));
+        for (const p of swatches.children) p.setAttribute("aria-pressed", String(isColour && Math.abs(s.scene.colour.hue - p._c.hue) <= 2 && Math.abs(s.scene.colour.strength - p._c.strength) <= 2));
+      }
+      dress();
+
+      const save = el("button", "accent", "Save");
+      save.type = "button";
+      save.addEventListener("click", async () => {
+        s.when = s.when.at === "clock" ? { at: "clock", minute: clockMin } : { at: sunKind, offset: sunOffset };
+        if (s.scene.on && s.scene.brightness == null) s.scene.brightness = 80;
+        save.disabled = true;
+        note.hidden = true;
+        try {
+          // A sunrise or sunset schedule needs the home's place first.
+          if (s.when.at !== "clock" && !place && !(await askPlace())) { save.disabled = false; return; }
+          await saveSchedule(s);
+          finish(null);
+          if (sheetPaint) sheetPaint(l.id);
+        } catch (e) {
+          save.disabled = false;
+          note.textContent = String(e);
+          note.hidden = false;
+        }
+      });
+      const buttons = [el("button", "", "Cancel")];
+      buttons[0].type = "button";
+      buttons[0].addEventListener("click", () => finish(null));
+      if (existing) {
+        const del = el("button", "danger-text", "Delete");
+        del.type = "button";
+        del.addEventListener("click", async () => { try { await removeSchedule(existing.id); finish(null); } catch (e) { note.textContent = String(e); note.hidden = false; } });
+        buttons.unshift(del);
+      }
+      actions.append(...buttons, save);
+      actions.querySelector(".danger-text")?.style.setProperty("margin-right", "auto");
+    });
+  }
+
+  // Ask for the home's latitude and longitude, for sunrise and sunset.
+  // Resolves true once a place is saved. The longitude is prefilled from the
+  // time zone (no network, no location permission).
+  function askPlace() {
+    return new Promise((resolve) => {
+      KagazAsk.ask((dlg, finish) => {
+        dlg.classList.add("light-place");
+        const title = el("h3", "ask-title", "Where are you?");
+        const p = el("p", "small muted", "Sunrise and sunset depend on where you are. Type your latitude and longitude — search your city's name with “lat long” to find them. Kagaz keeps these only on this device.");
+        const lat = Object.assign(el("input"), { type: "number", step: "0.0001", placeholder: "Latitude, e.g. 28.6" });
+        const lon = Object.assign(el("input"), { type: "number", step: "0.0001", placeholder: "Longitude, e.g. 77.2" });
+        if (place) { lat.value = place.lat; lon.value = place.lon; }
+        else lon.value = (-new Date().getTimezoneOffset() / 4).toFixed(1); // rough east longitude from the time zone
+        const note = el("p", "small cap-warn"); note.hidden = true;
+        const form = el("form", "light-place-form");
+        form.append(el("label", "light-field", "Latitude"), lat, el("label", "light-field", "Longitude"), lon);
+        const save = el("button", "accent", "Save"); save.type = "submit";
+        const cancel = el("button", "", "Cancel"); cancel.type = "button";
+        cancel.addEventListener("click", () => { finish(null); resolve(false); });
+        const actions = el("div", "actions"); actions.append(cancel, save);
+        form.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const la = parseFloat(lat.value), lo = parseFloat(lon.value);
+          if (!Number.isFinite(la) || !Number.isFinite(lo)) { note.textContent = "Type both numbers."; note.hidden = false; return; }
+          try {
+            await invoke("lights_location_set", { lat: la, lon: lo });
+            place = { lat: la, lon: lo };
+            finish(null);
+            resolve(true);
+          } catch (e) { note.textContent = String(e); note.hidden = false; }
+        });
+        dlg.append(title, p, form, note, actions);
+        setTimeout(() => lat.focus(), 0);
+      });
     });
   }
 
@@ -716,16 +1004,28 @@ const KagazLights = (() => {
   }
   document.addEventListener("visibilitychange", () => { if (visible()) refresh(); });
 
+  async function loadSchedules() {
+    try {
+      [schedules, place] = await Promise.all([invoke("light_schedules"), invoke("lights_location")]);
+    } catch (_) {}
+  }
+
   async function show() {
     try {
       take(await invoke("lights_saved"));
     } catch (e) {
       $("lights-note").dataset.trouble = String(e);
     }
+    await loadSchedules();
     render();
     refresh();
     if (Date.now() - lastScan > 2 * 60 * 1000) rescan();
   }
+
+  // When a schedule fires, the engine tells the page: freshen the lights.
+  try {
+    window.__TAURI__.event.listen("lights-schedule-ran", () => { if (visible()) refresh(); });
+  } catch (_) {}
 
   $("lights-rescan").addEventListener("click", rescan);
   $("lights-connect").querySelector("button").addEventListener("click", () => connect());

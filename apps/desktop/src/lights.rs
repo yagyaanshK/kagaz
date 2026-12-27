@@ -8,13 +8,15 @@
 use super::blocking;
 use super::attempt::Attempt;
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
+use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
 use kagaz_core::lights::store::{Keys, StoreError};
 use kagaz_core::lights::wire::Trouble;
 use kagaz_core::lights::{self, Command, Found, Lights, State, Talk};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
 
 /// Every change to the list or the keys is load, change, save in one go.
 static LIST: Mutex<()> = Mutex::new(());
@@ -329,6 +331,178 @@ pub fn light_room_remove(name: String) -> Result<View, String> {
         l.room_remove(&name);
         Ok(())
     })
+}
+
+// ---------- schedules ----------
+
+/// The fire second each schedule last ran, so a schedule runs once even
+/// though the engine ticks more than once inside its window.
+static FIRED: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+
+/// The home's latitude and longitude, for sunrise and sunset, if set.
+fn location() -> Option<(f64, f64)> {
+    let lat = kagaz_core::paths::setting("lights_lat")?.parse().ok()?;
+    let lon = kagaz_core::paths::setting("lights_lon")?.parse().ok()?;
+    Some((lat, lon))
+}
+
+#[derive(Serialize)]
+pub struct Place {
+    lat: f64,
+    lon: f64,
+}
+
+#[tauri::command]
+pub fn lights_location() -> Option<Place> {
+    location().map(|(lat, lon)| Place { lat, lon })
+}
+
+#[tauri::command]
+pub fn lights_location_set(lat: f64, lon: f64) -> Result<(), String> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("that is not a place on Earth".into());
+    }
+    let put = |k: &str, v: f64| kagaz_core::paths::set_setting(k, Some(&format!("{v:.5}"))).map_err(|e| e.to_string());
+    put("lights_lat", lat)?;
+    put("lights_lon", lon)
+}
+
+#[tauri::command]
+pub fn light_schedules() -> Result<Vec<Schedule>, String> {
+    Ok(Schedules::load(&Schedules::default_path()).map_err(|e| e.to_string())?.list)
+}
+
+/// Keeps a schedule tidy and within range before it is saved.
+fn tidy(mut s: Schedule) -> Result<Schedule, String> {
+    if s.id.trim().is_empty() {
+        s.id = uuid::Uuid::new_v4().to_string();
+    }
+    s.name = s.name.trim().into();
+    s.days &= 0x7f;
+    if let When::Clock { minute } = &mut s.when {
+        if *minute >= 1440 {
+            return Err("that is not a time of day".into());
+        }
+    }
+    if let Some(b) = &mut s.scene.brightness {
+        *b = (*b).clamp(1, 100);
+    }
+    if let Some(w) = &mut s.scene.white {
+        *w = (*w).min(100);
+    }
+    if let Some(c) = &mut s.scene.colour {
+        c.hue %= 360;
+        c.strength = c.strength.min(100);
+    }
+    // A sun schedule needs the home's place.
+    if !matches!(s.when, When::Clock { .. }) && location().is_none() {
+        return Err("set where you are first, so Kagaz knows your sunrise and sunset".into());
+    }
+    Ok(s)
+}
+
+#[tauri::command]
+pub fn light_schedule_set(schedule: Schedule) -> Result<Vec<Schedule>, String> {
+    let s = tidy(schedule)?;
+    let _list = LIST.lock().map_err(|e| e.to_string())?;
+    let path = Schedules::default_path();
+    let mut all = Schedules::load(&path).map_err(|e| e.to_string())?;
+    all.put(s);
+    all.save(&path).map_err(|e| e.to_string())?;
+    Ok(all.list)
+}
+
+#[tauri::command]
+pub fn light_schedule_remove(id: String) -> Result<Vec<Schedule>, String> {
+    let _list = LIST.lock().map_err(|e| e.to_string())?;
+    let path = Schedules::default_path();
+    let mut all = Schedules::load(&path).map_err(|e| e.to_string())?;
+    all.remove(&id);
+    all.save(&path).map_err(|e| e.to_string())?;
+    Ok(all.list)
+}
+
+/// The light ids a schedule acts on, by its target.
+fn targets(list: &Lights, target: &Target) -> Vec<String> {
+    match target {
+        Target::Light(id) => list.find(id).map(|l| l.id.clone()).into_iter().collect(),
+        Target::Room(room) => list.lights.iter().filter(|l| &l.room == room).map(|l| l.id.clone()).collect(),
+    }
+}
+
+/// Puts a schedule's scene on its lights, one order at a time; a light out
+/// of reach is passed over. Returns how many lights took it.
+fn apply(schedule: &Schedule) -> usize {
+    let list = match Lights::load(&Lights::default_path()) {
+        Ok(l) => l,
+        Err(_) => return 0,
+    };
+    let commands = schedule.scene.commands();
+    let mut done = 0;
+    for id in targets(&list, &schedule.target) {
+        let mut good = true;
+        let mut last = None;
+        for c in &commands {
+            match tell(&id, c) {
+                Ok(s) => last = Some(s),
+                Err(_) => {
+                    good = false;
+                    break;
+                }
+            }
+        }
+        if good {
+            done += 1;
+            if let Some(s) = last {
+                let _list = LIST.lock();
+                let _ = Lights::update(&Lights::default_path(), |l| {
+                    l.note_state(&id, &s);
+                    Ok(())
+                });
+            }
+        }
+    }
+    done
+}
+
+/// One pass: the schedules due now are applied. The engine calls this on a
+/// timer; nothing is sent unless a schedule the person set has come due.
+fn run_due(app: &AppHandle) {
+    let all = Schedules::load(&Schedules::default_path()).unwrap_or_default();
+    if all.list.is_empty() {
+        return;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let offset = kagaz_core::localtime::utc_offset_secs();
+    // Without a place, sunrise and sunset cannot be found, so only clock
+    // schedules are considered.
+    let place = location();
+    let list: Vec<Schedule> = match place {
+        Some(_) => all.list,
+        None => all.list.into_iter().filter(|s| matches!(s.when, When::Clock { .. })).collect(),
+    };
+    let (lat, lon) = place.unwrap_or((0.0, 0.0));
+    let due = {
+        let mut fired = FIRED.lock().unwrap_or_else(|e| e.into_inner());
+        schedule::due(&list, now, offset, lat, lon, fired.get_or_insert_with(HashMap::new))
+    };
+    if due.is_empty() {
+        return;
+    }
+    for d in &due {
+        apply(&d.schedule);
+    }
+    // The page refreshes its lights and "last run" from this.
+    let _ = app.emit("lights-schedule-ran", due.len());
+}
+
+/// Starts the schedule engine: a quiet timer that fires due schedules while
+/// Kagaz is open. It does nothing until the person has set a schedule.
+pub fn start_schedules(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        run_due(&app);
+        std::thread::sleep(Duration::from_secs(60));
+    });
 }
 
 #[cfg(test)]

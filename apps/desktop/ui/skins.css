@@ -1395,3 +1395,35 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-more:hover { background: var(--tile-bg); }
 .light-more.hidden { display: none; }
 .rc-empty .accent { margin-top: 14px; }
+
+/* Schedules: the list and the editor. */
+.light-sched-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
+.light-sched-empty { margin: 8px 0; line-height: 1.45; }
+.light-sched { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--r-card); background: var(--tile-bg); border: 1px solid var(--tile-line, transparent); }
+.light-sched.off { opacity: 0.55; }
+.light-sched-main { flex: 1 1 auto; display: flex; align-items: center; gap: 12px; min-width: 0; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; color: inherit; font: inherit; }
+.light-sched-main .ic svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.light-sched-words { display: flex; flex-direction: column; min-width: 0; }
+.light-sched-when { font-weight: 600; }
+.light-sched-what { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.light-edit-body { display: flex; flex-direction: column; gap: 16px; margin: 6px 0 2px; }
+.light-edit-field { display: flex; flex-direction: column; gap: 8px; }
+.light-seg { display: flex; gap: 4px; padding: 3px; background: var(--tile-bg); border-radius: var(--r-pill, 999px); }
+.light-seg-btn { flex: 1 1 0; padding: 7px 10px; font: inherit; font-size: 14px; font-weight: 500; border: 0; border-radius: var(--r-pill, 999px); background: none; color: var(--muted); cursor: pointer; }
+.light-seg-btn[aria-pressed="true"] { background: var(--accent); color: var(--on-accent, #06210f); }
+.light-time { align-self: flex-start; font: inherit; font-size: 18px; padding: 8px 12px; }
+.light-offset { display: flex; align-items: center; gap: 12px; }
+.light-step { width: 40px; height: 40px; font-size: 22px; line-height: 1; border: 1px solid var(--tile-line, var(--line, #2a2a2a)); border-radius: 50%; background: var(--tile-bg); color: inherit; cursor: pointer; }
+.light-offset-text { flex: 1 1 auto; text-align: center; font-weight: 500; }
+.light-days { display: flex; gap: 6px; }
+.light-day { flex: 1 1 0; height: 38px; font: inherit; font-weight: 600; border: 1px solid var(--tile-line, var(--line, #2a2a2a)); border-radius: var(--r-icon, 10px); background: var(--tile-bg); color: var(--muted); cursor: pointer; }
+.light-day[aria-pressed="true"] { background: var(--accent); color: var(--on-accent, #06210f); border-color: transparent; }
+.light-edit-scene { display: flex; flex-direction: column; gap: 14px; }
+.light-edit-room .tv-switch { align-self: flex-start; }
+.light-place-form { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.light-place-form input { font: inherit; padding: 8px 12px; }
+
+/* hidden must win over the flex displays above (the attribute loses to a
+   class's display otherwise). */
+.light-sched-edit [hidden], .light-scheds [hidden] { display: none !important; }

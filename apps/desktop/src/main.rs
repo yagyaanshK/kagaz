@@ -2057,6 +2057,9 @@ pub fn run() {
             }
             // Fans: one kept connection per fan while it is in use.
             fans::start_links();
+            // Fire light schedules while Kagaz is open (nothing until one is set).
+            #[cfg(not(mobile))]
+            lights::start_schedules(app.handle().clone());
             // Listen for the doorbell from the start: that is what it is for.
             let port = kagaz_core::intercom::stations::Stations::load().listen_port;
             doorbell::start(app.handle(), port);
@@ -2197,6 +2200,11 @@ pub fn run() {
             lights::light_forget,
             lights::light_room_rename,
             lights::light_room_remove,
+            lights::light_schedules,
+            lights::light_schedule_set,
+            lights::light_schedule_remove,
+            lights::lights_location,
+            lights::lights_location_set,
             fans::fans_saved,
             fans::fans_scan,
             fans::fans_bluetooth_ready,

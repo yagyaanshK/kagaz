@@ -7,6 +7,7 @@
 
 pub mod connect;
 pub mod store;
+pub mod schedule;
 pub mod wire;
 
 use serde::{Deserialize, Serialize};
