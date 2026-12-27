@@ -323,6 +323,8 @@ const KagazTvs = (() => {
   // Enter and Backspace work it too.
   function remote(t) {
     let away = false;
+    const owner = globalThis.crypto?.randomUUID?.() || `remote-${Date.now()}-${Math.random()}`;
+    const request = (command, args = {}) => invoke(command, { ...args, owner });
     const ask = KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet", "tv-remote");
       const head = el("div", "tv-remote-head");
@@ -348,7 +350,7 @@ const KagazTvs = (() => {
       };
       let live = false;
       const send = (what, args) => {
-        if (live) invoke(what, args).catch(bad);
+        if (live) request(what, args).catch(bad);
       };
       const press = (key) => send("tv_remote_press", { key });
 
@@ -446,21 +448,21 @@ const KagazTvs = (() => {
       // Asked for by a button: only then does the TV show anything.
       const pairing = () => {
         live = false;
-        calm("Not paired yet");
-        const why = el("p", "", "Pair once, and this " + DEVICE + " is a remote for the TV. The TV will show a code to type here.");
+        calm("Pair or reconnect");
+        const why = el("p", "", "Pair once, and this " + DEVICE + " is a remote for the TV. The TV will show a code to type here. If it worked before, try connecting again first.");
         const show = button("accent", "Show the code on the TV", async () => {
           show.disabled = true;
           calm("Asking the TV…");
           try {
-            await invoke("tv_remote_pair", { name: t.name });
-            if (away) return invoke("tv_remote_close").catch(() => {});
+            await request("tv_remote_pair", { name: t.name });
+            if (away) return request("tv_remote_close").catch(() => {});
             typing();
           } catch (e) {
             bad(e);
             show.disabled = false;
           }
         });
-        body.replaceChildren(why, show);
+        body.replaceChildren(why, show, button("", "Try connecting again", connect));
         show.focus();
       };
       const typing = () => {
@@ -484,8 +486,8 @@ const KagazTvs = (() => {
           go.disabled = true;
           calm("Pairing…");
           try {
-            await invoke("tv_remote_code", { code: input.value.trim() });
-            await connect();
+            await request("tv_remote_code", { code: input.value.trim() });
+            if (!away) await connect();
           } catch (err) {
             bad(err);
             go.disabled = false;
@@ -496,19 +498,20 @@ const KagazTvs = (() => {
         input.focus();
       };
       const connect = async () => {
+        if (away) return;
         live = false;
         calm("Connecting…");
         try {
-          const paired = await invoke("tv_remote_open", { name: t.name });
+          const paired = await request("tv_remote_open", { name: t.name });
           // Put away while it was connecting.
-          if (away) return invoke("tv_remote_close").catch(() => {});
+          if (away) return request("tv_remote_close").catch(() => {});
           paired ? controls() : pairing();
         } catch (e) {
           bad(e);
           body.replaceChildren(button("accent", "Try again", connect));
         }
       };
-      remoteNews = (n) => {
+      remoteNews = { owner, receive: (n) => {
         if (n.kind === "on" && live) calm(n.on ? "On" : "Asleep: press the power button to turn it on");
         if (n.kind === "app") body.querySelectorAll(".tv-apps button").forEach((b) => b.classList.toggle("now", b.dataset.app === n.app));
         if (n.kind === "volume") hearVolumes();
@@ -518,17 +521,19 @@ const KagazTvs = (() => {
           bad(n.why);
           body.replaceChildren(button("accent", "Connect again", connect));
         }
-      };
+      }};
       connect();
     });
     ask.then(() => {
       away = true;
-      remoteNews = null;
-      invoke("tv_remote_close").catch(() => {});
+      if (remoteNews?.owner === owner) remoteNews = null;
+      request("tv_remote_close").catch(() => {});
     });
     return ask;
   }
-  listen("tv-remote", (e) => remoteNews && remoteNews(e.payload.news));
+  listen("tv-remote", (e) => {
+    if (remoteNews && remoteNews.owner === e.payload.owner) remoteNews.receive(e.payload.news);
+  });
 
   async function rename(t) {
     const nickname = await KagazAsk.name("Nickname for this TV", shown(t), "Save", `Leave it empty to use the TV's own name, ${t.name}.`);

@@ -14,79 +14,158 @@ mod here {
     use std::sync::Mutex;
     use tauri::{AppHandle, Emitter};
 
-    /// The remote that is open, with its TV's name.
-    static OPEN: Mutex<Option<(String, Remote)>> = Mutex::new(None);
-    /// The TV that shows its code now.
-    static PAIRING: Mutex<Option<(String, Pairing)>> = Mutex::new(None);
+    use super::super::attempt::Attempt;
 
-    fn address(name: &str) -> Result<IpAddr, String> {
-        let at = tvs::tvs_saved().into_iter().find(|s| s.name == name).and_then(|s| s.address);
-        at.and_then(|a| a.parse().ok()).ok_or_else(|| "this TV has not been found on the network yet".into())
+    enum Connection {
+        Remote(Remote),
+        Pairing(Pairing),
     }
 
-    /// Connects; false when the TV has to be paired first.
-    pub fn open(app: AppHandle, name: String) -> Result<bool, String> {
-        close();
+    struct Sessions {
+        owner: Option<String>,
+        name: Option<String>,
+        attempt: Attempt<Connection>,
+    }
+    static SESSION: Mutex<Sessions> = Mutex::new(Sessions {
+        owner: None,
+        name: None,
+        attempt: Attempt::new(),
+    });
+    const CANCELLED: &str = "This remote was closed or replaced.";
+
+    fn address(name: &str) -> Result<IpAddr, String> {
+        let at = tvs::tvs_saved()
+            .into_iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.address);
+        at.and_then(|a| a.parse().ok())
+            .ok_or_else(|| "this TV has not been found on the network yet".into())
+    }
+
+    fn begin(owner: &str, name: &str) -> Result<u64, String> {
+        if owner.is_empty() || owner.len() > 128 {
+            return Err("Invalid remote request".into());
+        }
+        let mut session = SESSION.lock().map_err(|e| e.to_string())?;
+        session.owner = Some(owner.into());
+        session.name = Some(name.into());
+        Ok(session.attempt.begin())
+    }
+
+    fn current(owner: &str, turn: u64) -> bool {
+        SESSION
+            .lock()
+            .is_ok_and(|s| s.owner.as_deref() == Some(owner) && s.attempt.current(turn))
+    }
+
+    fn install(owner: &str, turn: u64, value: Connection) -> Result<(), String> {
+        let mut s = SESSION.lock().map_err(|e| e.to_string())?;
+        if s.owner.as_deref() != Some(owner) || !s.attempt.install(turn, value) {
+            return Err(CANCELLED.into());
+        }
+        Ok(())
+    }
+
+    /// Each dialog owns its own attempts and events. Closing an older
+    /// dialog must not close the TV subsequently opened by another one.
+    pub fn open(app: AppHandle, name: String, owner: String) -> Result<bool, String> {
+        let turn = begin(&owner, &name)?;
         let tv = name.clone();
+        let listener = owner.clone();
         let news = move |n| {
-            let _ = app.emit("tv-remote", serde_json::json!({ "tv": tv, "news": n }));
+            if current(&listener, turn) {
+                let _ = app.emit("tv-remote", serde_json::json!({"owner":listener,"tv":tv,"news":n}));
+            }
         };
         match Remote::open(&name, address(&name)?, news) {
-            Ok(r) => {
-                *OPEN.lock().map_err(|e| e.to_string())? = Some((name, r));
+            Ok(remote) => {
+                install(&owner, turn, Connection::Remote(remote))?;
                 Ok(true)
             }
             Err(Trouble::NotPaired) => {
-                google_remote::forget(&name);
+                let s = SESSION.lock().map_err(|e| e.to_string())?;
+                if s.owner.as_deref() != Some(&owner) || !s.attempt.current(turn) {
+                    return Err(CANCELLED.into());
+                }
+                // The protocol can signal rejection by closing before
+                // its first message, which also happens on a transient
+                // disconnect. Keep the saved pin until a new pairing or
+                // an explicit removal; a retry may use it successfully.
                 Ok(false)
             }
             Err(e) => Err(e.to_string()),
         }
     }
 
-    pub fn pair(name: String) -> Result<(), String> {
-        close();
-        let p = Pairing::begin(address(&name)?)?;
-        *PAIRING.lock().map_err(|e| e.to_string())? = Some((name, p));
-        Ok(())
+    pub fn pair(name: String, owner: String) -> Result<(), String> {
+        let turn = begin(&owner, &name)?;
+        let pairing = Pairing::begin(address(&name)?)?;
+        install(&owner, turn, Connection::Pairing(pairing))
     }
 
-    pub fn code(code: String) -> Result<(), String> {
-        let mut at = PAIRING.lock().map_err(|e| e.to_string())?;
-        let (name, p) = at.as_mut().ok_or("The TV shows no code now. Ask for a new one.")?;
-        p.finish(name, &code)?;
-        *at = None;
-        Ok(())
+    pub fn code(code: String, owner: String) -> Result<(), String> {
+        let (name, turn, mut pairing) = {
+            let mut s = SESSION.lock().map_err(|e| e.to_string())?;
+            if s.owner.as_deref() != Some(&owner) {
+                return Err(CANCELLED.into());
+            }
+            if !matches!(s.attempt.get(), Some(Connection::Pairing(_))) {
+                return Err("The TV shows no code now. Ask for a new one.".into());
+            }
+            let (turn, Connection::Pairing(pairing)) = s.attempt.take().unwrap() else {
+                unreachable!()
+            };
+            (s.name.clone().unwrap_or_default(), turn, pairing)
+        };
+        // The TV can take seconds to answer. Close and a new remote must
+        // stay usable while it does; no network waits under SESSION.
+        let result = pairing.finish(&name, &code);
+        if !current(&owner, turn) {
+            return Err(CANCELLED.into());
+        }
+        if result.is_err() {
+            install(&owner, turn, Connection::Pairing(pairing))?;
+        }
+        result
     }
 
-    fn with(f: impl FnOnce(&Remote) -> Result<(), String>) -> Result<(), String> {
-        let open = OPEN.lock().map_err(|e| e.to_string())?;
-        f(&open.as_ref().ok_or("the remote is not connected")?.1)
+    fn with(owner: &str, f: impl FnOnce(&Remote) -> Result<(), String>) -> Result<(), String> {
+        let s = SESSION.lock().map_err(|e| e.to_string())?;
+        if s.owner.as_deref() != Some(owner) {
+            return Err(CANCELLED.into());
+        }
+        match s.attempt.get() {
+            Some(Connection::Remote(remote)) => f(remote),
+            _ => Err("the remote is not connected".into()),
+        }
     }
-
-    pub fn press(key: &str) -> Result<(), String> {
+    pub fn press(key: &str, owner: &str) -> Result<(), String> {
         let key = Key::named(key).ok_or("no such button")?;
-        with(|r| r.press(key))
+        with(owner, |r| r.press(key))
     }
-
-    pub fn text(text: &str) -> Result<(), String> {
-        with(|r| r.text(text))
+    pub fn text(text: &str, owner: &str) -> Result<(), String> {
+        with(owner, |r| r.text(text))
     }
-
-    pub fn app(app: &str) -> Result<(), String> {
-        with(|r| r.app(app))
+    pub fn app(app: &str, owner: &str) -> Result<(), String> {
+        with(owner, |r| r.app(app))
     }
-
-    pub fn close() {
-        if let Ok(mut o) = OPEN.lock() {
-            *o = None;
-        }
-        if let Ok(mut p) = PAIRING.lock() {
-            *p = None;
+    pub fn close(owner: &str) {
+        if let Ok(mut s) = SESSION.lock() {
+            if s.owner.as_deref() == Some(owner) {
+                s.attempt.begin();
+                s.owner = None;
+                s.name = None;
+            }
         }
     }
-
     pub fn forget(name: &str) {
+        if let Ok(mut s) = SESSION.lock() {
+            if s.name.as_deref() == Some(name) {
+                s.attempt.begin();
+                s.owner = None;
+                s.name = None;
+            }
+        }
         google_remote::forget(name);
     }
 }
@@ -95,68 +174,68 @@ mod here {
 mod here {
     use tauri::AppHandle;
     const NOT_HERE: &str = "the TV's remote does not work on an iPhone yet";
-    pub fn open(_: AppHandle, _: String) -> Result<bool, String> {
+    pub fn open(_: AppHandle, _: String, _: String) -> Result<bool, String> {
         Err(NOT_HERE.into())
     }
-    pub fn pair(_: String) -> Result<(), String> {
+    pub fn pair(_: String, _: String) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
-    pub fn code(_: String) -> Result<(), String> {
+    pub fn code(_: String, _: String) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
-    pub fn press(_: &str) -> Result<(), String> {
+    pub fn press(_: &str, _: &str) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
-    pub fn text(_: &str) -> Result<(), String> {
+    pub fn text(_: &str, _: &str) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
-    pub fn app(_: &str) -> Result<(), String> {
+    pub fn app(_: &str, _: &str) -> Result<(), String> {
         Err(NOT_HERE.into())
     }
-    pub fn close() {}
+    pub fn close(_: &str) {}
     pub fn forget(_: &str) {}
 }
 
 /// Opens the remote of the TV called `name`; false when it has to be
 /// paired first.
 #[tauri::command]
-pub async fn tv_remote_open(app: AppHandle, name: String) -> Result<bool, String> {
-    blocking(move || here::open(app, name)).await
+pub async fn tv_remote_open(app: AppHandle, name: String, owner: String) -> Result<bool, String> {
+    blocking(move || here::open(app, name, owner)).await
 }
 
 /// Has the TV show its pairing code.
 #[tauri::command]
-pub async fn tv_remote_pair(name: String) -> Result<(), String> {
-    blocking(move || here::pair(name)).await
+pub async fn tv_remote_pair(name: String, owner: String) -> Result<(), String> {
+    blocking(move || here::pair(name, owner)).await
 }
 
 /// Answers with the code the person read on the TV.
 #[tauri::command]
-pub async fn tv_remote_code(code: String) -> Result<(), String> {
-    blocking(move || here::code(code)).await
+pub async fn tv_remote_code(code: String, owner: String) -> Result<(), String> {
+    blocking(move || here::code(code, owner)).await
 }
 
 #[tauri::command]
-pub fn tv_remote_press(key: String) -> Result<(), String> {
-    here::press(&key)
+pub fn tv_remote_press(key: String, owner: String) -> Result<(), String> {
+    here::press(&key, &owner)
 }
 
 #[tauri::command]
-pub fn tv_remote_text(text: String) -> Result<(), String> {
-    here::text(&text)
+pub fn tv_remote_text(text: String, owner: String) -> Result<(), String> {
+    here::text(&text, &owner)
 }
 
 /// Starts an app on the TV, by its package.
 #[tauri::command]
-pub fn tv_remote_app(app: String) -> Result<(), String> {
-    here::app(&app)
+pub fn tv_remote_app(app: String, owner: String) -> Result<(), String> {
+    here::app(&app, &owner)
 }
 
 /// The remote was put away.
 #[tauri::command]
-pub async fn tv_remote_close() -> Result<(), String> {
-    blocking(|| {
-        here::close();
+pub async fn tv_remote_close(owner: String) -> Result<(), String> {
+    blocking(move || {
+        here::close(&owner);
         Ok(())
     })
     .await
