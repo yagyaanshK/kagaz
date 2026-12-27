@@ -722,9 +722,7 @@ mod linux {
     #[tauri::command]
     pub async fn private_tv(app: AppHandle, name: String, monitor: Option<i32>) -> Result<State, String> {
         blocking(move || {
-            if let Some(t) = tvs::tv_showing() {
-                return Err(format!("Your whole screen is on {t} now. Stop mirroring there first."));
-            }
+            let sender = super::super::tv_session::reserve(super::super::tv_session::Kind::Private, &name)?;
             if let Some(t) = on_tv() {
                 return Err(format!("It is already on {t}."));
             }
@@ -743,6 +741,7 @@ mod linux {
             TV_STOP.store(false, Ordering::SeqCst);
             let a = app.clone();
             let spawned = std::thread::Builder::new().name("kagaz-private-tv".into()).spawn(move || {
+                let _sender = sender;
                 log(&format!("to {name}"));
                 let result = session(&a, &name);
                 // The apps' sound comes back here.

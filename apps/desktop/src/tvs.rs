@@ -284,9 +284,7 @@ pub fn tv_showing() -> Option<String> {
 /// page (plugin `kagaz-tv|consent`).
 #[tauri::command]
 pub fn tv_show(app: AppHandle, name: String, what: String) -> Result<(), String> {
-    if let Some(on) = super::private_share::on_tv() {
-        return Err(format!("Private sharing is on {on} now. Stop it there first."));
-    }
+    let sender = super::tv_session::reserve(super::tv_session::Kind::Screen, &name)?;
     {
         let mut showing = SHOWING.lock().map_err(|e| e.to_string())?;
         if let Some(on) = showing.as_ref() {
@@ -300,6 +298,7 @@ pub fn tv_show(app: AppHandle, name: String, what: String) -> Result<(), String>
     std::thread::Builder::new()
         .name("kagaz-tv".into())
         .spawn(move || {
+            let _sender = sender;
             let noted = std::cell::Cell::new(None::<Instant>);
             let say = |line: String, phase: &'static str| {
                 // Also in the system's log (logcat on a phone), for finding faults.
@@ -326,7 +325,10 @@ pub fn tv_show(app: AppHandle, name: String, what: String) -> Result<(), String>
                 *s = None;
             }
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if let Ok(mut s) = SHOWING.lock() { *s = None; }
+            e.to_string()
+        })?;
     Ok(())
 }
 

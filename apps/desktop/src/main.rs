@@ -38,6 +38,7 @@ mod prefs;
 mod private_share;
 mod tv_remote;
 mod tvs;
+mod tv_session;
 #[cfg(not(mobile))]
 mod here;
 mod saving;
