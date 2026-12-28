@@ -1223,9 +1223,25 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .nearby-more { width: 40px; height: 40px; min-height: 40px; padding: 0; border: none; border-radius: 50%; background: none; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; }
 .nearby-more .ic, .nearby-more svg { width: 20px; height: 20px; display: inline-flex; }
 .nearby-all { cursor: default; }
-.nearby-chev { display: inline-flex; color: var(--muted); flex: none; }
+.nearby-chev { display: inline-flex; color: var(--muted); flex: none; transition: transform 0.15s ease; }
 .nearby-chev svg { width: 18px; height: 18px; }
+.nearby-chev.is-open { transform: rotate(90deg); }
 .nearby-cta { padding: 8px 12px 10px; }
+
+/* Found over Bluetooth: a row's trailing cluster (signal meter, then Add or
+   the chevron), and the four-bar signal meter — nearer zero is more bars. */
+.bt-end { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.bt-known { color: var(--accent); }
+.bt-signal { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; flex: none; }
+.bt-signal i { width: 3px; border-radius: 1px; background: var(--line); }
+.bt-signal i:nth-child(1) { height: 5px; }
+.bt-signal i:nth-child(2) { height: 8px; }
+.bt-signal i:nth-child(3) { height: 11px; }
+.bt-signal i:nth-child(4) { height: 14px; }
+.bt-signal[data-bars="1"] i:nth-child(-n+1),
+.bt-signal[data-bars="2"] i:nth-child(-n+2),
+.bt-signal[data-bars="3"] i:nth-child(-n+3),
+.bt-signal[data-bars="4"] i:nth-child(-n+4) { background: var(--accent); }
 .nearby-later { flex: none; }
 .nearby-host .tile-sub { white-space: normal; overflow-wrap: anywhere; }
 #nearby { display: flex; flex-direction: column; gap: 4px; }

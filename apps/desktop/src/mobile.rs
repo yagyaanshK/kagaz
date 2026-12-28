@@ -146,6 +146,15 @@ mod jvm {
         })
     }
 
+    /// KagazBle.sweep: "ok:" and a JSON list of every device heard (named or
+    /// not) with its maker clues, or "err:<code>:<detail>".
+    pub fn ble_sweep(millis: i32, ask: bool) -> Result<String, String> {
+        call(|env, class| {
+            let out = env.call_static_method(class, "bleSweep", "(IZ)Ljava/lang/String;", &[JValue::Int(millis), JValue::Bool(ask as u8)])?;
+            text(env, out)
+        })
+    }
+
     /// KagazBle.allowed: may Kagaz look for Bluetooth devices now?
     pub fn ble_allowed() -> Result<bool, String> {
         call(|env, class| env.call_static_method(class, "bleAllowed", "()Z", &[])?.z())
@@ -292,6 +301,77 @@ impl kagaz_core::fans::ble::Radio for FanRadio {
 
     fn close(&self, address: &str) {
         jvm::ble_close(address);
+    }
+}
+
+/// The phone's Bluetooth for the general nearby sweep (kagaz-core
+/// `bluetooth` on Android), through KagazBle.kt.
+#[cfg(target_os = "android")]
+pub fn ble_radio() -> Box<dyn kagaz_core::bluetooth::Radio> {
+    Box::new(BtRadio)
+}
+
+#[cfg(target_os = "android")]
+struct BtRadio;
+
+/// Kotlin's answer for a sweep: "ok:<json>" or "err:<code>:<detail>".
+#[cfg(target_os = "android")]
+fn bt_answer(out: Result<String, String>) -> Result<String, kagaz_core::bluetooth::BtError> {
+    use kagaz_core::bluetooth::BtError;
+    let out = out.map_err(BtError::Other)?;
+    if let Some(text) = out.strip_prefix("ok:") {
+        return Ok(text.to_string());
+    }
+    let rest = out.strip_prefix("err:").unwrap_or(&out);
+    let (code, detail) = rest.split_once(':').unwrap_or((rest, ""));
+    Err(match code {
+        "none" => BtError::NoAdapter,
+        "off" => BtError::Off,
+        "denied" => BtError::PermissionDenied,
+        _ => BtError::Other(detail.to_string()),
+    })
+}
+
+#[cfg(target_os = "android")]
+impl kagaz_core::bluetooth::Radio for BtRadio {
+    fn sweep(
+        &self,
+        seconds: f32,
+        ask: bool,
+    ) -> Result<Vec<kagaz_core::bluetooth::Advert>, kagaz_core::bluetooth::BtError> {
+        use kagaz_core::bluetooth::{Advert, BtError};
+        #[derive(Deserialize)]
+        struct One {
+            address: String,
+            #[serde(default)]
+            random: bool,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            rssi: Option<i16>,
+            #[serde(default)]
+            appearance: Option<u16>,
+            #[serde(default)]
+            company_ids: Vec<u16>,
+            #[serde(default)]
+            service_ids: Vec<u16>,
+        }
+        let text = bt_answer(jvm::ble_sweep((seconds * 1000.0) as i32, ask))?;
+        let heard: Vec<One> =
+            serde_json::from_str(&text).map_err(|e| BtError::Other(e.to_string()))?;
+        Ok(heard
+            .into_iter()
+            .map(|h| Advert {
+                address: h.address.to_ascii_uppercase(),
+                random: h.random,
+                local_name: h.name,
+                advertisement_name: None,
+                appearance: h.appearance,
+                rssi: h.rssi,
+                company_ids: h.company_ids,
+                service_ids: h.service_ids,
+            })
+            .collect())
     }
 }
 

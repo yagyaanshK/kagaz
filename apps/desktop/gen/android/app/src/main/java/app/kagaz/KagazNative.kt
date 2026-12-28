@@ -91,6 +91,14 @@ object KagazNative {
         return KagazBle.scan(context, millis, ask)
     }
 
+    /** Every Bluetooth device heard, named or not, with its maker clues, for
+     *  the "Found over Bluetooth" card (kagaz-core bluetooth/phone.rs). */
+    @JvmStatic
+    fun bleSweep(millis: Int, ask: Boolean): String {
+        val context = app ?: return "err:other:Android is not ready"
+        return KagazBle.sweep(context, millis, ask)
+    }
+
     /** May Kagaz look for Bluetooth devices now (permission given, Bluetooth on)? */
     @JvmStatic
     fun bleAllowed(): Boolean {

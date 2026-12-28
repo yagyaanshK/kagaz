@@ -150,6 +150,77 @@ object KagazBle {
         synchronized(heard) { JSONArray(heard.values).toString() }
     }
 
+    /** Every device heard over `millis` (named or not), with the clues the
+     *  "Found over Bluetooth" card needs: rssi, advertised company ids and
+     *  16-bit service ids, and the GAP appearance when present. Kagaz-core's
+     *  bluetooth/phone.rs turns each into a device row. */
+    fun sweep(context: Context, millis: Int, mayAsk: Boolean = true): String = answer {
+        val scanner = adapter(context, mayAsk).bluetoothLeScanner ?: throw Failed("off", "Bluetooth is turned off")
+        val heard = LinkedHashMap<String, JSONObject>()
+        val callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val rec = result.scanRecord
+                val companyIds = JSONArray()
+                rec?.manufacturerSpecificData?.let { msd ->
+                    for (i in 0 until msd.size()) companyIds.put(msd.keyAt(i))
+                }
+                val serviceIds = JSONArray()
+                rec?.serviceUuids?.forEach { pu ->
+                    val u = pu.uuid
+                    // Standard 16-bit UUID: 0000xxxx-0000-1000-8000-00805f9b34fb.
+                    val lsbOk = u.leastSignificantBits == 0x800000805F9B34FBUL.toLong()
+                    val msb = u.mostSignificantBits
+                    val msbOk = (msb and 0xFFFF0000FFFFFFFFUL.toLong()) == 0x0000000000001000L
+                    if (lsbOk && msbOk) serviceIds.put(((msb ushr 32) and 0xFFFF).toInt())
+                }
+                val obj = JSONObject()
+                    .put("address", result.device.address)
+                    .put("rssi", result.rssi)
+                    // Android doesn't reliably expose the advert address type
+                    // before API 35, so we don't claim a private address here.
+                    .put("random", false)
+                    .put("company_ids", companyIds)
+                    .put("service_ids", serviceIds)
+                (rec?.deviceName ?: result.device.name)?.let { obj.put("name", it) }
+                appearanceOf(rec?.bytes)?.let { obj.put("appearance", it) }
+                synchronized(heard) { heard[result.device.address] = obj }
+            }
+
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                results.forEach { onScanResult(0, it) }
+            }
+        }
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        scanner.startScan(null, settings, callback)
+        try {
+            Thread.sleep(millis.coerceIn(1000, 60000).toLong())
+        } finally {
+            try {
+                scanner.stopScan(callback)
+            } catch (e: Exception) {
+            }
+        }
+        synchronized(heard) { JSONArray(heard.values).toString() }
+    }
+
+    /** The GAP appearance (AD type 0x19), little-endian, from raw advert bytes. */
+    private fun appearanceOf(bytes: ByteArray?): Int? {
+        if (bytes == null) return null
+        var i = 0
+        while (i + 1 < bytes.size) {
+            val len = bytes[i].toInt() and 0xFF
+            if (len == 0) break
+            val type = bytes[i + 1].toInt() and 0xFF
+            if (type == 0x19 && len >= 3 && i + 3 < bytes.size) {
+                val lo = bytes[i + 2].toInt() and 0xFF
+                val hi = bytes[i + 3].toInt() and 0xFF
+                return lo or (hi shl 8)
+            }
+            i += len + 1
+        }
+        return null
+    }
+
     // ---- Kept connections
 
     private class Event(val kind: String, val status: Int, val value: ByteArray? = null)

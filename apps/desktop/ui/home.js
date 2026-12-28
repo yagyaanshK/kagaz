@@ -345,6 +345,7 @@ const KagazHome = (() => {
     $("home-all-title").textContent = kinds.length ? "All devices" : "Your devices";
     tellShell(kinds);
     if (typeof KagazNearby !== "undefined") KagazNearby.homeShown();
+    if (typeof KagazBluetooth !== "undefined") KagazBluetooth.homeShown();
 
     // The added printers' states; their addresses are refreshed by a quiet
     // search now and then (a router can hand them new ones).

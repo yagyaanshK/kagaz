@@ -14,6 +14,7 @@ use tauri_plugin_dialog::DialogExt;
 
 mod bench;
 mod attempt;
+mod bluetooth;
 mod calls;
 mod doorbell;
 mod fans;
@@ -2208,6 +2209,7 @@ pub fn run() {
             fans::fans_saved,
             fans::fans_scan,
             fans::fans_bluetooth_ready,
+            bluetooth::ble_nearby,
             fans::fan_add,
             fans::fan_forget,
             fans::fan_rename,

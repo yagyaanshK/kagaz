@@ -96,6 +96,15 @@
         <p id="home-nearby-sub" class="muted small" role="status" aria-live="polite"></p>
         <ul id="home-nearby-list" class="nearby-list"></ul>
       </section>
+      <!-- Found over Bluetooth (bluetooth.js): the Bluetooth LE devices in
+           range, the ones Kagaz can use first, then named by signal, then the
+           anonymous beacons folded into one row. -->
+      <section id="home-bluetooth" class="nearby-card hidden" aria-labelledby="home-bluetooth-title">
+        <div class="nearby-progress hidden" id="home-bluetooth-progress" role="progressbar" aria-label="Looking over Bluetooth"></div>
+        <h2 id="home-bluetooth-title" class="section-title">Found over Bluetooth</h2>
+        <p id="home-bluetooth-sub" class="muted small" role="status" aria-live="polite"></p>
+        <ul id="home-bluetooth-list" class="nearby-list"></ul>
+      </section>
       <div id="home-favs-box" class="hidden">
         <div class="section-head"><h2 class="section-title">Favourites</h2><button id="home-fav-edit" type="button" class="link">Edit</button></div>
         <div id="home-favs" class="home-tiles"></div>
@@ -1102,6 +1111,7 @@
   <script src="private.js"></script>
   <script src="home.js"></script>
   <script src="nearby.js"></script>
+  <script src="bluetooth.js"></script>
   <script src="shell.js"></script>
 </body>
 </html>

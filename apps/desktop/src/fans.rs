@@ -17,12 +17,21 @@ use std::sync::Mutex;
 
 static RADIO: Mutex<()> = Mutex::new(());
 
+/// The Bluetooth adapter is shared by everything that touches it — fan
+/// exchanges and the general nearby sweep alike — so each takes this lock and
+/// two never run at once (two at a time make both fail).
+pub(crate) fn adapter_lock() -> &'static Mutex<()> {
+    &RADIO
+}
+
 /// Keep one connection per fan while it is in use, closed after 45
 /// seconds idle: a fan takes only so many new connections before it
 /// stops answering until switched off at the wall (seen 2026-10-21).
 pub fn start_links() {
     #[cfg(target_os = "android")]
     fans::ble::install(super::mobile::fan_radio());
+    #[cfg(target_os = "android")]
+    kagaz_core::bluetooth::install(super::mobile::ble_radio());
     fans::ble::keep_links(true);
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
