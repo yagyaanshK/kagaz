@@ -115,6 +115,44 @@ The data points are the same as over Wi-Fi (20 on, 22 brightness, and so on);
 only the transport and the sealing differ, so the same reading of a light and
 the same working-out of a change serve both.
 
+## Optional Alexa compatibility probe
+
+For lights already linked from Wipro to Alexa, `scripts/lights-alexa-probe.py`
+provides an isolated development test of account discovery, power and
+brightness control through that existing connection. It does not reset,
+rebind or migrate bulbs. This is cloud control through Alexa and Wipro,
+not the LAN transport, and it is not integrated into Kagaz's Lights page yet.
+
+The optional client is pinned in `scripts/lights-alexa-requirements.txt`.
+[AlexaPy uses unofficial APIs](https://pypi.org/project/AlexaPy/), so real
+account authorization and device control must be verified before treating
+this as a supported Kagaz connection method. The newer GraphQL light
+operations are used; rejected or partially acknowledged commands produce
+errors, and state is read back separately.
+
+Install those requirements into a virtualenv outside the checkout. Run the
+probe with `--profile <private-folder>` and `--ready-file <private-json-file>`.
+Open the URL in that private ready file on the same computer. The server
+binds only to loopback. Sign-in uses a temporary local AlexaPy proxy; the
+probe does not save the Amazon password. Session tokens stay in the private
+profile. Keep that profile and ready file out of Git and remove them after
+testing. Amazon's verification screens use the client's standard forwarding
+support and must be completed by the person signing in.
+
+Opening the page does not log in or change a device. It lists only light
+endpoints, and only explicit controls send changes to a selected light.
+Names and provider identifiers are not logged. The unit tests use synthetic
+adapters. An additional opt-in Firefox test submits a synthetic form without
+contacting Amazon:
+
+```sh
+KAGAZ_TEST_FIREFOX=1 <venv-python> -m unittest discover -s scripts/tests -p test_lights_alexa_probe.py
+```
+
+`KAGAZ_FIREFOX_BINARY` can select a native Firefox executable when a system
+wrapper cannot access the isolated temporary profile. Browser profiles and
+test artifacts belong on a local filesystem outside the repository.
+
 ## Schedules
 
 A light's sheet has **Schedules**. Each schedule turns a light — or its whole

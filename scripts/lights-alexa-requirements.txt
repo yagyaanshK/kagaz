@@ -1,0 +1,2 @@
+# Optional compatibility probe; not a runtime dependency of Kagaz.
+AlexaPy==1.41.0
