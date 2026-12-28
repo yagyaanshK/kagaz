@@ -23,6 +23,9 @@ pub struct Known {
     pub name: String,
     pub room: String,
     pub key: String,
+    /// What it advertises itself as over Bluetooth; empty if the account did
+    /// not give one. Not a secret: a combo light broadcasts it to all.
+    pub uuid: String,
 }
 
 /// What an account had.
@@ -235,7 +238,7 @@ impl Account {
                 // A light without a room is fine; so is not being told.
                 let room = self.ask(fetch, "GET", &format!("/v1.0/m/thing/ha/{id}/room"), None, None).map(|r| text(&r["name"])).unwrap_or_default();
                 if !out.lights.iter().any(|l| l.id == id) {
-                    out.lights.push(Known { id, name: text(&d["name"]), room, key: text(&d["local_key"]) });
+                    out.lights.push(Known { id, name: text(&d["name"]), room, key: text(&d["local_key"]), uuid: text(&d["uuid"]) });
                 }
             }
         }
@@ -300,7 +303,7 @@ pub fn project(id: &str, secret: &str, fetch: Fetch) -> Result<Haul, String> {
             let r = &r["result"];
             for d in r["devices"].as_array().into_iter().flatten() {
                 if is_light(&text(&d["category"])) && d["sub"] != true {
-                    out.lights.push(Known { id: text(&d["id"]), name: text(&d["name"]), room: String::new(), key: text(&d["local_key"]) });
+                    out.lights.push(Known { id: text(&d["id"]), name: text(&d["name"]), room: String::new(), key: text(&d["local_key"]), uuid: text(&d["uuid"]) });
                 } else {
                     out.others += 1;
                 }
@@ -372,7 +375,7 @@ mod tests {
             "/v1.0/m/life/ha/home/devices" => {
                 assert_eq!(open(&crypt, &sealed).unwrap(), r#"{"homeId":"42"}"#);
                 json!([
-                    { "id": "light1", "name": "Desk", "local_key": "0123456789abcdef", "category": "dj", "sub": false },
+                    { "id": "light1", "name": "Desk", "local_key": "0123456789abcdef", "uuid": "abcdef0123456789", "category": "dj", "sub": false },
                     { "id": "plug1", "name": "Plug", "local_key": "0123456789abcdef", "category": "cz", "sub": false },
                     { "id": "light2", "name": "Hub light", "local_key": "", "category": "dj", "sub": true },
                 ])
@@ -402,7 +405,7 @@ mod tests {
         let h = a.lights(&f).unwrap();
         assert_eq!((h.lights.len(), h.others), (1, 2));
         let l = &h.lights[0];
-        assert_eq!((l.id.as_str(), l.name.as_str(), l.room.as_str(), l.key.as_str()), ("light1", "Desk", "Study", "0123456789abcdef"));
+        assert_eq!((l.id.as_str(), l.name.as_str(), l.room.as_str(), l.key.as_str(), l.uuid.as_str()), ("light1", "Desk", "Study", "0123456789abcdef", "abcdef0123456789"));
         a.leave(&f);
         assert!(left.get());
     }

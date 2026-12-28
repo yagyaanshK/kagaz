@@ -64,17 +64,27 @@ fn command(word: &str) -> Result<Command> {
     })
 }
 
-pub fn light(name: &str, to: &[String]) -> Result<()> {
+pub fn light(name: &str, to: &[String], bluetooth: bool) -> Result<()> {
     let orders = to.iter().map(|w| command(w)).collect::<Result<Vec<_>>>()?;
     let at = Lights::default_path();
     let list = Lights::load(&at)?;
     let l = list.lights.iter().find(|l| l.name.eq_ignore_ascii_case(name) || l.id == name).ok_or_else(|| anyhow!("no light called \"{name}\"; `kagaz lights` lists them"))?;
     let key = Keys::load(&Keys::default_path())?.get(&l.id).ok_or_else(|| anyhow!("{} is not connected yet: connect your lights in the Kagaz window", l.name))?;
-    let mut talk = Talk::open(l, &key)?;
-    let mut now = talk.send(&Command::Read)?;
-    for o in &orders {
-        now = talk.send(o)?;
-    }
+    let apply = |mut send: Box<dyn FnMut(&Command) -> Result<State>>| -> Result<State> {
+        let mut now = send(&Command::Read)?;
+        for o in &orders {
+            now = send(o)?;
+        }
+        Ok(now)
+    };
+    let now = if bluetooth {
+        let key = std::str::from_utf8(&key).map_err(|_| anyhow!("{}'s key cannot be used over Bluetooth", l.name))?;
+        let mut talk = lights::ble::BleTalk::open(&l.uuid, &l.id, key, 10.0)?;
+        apply(Box::new(move |c| talk.send(c).map_err(Into::into)))?
+    } else {
+        let mut talk = Talk::open(l, &key)?;
+        apply(Box::new(move |c| talk.send(c).map_err(Into::into)))?
+    };
     Lights::update(&at, |x| {
         x.note_state(&l.id, &now);
         Ok(())

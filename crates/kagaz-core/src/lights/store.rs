@@ -24,6 +24,10 @@ pub struct Light {
     pub version: String,
     #[serde(default)]
     pub product: String,
+    /// What it advertises itself as over Bluetooth, from the account; empty
+    /// until it has been connected. Not a secret, so it is kept here.
+    #[serde(default)]
+    pub uuid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_state: Option<State>,
     /// When it last answered (seconds since the epoch), 0 for never.
@@ -125,6 +129,16 @@ impl Lights {
         let l = &mut self.lights[i];
         l.name = if name.trim().is_empty() { "Light".into() } else { name.trim().into() };
         l.room = room.into();
+    }
+
+    /// Remembers what a listed light advertises over Bluetooth (from the
+    /// account). An empty uuid never clobbers one already known.
+    pub fn set_uuid(&mut self, id: &str, uuid: &str) {
+        if !uuid.is_empty() {
+            if let Ok(l) = self.get(id) {
+                l.uuid = uuid.into();
+            }
+        }
     }
 
     pub fn forget(&mut self, id: &str) -> Result<(), StoreError> {

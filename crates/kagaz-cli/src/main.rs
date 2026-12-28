@@ -303,6 +303,9 @@ enum Command {
         light: String,
         /// What to tell it, in this order
         to: Vec<String>,
+        /// Reach it over Bluetooth instead of the network (a combo light off the Wi-Fi)
+        #[arg(long, short)]
+        bluetooth: bool,
     },
     /// The rooms the fans are in: list, add, rename, remove
     Rooms {
@@ -1320,7 +1323,7 @@ fn main() -> Result<()> {
         } => fans::list(seconds, no_scan, read, json),
         Command::Fan { fan, action } => fans::fan(&fan, action),
         Command::Lights { seconds } => lights::list(seconds),
-        Command::Light { light, to } => lights::light(&light, &to),
+        Command::Light { light, to, bluetooth } => lights::light(&light, &to, bluetooth),
         Command::Rooms { action } => fans::rooms(action),
         Command::Remote { action } => remote::run(action),
         Command::Tvs { action: Some(a), .. } => tv::settings(a),

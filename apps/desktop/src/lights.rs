@@ -118,6 +118,8 @@ fn take(haul: Haul) -> Result<Connected, String> {
             if list.find(&l.id).is_none() {
                 list.add(&l.id, &l.name, &l.room);
             }
+            // The account also says what each light is over Bluetooth.
+            list.set_uuid(&l.id, &l.uuid);
         }
         Ok(())
     })?;
@@ -214,7 +216,7 @@ pub async fn lights_project(id: String, secret: String) -> Result<Connected, Str
 /// One light by a key the person has.
 #[tauri::command]
 pub fn light_key(id: String, key: String) -> Result<Connected, String> {
-    let l = connect::Known { id, name: String::new(), room: String::new(), key: key.trim().into() };
+    let l = connect::Known { id, name: String::new(), room: String::new(), key: key.trim().into(), uuid: String::new() };
     let c = take(Haul { lights: vec![l], others: 0 })?;
     if c.lights_now == 0 {
         return Err("a light's key is 16 characters long".into());

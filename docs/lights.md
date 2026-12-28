@@ -60,10 +60,10 @@ within some seconds while the Lights page is open.
 ## Over Bluetooth
 
 Some Tuya lights are **combo devices**: Bluetooth and Wi-Fi in one. They can
-be found and driven over Bluetooth directly, with no cloud and no home
-network — the way Kagaz already does Atomberg fans. A light that is Bluetooth
-only for its first setup, and Wi-Fi for everything after, cannot; the two look
-alike until a light is probed.
+be found and driven over Bluetooth directly, without the home network — useful
+when a light is in reach but off the Wi-Fi, or the network is down. A light
+that is Bluetooth only for its first setup, and Wi-Fi for everything after,
+cannot; the two look alike until a light is probed.
 
 **Finding them over the air.** A combo light advertises with company id
 `0x07D0` (Tuya), service UUID `0xA201`, the short name `TY`, and service data
@@ -78,23 +78,27 @@ exposes GATT service `0x1910` with two characteristics: `0x2b11`
 status out. This is the same channel Tuya's own app uses.
 
 **But the channel is encrypted.** Unlike Atomberg's plain bytes, every order
-written to `0x2b11` is sealed with AES under a session key agreed per device
-at pairing, from the light's own secret. So Kagaz cannot simply write an
-on/off byte; it needs that key. There are two ways to it, and **Kagaz supports
-both**:
+written to `0x2b11` is sealed with AES under a session key Kagaz and the light
+agree at the start of each connection, made from the light's own key
+(`local_key`) and a random number the light gives. So Bluetooth is a second
+*transport*, not a second way to the key: a stock Tuya light's `local_key` is
+assigned by Tuya's servers when it is set up, and only they hold it. There is
+no way to control such a light that does not start with that key.
 
-1. **Pair in Kagaz.** Kagaz runs Tuya's Bluetooth pairing itself: it does the
-   handshake with the light, derives the session key, and from then on drives
-   the light over Bluetooth with nothing else involved — no account, no cloud,
-   no Wi-Fi. This is the fully local route and works for a light that has no
-   Wi-Fi at all, or when the network is down.
-2. **Key from the account.** The same account sign-in that gives each light's
-   Wi-Fi key (the three ways above) also yields what a Bluetooth session needs.
-   A light already connected to Kagaz over Wi-Fi can then be opened over
-   Bluetooth too — useful when it is in range but off the network.
+**One key, either transport.** Kagaz gets the key the same three ways it
+already does for the network (a code the app scans, a developer project, or a
+key typed for one light), and keeps it the same way (`light-keys.toml`). With
+it in hand, a light can be driven **over the network, over Bluetooth, or both**
+— whichever is in reach. The account also tells Kagaz what each light
+advertises itself as over Bluetooth (its `uuid`, which is not a secret — a
+combo light broadcasts it to all); that is how a listed light is matched to the
+one heard over the air. The handshake is: ask the light about itself (sealed
+with a key made from `local_key`), take the random number from its answer to
+make the session key, pair, then send and read data points sealed with that.
 
 The data points are the same as over Wi-Fi (20 on, 22 brightness, and so on);
-only the transport and the sealing differ.
+only the transport and the sealing differ, so the same reading of a light and
+the same working-out of a change serve both.
 
 ## Schedules
 
@@ -132,9 +136,14 @@ over. Away-from-home firing needs the cloud and is not done yet.
   Tuya control service `0x1910` with `0x2b11` (write) and `0x2b10` (notify) —
   so it is a combo device, drivable over Bluetooth. The advert carried company
   id `0x07D0`, service UUID `0xA201` and the `0x01`-plus-device-id service data.
-- **Not yet:** the scan with a real app, a developer project with real
-  details, changing a real light over Wi-Fi, and the Bluetooth pairing
-  handshake and a Bluetooth order to a real light.
+- The Bluetooth transport is written (`lights/ble.rs`): the sealed handshake,
+  the fragment framing and the data-point codec, with its own tests. The
+  account sign-in now also keeps each light's advertised `uuid`, so a listed
+  light can be found over the air. `kagaz light <name> on --bluetooth` drives a
+  light that way.
+- **Not yet, for want of a real account's keys on hand:** the scan with a real
+  app, a developer project with real details, changing a real light over Wi-Fi,
+  and the Bluetooth handshake and an order against a real bulb.
 
 ## Next
 

@@ -743,6 +743,82 @@ impl Drop for Session {
     }
 }
 
+/// The service a combo light advertises its id under: one `0x01` byte then
+/// the 16-character id, the same id the account gives.
+pub const ADVERT_SERVICE: Uuid = Uuid::from_u128(0x0000a201_0000_1000_8000_00805f9b34fb);
+
+/// The Bluetooth address of the light advertising `uuid`, by listening for up
+/// to `seconds`. [`Away`](Trouble::Away) if none is heard: it may be off, out
+/// of reach, or only reachable on the network.
+pub fn address_of(uuid: &str, seconds: f32) -> Result<String, Trouble> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Trouble::Other(e.to_string()))?;
+    let want = uuid.as_bytes().to_vec();
+    rt.block_on(async move {
+        let adapter = adapter().await?;
+        adapter.start_scan(ScanFilter::default()).await.map_err(bt)?;
+        let end = Instant::now() + Duration::from_secs_f32(seconds.clamp(1.0, 30.0));
+        let mut hit = None;
+        while Instant::now() < end && hit.is_none() {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            for p in adapter.peripherals().await.map_err(bt)? {
+                let Ok(Some(props)) = p.properties().await else { continue };
+                if let Some(sd) = props.service_data.get(&ADVERT_SERVICE) {
+                    if sd.first() == Some(&0x01) && sd.get(1..).is_some_and(|r| r.starts_with(&want)) {
+                        hit = Some(p.address().to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = adapter.stop_scan().await;
+        hit.ok_or(Trouble::Away)
+    })
+}
+
+/// A light talked to over Bluetooth, with its data points kept to work out
+/// the next change — the Bluetooth twin of [`Talk`](super::Talk).
+pub struct BleTalk {
+    session: Session,
+    now: Option<Points>,
+}
+
+impl BleTalk {
+    /// Finds the light advertising `uuid`, sets up the sealed session with its
+    /// `id` and `local_key`, and reads how it is.
+    pub fn open(uuid: &str, id: &str, local_key: &str, seconds: f32) -> Result<BleTalk, Trouble> {
+        if uuid.is_empty() {
+            return Err(Trouble::Other(
+                "Kagaz does not know this light over Bluetooth yet (connect the account)".into(),
+            ));
+        }
+        let address = address_of(uuid, seconds)?;
+        let session = Session::open(&address, uuid, id, local_key)?;
+        let now = session.now().clone();
+        Ok(BleTalk { session, now: Some(now) })
+    }
+
+    /// Carries out `command`; how the light then says it is.
+    pub fn send(&mut self, command: &super::Command) -> Result<super::State, Trouble> {
+        use super::Command;
+        let now = match (command, self.now.take()) {
+            (Command::Read, _) | (_, None) => self.session.query()?,
+            (_, Some(n)) => n,
+        };
+        let now = if *command == Command::Read {
+            now
+        } else {
+            self.session.tell(&super::orders(&now, command)?)?
+        };
+        let s = super::state(&now)
+            .ok_or_else(|| Trouble::Other("this is not a light Kagaz knows how to control".into()))?;
+        self.now = Some(now);
+        Ok(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
