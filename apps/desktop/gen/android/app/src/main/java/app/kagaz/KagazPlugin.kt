@@ -113,6 +113,21 @@ class TailscaleReaderArgs {
 }
 
 @InvokeArg
+class RemoteFilesArgs {
+    var action: String = ""
+    var sources: List<String> = emptyList()
+    var folder: String? = null
+    var label: String? = null
+}
+
+@InvokeArg
+class RemoteClipboardArgs {
+    var action: String = ""
+    var text: String? = null
+    var picture: String? = null
+}
+
+@InvokeArg
 class SpeakerArgs {
     var on: Boolean = true
 }
@@ -174,6 +189,43 @@ object KagazSecrets {
 
 @TauriPlugin
 class KagazPlugin(private val first: Activity) : Plugin(first) {
+    @Command
+    fun remoteFiles(invoke: Invoke) {
+        val args = invoke.parseArgs(RemoteFilesArgs::class.java)
+        Thread({
+            try {
+                val result = when (args.action) {
+                    "import" -> KagazRemoteFiles.importFiles(activity, args.sources)
+                    "save" -> KagazRemoteFiles.saveFiles(activity, args.sources, args.folder, args.label)
+                    else -> error("Unknown file action")
+                }
+                invoke.resolve(JSObject(result.toString()))
+            } catch (_: Exception) {
+                invoke.reject("Could not copy the selected files. Check storage space and folder access, then try again.")
+            }
+        }, "kagaz-remote-files").start()
+    }
+
+    @Command
+    fun remoteClipboard(invoke: Invoke) {
+        val args = invoke.parseArgs(RemoteClipboardArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                when (args.action) {
+                    "get" -> {
+                        val value = KagazRemoteFiles.readClipboard(activity)
+                        Thread({
+                            try { invoke.resolve(JSObject(KagazRemoteFiles.readClipboardImage(activity, value).toString())) }
+                            catch (_: Exception) { invoke.reject("Could not read the phone clipboard picture.") }
+                        }, "kagaz-remote-clipboard").start()
+                    }
+                    "set" -> { KagazRemoteFiles.writeClipboard(activity, args.text, args.picture); invoke.resolve() }
+                    else -> invoke.reject("Unknown clipboard action")
+                }
+            } catch (_: Exception) { invoke.reject("The phone clipboard is unavailable. Return to Kagaz and try again.") }
+        }
+    }
+
     // Kagaz outlives its window (the doorbell line keeps the process alive
     // after the app is closed), so a later window is a new activity: use
     // whichever one is on screen, not the one this plugin was made with.

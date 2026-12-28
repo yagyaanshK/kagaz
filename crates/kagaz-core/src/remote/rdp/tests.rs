@@ -1139,9 +1139,6 @@ fn files_that_cannot_be_sent_are_said_in_words() {
     let failed = |why: &str| Event::Sending(Sending::Failed { why: why.into() });
     session.send(Input::Files(vec![folder.0.join("gone.txt")]));
     assert!(told.has(&failed("gone.txt is not there")), "told {:?}", told.events);
-    std::fs::create_dir(folder.0.join("album")).unwrap();
-    session.send(Input::Files(vec![folder.file("one.txt", b"1"), folder.0.join("album")]));
-    assert!(told.has(&failed("album is a folder; only files can be sent yet")), "told {:?}", told.events);
     session.send(Input::Files(Vec::new()));
     assert!(told.has(&failed("no file was chosen")), "told {:?}", told.events);
     // None of that reached the computer.

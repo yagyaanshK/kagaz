@@ -8,11 +8,14 @@
 //! that [`InputSender`] pokes, so a key or a click leaves at once.
 
 mod clip;
+mod receive;
+pub use receive::bring_in;
+mod handoff;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drives;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use drives::{
-    answer, ask, bring_in, cancel, drop_stale, helper_alive, helper_line, helper_run_line, helper_started_there, receive_probe, stage, take_back, GRAPHICS_SCRIPT,
+    answer, ask, cancel, drop_stale, helper_alive, helper_line, helper_run_line, helper_started_there, receive_probe, stage, take_back, GRAPHICS_SCRIPT,
 };
 pub(crate) mod play;
 mod sound;
@@ -26,7 +29,8 @@ use super::session::{
     buttons_for, Info, Input, InputSender, Numbers, OpenError, Session, SignIn, Trust, View, BACK, FORWARD, LEFT,
     MIDDLE, RIGHT,
 };
-use super::{Settings, Speaks};
+use super::{Identity, Settings, Speaks};
+use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_blocking::Framed;
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FileContentsResponse, FormatDataResponse};
 use ironrdp_cliprdr::CliprdrClient;
@@ -84,7 +88,6 @@ fn fitting_scale(scale: u32) -> u32 {
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a read waits before the session looks at its other work.
 const READ_SLICE: Duration = Duration::from_millis(4);
-const HANDOFF_UNSUPPORTED: &str = "The RDP server requested a session handoff, which Kagaz does not support yet. Ubuntu Remote Login can require this after sign-in. This is a client compatibility limit, not a password rejection. Desktop Sharing is a separate service with its own port and Login Details.";
 
 /// The connection, counting what passes.
 struct Counted {
@@ -174,6 +177,7 @@ fn config(
             lossy_compression: true,
             color_depth: 32,
             codecs: client_codecs_capabilities(&[]).map_err(OpenError::Other)?,
+            drawing_orders: false,
         }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
@@ -194,6 +198,7 @@ fn config(
         // Its sound plays here, not on the computer, where there is the
         // channel to take it.
         enable_audio_playback: sound,
+        audio_playback_mode: Some(if sound { ironrdp_connector::AudioPlaybackMode::Client } else { ironrdp_connector::AudioPlaybackMode::Server }),
         enable_audio_capture: false,
         // Less for the computer to send, so less to wait for: no
         // wallpaper and no pointer shadow, beside what is off already (a
@@ -212,6 +217,7 @@ fn config(
         multitransport_flags: None,
         // The newer picture, where its channel is there to take it.
         support_dyn_vc_gfx_protocol: newer_picture,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
     })
 }
 
@@ -580,6 +586,7 @@ fn measured_delay(_connection: &TcpStream) -> Option<u32> {
 
 /// Everything one session's thread holds.
 struct Running {
+    redirect: Option<Box<ServerRedirectionPdu>>,
     input: InputSender,
     framed: Framed<Tls>,
     /// The same connection, to wait on and to close.
@@ -948,7 +955,11 @@ impl Running {
                 ActiveStageOutput::GraphicsUpdate(area) => {
                     // The newer picture says its screen's size by itself.
                     let size = (self.image.width(), self.image.height());
-                    if self.screen.size() != size {
+                    // EGFX ResetGraphics owns the current canvas size.
+                    // GNOME can still send a fallback update using the
+                    // previous activation's bitmap buffer after a resize.
+                    // It must not shrink the new canvas back to that buffer.
+                    if self.outbox.is_none() && self.screen.size() != size {
                         self.screen.resize(size.0, size.1);
                     }
                     let rect = area_of(&self.image, &area);
@@ -973,8 +984,14 @@ impl Running {
                     rgba: p.bitmap_data.clone(),
                 })),
                 ActiveStageOutput::Terminate(reason) => return Ok(Next::End(ended_words(&reason.description()))),
-                ActiveStageOutput::ServerRedirection(_) => return Ok(Next::End(HANDOFF_UNSUPPORTED.into())),
-                ActiveStageOutput::DeactivateAll => self.reactivate()?,
+                ActiveStageOutput::ServerRedirection(packet) => {
+                    self.redirect = Some(packet);
+                    return Ok(Next::End(String::new()));
+                },
+                ActiveStageOutput::DeactivateAll => {
+                    self.reactivate()?;
+                    if self.redirect.is_some() { return Ok(Next::End(String::new())); }
+                },
                 _ => {}
             }
         }
@@ -1002,8 +1019,9 @@ impl Running {
                 let frame = buf[..len].to_vec();
                 self.write(&frame)?;
             }
-            if matches!(sequence.connection_activation_state(), ConnectionActivationState::Redirected { .. }) {
-                return Err(HANDOFF_UNSUPPORTED.into());
+            if let ConnectionActivationState::Redirected { redirection } = sequence.connection_activation_state() {
+                self.redirect = Some(redirection);
+                return Ok(());
             }
             if let ConnectionActivationState::Finalized {
                 desktop_size,
@@ -1532,7 +1550,7 @@ fn ended_words(reason: &str) -> String {
     }
 }
 
-fn run(mut s: Running, rx: mpsc::Receiver<Input>, mut waiter: waker::Waiter) -> String {
+fn run(s: &mut Running, rx: &mpsc::Receiver<Input>, waiter: &mut waker::Waiter) -> String {
     let mut measured = Instant::now();
     loop {
         // What the person did since the last look.
@@ -1686,6 +1704,51 @@ fn run(mut s: Running, rx: mpsc::Receiver<Input>, mut waiter: waker::Waiter) -> 
     }
 }
 
+/// State that survives a GNOME broker-to-session handoff. The original
+/// certificate is the saved identity; a session certificate is ephemeral.
+struct OpeningContext {
+    addr: SocketAddr,
+    sign_in: SignIn,
+    settings: Settings,
+    trust: Trust,
+    view: Option<View>,
+    timeout: Duration,
+    numbers: Arc<Numbers>,
+    screen: Arc<Screen>,
+    input: InputSender,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    sent: Option<std::path::PathBuf>,
+    identity: Option<Identity>,
+    handoff: Option<handoff::Handoff>,
+    hops: usize,
+}
+
+enum Opening {
+    Ready(Running, Info),
+    Redirect(Box<ServerRedirectionPdu>),
+}
+
+impl OpeningContext {
+    fn follow(&mut self, packet: Box<ServerRedirectionPdu>) -> Result<(), OpenError> {
+        let handoff = handoff::Handoff::new(packet, self.addr, self.hops)?;
+        self.addr = handoff.address;
+        self.handoff = Some(handoff);
+        self.hops += 1;
+        // The broker password must never be reused on the session server.
+        self.sign_in.password = None;
+        Ok(())
+    }
+
+    fn establish(&mut self) -> Result<(Running, Info), OpenError> {
+        loop {
+            match open_one(self)? {
+                Opening::Ready(running, info) => return Ok((running, info)),
+                Opening::Redirect(packet) => self.follow(packet)?,
+            }
+        }
+    }
+}
+
 /// Open a session with the Remote Desktop server at `addr`.
 pub fn open(
     addr: SocketAddr,
@@ -1695,21 +1758,72 @@ pub fn open(
     view: Option<View>,
     timeout: Duration,
 ) -> Result<Session, OpenError> {
+    let screen = Arc::new(Screen::new());
+    if view.is_some_and(|v| v.video) { screen.video_on(); }
+    let numbers = Arc::new(Numbers::default());
+    let (mut waiter, wake) = waker::pair()?;
+    let (tx, rx) = mpsc::channel();
+    let input = InputSender::new(tx, Some(wake.clone()));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let sent = drives::sent_folder().ok().filter(|dir| drives::prepare(dir).is_ok());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let sent: Option<std::path::PathBuf> = None;
+    let mut context = OpeningContext {
+        addr, sign_in: sign_in.clone(), settings: settings.clone(), trust: trust.clone(), view, timeout,
+        numbers: numbers.clone(), screen: screen.clone(), input: input.clone(), wake,
+        sent: sent.clone(), identity: None, handoff: None, hops: 0,
+    };
+    let (running, info) = match context.establish() {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Some(dir) = &sent { let _ = std::fs::remove_dir_all(dir); }
+            return Err(error);
+        }
+    };
+    context.sign_in.password = None;
+    let ended = screen.clone();
+    let gone = sent.clone();
+    std::thread::Builder::new().name("rdp".into()).spawn(move || {
+        let mut current = running;
+        let why = loop {
+            let why = run(&mut current, &rx, &mut waiter);
+            let Some(packet) = current.redirect.take() else { break why };
+            let _ = current.connection.shutdown(Shutdown::Both);
+            drop(current);
+            if let Err(error) = context.follow(packet) { break error.to_string(); }
+            match context.establish() {
+                Ok((next, _)) => current = next,
+                Err(error) => break error.to_string(),
+            }
+        };
+        if let Some(dir) = gone { let _ = std::fs::remove_dir_all(dir); }
+        ended.post(Event::Ended(why));
+    }).map_err(|error| OpenError::Other(error.to_string()))?;
+    Ok(Session { info, screen, numbers, input })
+}
+
+fn open_one(context: &mut OpeningContext) -> Result<Opening, OpenError> {
+    let addr = context.addr;
+    let settings = &context.settings;
+    let trust = &context.trust;
+    let view = context.view;
+    let timeout = context.timeout;
+    let numbers = context.numbers.clone();
+    let screen = context.screen.clone();
+    let wake = context.wake.clone();
+    let sent = context.sent.clone();
     let fits = !settings.own_size;
     let (size, scale) = match view {
         Some(v) if fits => (fitting(v.width, v.height), fitting_scale(v.scale)),
         Some(v) => (OWN_SIZE, fitting_scale(v.scale)),
         None => (if fits { USUAL_SIZE } else { OWN_SIZE }, 100),
     };
-    let (Some(user), Some(password)) = (sign_in.user.as_deref().filter(|u| !u.trim().is_empty()), &sign_in.password)
-    else {
-        return Err(if sign_in.user.as_deref().is_some_and(|u| !u.trim().is_empty()) {
-            OpenError::NeedsPassword
-        } else {
-            OpenError::NeedsUser
-        });
-    };
-    let numbers = Arc::new(Numbers::default());
+    let user = context.sign_in.user.as_deref().unwrap_or("");
+    let password = context.sign_in.password.as_deref().unwrap_or("");
+    if context.handoff.is_none() {
+        if user.trim().is_empty() { return Err(OpenError::NeedsUser); }
+        if context.sign_in.password.is_none() { return Err(OpenError::NeedsPassword); }
+    }
     let began = Instant::now();
     let stream = TcpStream::connect_timeout(&addr, timeout)?;
     // How long the computer took to answer the knock: the link's delay.
@@ -1735,11 +1849,6 @@ pub fn open(
     // computer sends as fast as this side keeps up.
     let newer_picture = !settings.older_picture;
     let videos: Arc<Mutex<Videos>> = Arc::default();
-    let screen = Arc::new(Screen::new());
-    if view.is_some_and(|v| v.video) {
-        screen.video_on();
-    }
-    let (waiter, wake) = waker::pair()?;
     let drawn = Arc::new(AtomicBool::new(false));
     let mut outbox = None;
     let mut dynamic = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
@@ -1805,19 +1914,16 @@ pub fn open(
                 .with_quality_mode(quality);
         dynamic = dynamic.with_dynamic_channel(training::Dynamic(newer.channel())).with_dynamic_channel(newer.lossy_channel());
     }
-    let mut connector =
-        ClientConnector::new(config(user.trim(), password, size, scale, newer_picture, with_sound)?, local)
-            .with_static_channel(CliprdrClient::new(Box::new(clipboard)))
-            .with_static_channel(dynamic);
+    let mut config = config(user.trim(), password, size, scale, newer_picture, with_sound)?;
+    if let Some(handoff) = &context.handoff { handoff.configure(&mut config); }
+    let mut connector = ClientConnector::new(config, local)
+        .with_cluster_data(handoff::cluster(None))
+        .with_static_channel(CliprdrClient::new(Box::new(clipboard)))
+        .with_static_channel(dynamic);
+    if let Some(handoff) = &context.handoff { connector = handoff.connector(connector); }
     // Folders of this computer shown there as drives: the session's own
     // for files sent from here (shown once something is sent), and the
     // folder the person shares with this device, from the start.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    // With its helper and this computer's name on it from the start, for
-    // Kagaz share there to start the helper as soon as the drive shows.
-    let sent = drives::sent_folder().ok().filter(|dir| drives::prepare(dir).is_ok());
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let sent: Option<std::path::PathBuf> = None;
     let shared = settings.shared_folder.as_deref().map(std::path::PathBuf::from).filter(|p| p.is_dir());
     if with_sound || sent.is_some() {
         // Windows starts its sound only for a viewer that also offers the
@@ -1868,10 +1974,13 @@ pub fn open(
         .map(|c| c.as_ref().to_vec())
         .ok_or_else(|| OpenError::Other("it showed no certificate".into()))?;
     let identity = reach::identity_of(&der);
-    if let (Some(known), Some(shown), false) = (&trust.known, &identity.certificate, trust.accept_new) {
-        if known != shown {
-            return Err(OpenError::CertificateChanged);
+    if let Some(handoff) = &context.handoff {
+        handoff.verify_certificate(&der)?;
+    } else {
+        if let (Some(known), Some(shown), false) = (&trust.known, &identity.certificate, trust.accept_new) {
+            if known != shown { return Err(OpenError::CertificateChanged); }
         }
+        context.identity = Some(identity.clone());
     }
     // The sign-in is tied to the key in that certificate, so nobody in
     // between can pass it on to the real computer.
@@ -1900,7 +2009,7 @@ pub fn open(
     .map_err(refusal)?;
     let result = match outcome {
         ConnectionOutcome::Connected(result) => result,
-        ConnectionOutcome::Redirected(_) => return Err(OpenError::Unsupported(HANDOFF_UNSUPPORTED.into())),
+        ConnectionOutcome::Redirected(packet) => return Ok(Opening::Redirect(packet)),
     };
 
     let size = result.desktop_size;
@@ -1920,10 +2029,9 @@ pub fn open(
     }
     .build();
     connection.set_read_timeout(Some(READ_SLICE))?;
-    let (tx, rx) = mpsc::channel();
-    let input = InputSender::new(tx, Some(wake));
     let running = Running {
-        input: input.clone(),
+        redirect: None,
+        input: context.input.clone(),
         framed,
         connection,
         stage,
@@ -1963,39 +2071,20 @@ pub fn open(
         outbox,
         drawn,
     };
-    {
-        let screen = screen.clone();
-        let gone = sent.clone();
-        std::thread::Builder::new()
-            .name("rdp".into())
-            .spawn(move || {
-                let why = run(running, rx, waiter);
-                // The session's own folder of sent files goes with it.
-                if let Some(dir) = gone {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-                screen.post(Event::Ended(why));
-            })
-            .map_err(|e| OpenError::Other(e.to_string()))?;
-    }
-    Ok(Session {
-        info: Info {
-            speaks: Speaks::Rdp,
-            name: identity.name.clone().unwrap_or_default(),
-            encrypted: true,
-            sound: with_sound,
-            files: true,
-            monitors: false,
-            resizes: fits,
-            picture_setting: false,
-            refresh: refresh_rect_support || suppress_output_support,
-            identity: Some(identity),
-            sent: sent.clone(),
-        },
-        screen,
-        numbers,
-        input,
-    })
+    let identity = context.identity.clone().unwrap_or(identity);
+    Ok(Opening::Ready(running, Info {
+        speaks: Speaks::Rdp,
+        name: identity.name.clone().unwrap_or_default(),
+        encrypted: true,
+        sound: with_sound,
+        files: true,
+        monitors: false,
+        resizes: fits,
+        picture_setting: false,
+        refresh: refresh_rect_support || suppress_output_support,
+        identity: Some(identity),
+        sent,
+    }))
 }
 
 #[cfg(test)]

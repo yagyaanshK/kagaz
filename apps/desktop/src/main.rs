@@ -30,6 +30,8 @@ mod purifiers;
 mod remote;
 mod remote_vault;
 mod remote_view;
+#[cfg(target_os = "linux")]
+mod remote_helper;
 mod remote_windows;
 #[cfg(not(mobile))]
 mod share;
@@ -286,6 +288,8 @@ fn write_encoded(
 async fn show_in_folder(app: AppHandle, path: String) -> Result<(), String> {
     #[cfg(mobile)]
     {
+        #[cfg(target_os = "android")]
+        if path.starts_with("content://") { return mobile::show_remote_folder(&app, path); }
         let _ = path;
         mobile::show_downloads(&app)
     }
@@ -2008,6 +2012,12 @@ fn follow_dark_style() {
 /// library (lib.rs) and start it here.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--session-helper") {
+        let result = std::env::args().nth(2).ok_or_else(|| "Missing session helper request".to_string()).and_then(remote_helper::run);
+        if result.is_err() { eprintln!("Kagaz could not start its session file helper."); }
+        return;
+    }
     #[cfg(target_os = "linux")]
     own_app_scope();
     let builder = tauri::Builder::default()

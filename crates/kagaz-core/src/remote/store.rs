@@ -367,6 +367,11 @@ fn settings_default(s: &Settings) -> bool {
 }
 
 impl Device {
+    /// Windows helpers are never launched against an explicit Ubuntu service.
+    pub fn windows_rdp_helpers(&self) -> bool {
+        !self.paired && self.rdp_mode == RdpMode::Standard && (self.system.is_empty() || self.system == "windows")
+    }
+
     pub fn rdp_connection(&self) -> Option<RdpConnection> {
         let way = self.way(Speaks::Rdp)?;
         Some(RdpConnection { mode: self.rdp_mode, port: way.port, user: self.user.clone(), remember: self.remember, identity: self.identity.clone() })

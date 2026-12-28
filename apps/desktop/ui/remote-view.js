@@ -47,8 +47,16 @@ const KagazRemoteView = (() => {
   receiveNotch.append(receiveTarget);
   stage.append(receiveNotch);
   const receiver = KagazReceive.create({
-    session: () => cur && !cur.away && cur.info?.speaks === 'rdp' && KagazRdpModes.windowsHelpers(cur.device) ? cur.session : null,
-    invoke,
+    session: () => cur && !cur.away && cur.info?.speaks === 'rdp' && (KagazRdpModes.windowsHelpers(cur.device) || KagazRdpModes.unixHelper(cur.device)) ? cur.session : null,
+    invoke: (command, args) => {
+      if (command === 'remote_receive_begin' && cur && KagazRdpModes.unixHelper(cur.device)) {
+        const r = receiveTarget.getBoundingClientRect(), screen = canvas.getBoundingClientRect();
+        const x = (r.left - screen.left) * cur.width / screen.width;
+        const y = (r.top - screen.top) * cur.height / screen.height;
+        args = {...args, area:[Math.max(0,Math.round(x)),Math.max(0,Math.round(y)),Math.max(1,Math.round(r.width*cur.width/screen.width)),Math.max(1,Math.round(r.height*cur.height/screen.height))]};
+      }
+      return invoke(command,args);
+    },
     hit: ev => {
       const r = receiveTarget.getBoundingClientRect();
       const screen = canvas.getBoundingClientRect();
@@ -64,7 +72,14 @@ const KagazRemoteView = (() => {
         const bar = receiveBar.getBoundingClientRect();
         const area = stage.getBoundingClientRect();
         const screen = canvas.getBoundingClientRect();
-        const bounds = KagazReceive.notchBounds(bar, area, screen);
+        const work = cur?.helperWorkarea;
+        const picture = work && cur.width && cur.height ? {
+          left: Math.max(screen.left, screen.left + work[0] * screen.width / cur.width),
+          right: Math.min(screen.right, screen.left + (work[0] + work[2]) * screen.width / cur.width),
+          top: Math.max(screen.top, screen.top + work[1] * screen.height / cur.height),
+          bottom: Math.min(screen.bottom, screen.top + (work[1] + work[3]) * screen.height / cur.height)
+        } : screen;
+        const bounds = KagazReceive.notchBounds(bar, area, picture);
         if (!bounds) visible = false;
         else {
           receiveNotch.style.left = `${bounds.left + stage.scrollLeft}px`;
@@ -589,9 +604,8 @@ const KagazRemoteView = (() => {
       $(id).title = on && !has ? without : title;
     };
     set("rv-refresh", info && info.refresh, "Refresh remote screen without disconnecting", "This device does not support refreshing its screen in this session");
-    const fileSupport = info && info.files && (cur.device.paired || KagazRdpModes.windowsHelpers(cur.device) || cur.settings.send_files === 'ssh');
-    set("rv-file", fileSupport, "Send files to the device", info?.files && !fileSupport
-      ? 'The file-transfer helper supports Windows hosts. This host needs file transfer over SSH.' : not("Sending files"));
+    const fileSupport = info && info.files;
+    set("rv-file", fileSupport, "Send files to the device", not("Sending files"));
     // The device's sound plays here unless its page says not to; the
     // button turns it off and on for the moment.
     const noSound = info && info.speaks === "rdp" ? "Its sound is turned off for this computer on its page"
@@ -1032,7 +1046,7 @@ const KagazRemoteView = (() => {
   // Kagaz's helper there shows. Where it is not running, the person is
   // told once a session, and can start it.
   function draggedThere(p) {
-    if (!cur || cur.helperTold || !cur.info || cur.info.speaks !== "rdp" || !KagazRdpModes.windowsHelpers(cur.device)) return;
+    if (!cur || cur.helperTold || !cur.info || cur.info.speaks !== "rdp" || !(KagazRdpModes.windowsHelpers(cur.device) || KagazRdpModes.unixHelper(cur.device))) return;
     if (!(cur.buttons & LEFT)) {
       cur.pressedAt = null;
       return;
@@ -1051,7 +1065,7 @@ const KagazRemoteView = (() => {
     }).catch(() => {});
   }
   function helperNotice() {
-    if (!cur || cur.session == null || !KagazRdpModes.windowsHelpers(cur.device)) return;
+    if (!cur || cur.session == null || !(KagazRdpModes.windowsHelpers(cur.device) || KagazRdpModes.unixHelper(cur.device))) return;
     const state = cur;
     toast(`Start Kagaz's helper on ${state.device.name} to receive files. Click here to start it.`, 12000, () => {
       if (cur === state) invoke('remote_helper_start', { session: state.session }).catch(e => toast(sentence(e), 6000));
@@ -1680,6 +1694,7 @@ const KagazRemoteView = (() => {
     askLocks();
   });
   window.addEventListener("blur", () => {
+    if (PHONE) return; // Downloads require the phone user's Get copied files action.
     receiver.blur();
     // Keys held when the window lost the focus are let go there by
     // whatever took it; the device is told the same.
@@ -1824,15 +1839,20 @@ const KagazRemoteView = (() => {
   // this computer's clipboard). What is copied here is offered to the
   // device whenever the person comes back to the viewer.
   async function pushClipboard(quietly) {
-    if (!cur || cur.session == null) return;
+    if (!cur || cur.session == null) return false;
+    const state = cur;
     try {
-      const sent = await invoke("remote_clipboard_push", { session: cur.session, asked: !quietly });
-      if (quietly) return;
+      const sent = await invoke("remote_clipboard_push", { session: state.session, asked: !quietly });
+      if (cur !== state) return false;
+      const offered = sent.picture || sent.characters != null;
+      if (quietly) return offered;
       toast(sent.picture ? `Offered this computer's clipboard picture to ${cur.device.name}. Paste there to use it.`
         : sent.characters == null ? "There is no text or picture on this computer's clipboard."
         : `Offered ${sent.characters} characters to ${cur.device.name}. Paste there to use them.`);
+      return offered;
     } catch (e) {
-      if (!quietly) toast(sentence(e));
+      if (!quietly && cur === state) toast(sentence(e));
+      return false;
     }
   }
 
@@ -1845,8 +1865,8 @@ const KagazRemoteView = (() => {
   // with the point they were let go at (`point`).
   async function sendFiles(paths, point) {
     if (!cur || cur.session == null) return;
-    if (!cur.device.paired && !KagazRdpModes.windowsHelpers(cur.device) && cur.settings.send_files !== 'ssh') {
-      toast('The file-transfer helper supports Windows hosts. Choose SSH file transfer in this device’s settings.', 8000);
+    if (!cur.info?.files) {
+      toast('This session does not support file transfer.', 8000);
       return;
     }
     closePop();
@@ -1854,6 +1874,7 @@ const KagazRemoteView = (() => {
     try {
       const at = point ? [point.x, point.y] : null;
       const sent = await invoke("remote_send_files", { session: cur.session, paths: paths || null, at });
+      if (!sent.count) return;
       const what = sent.count === 1 ? "the file" : `${sent.count} files`;
       if (sent.how === "drop") {
         toast(`Saving ${what} where you let go on ${there}.`, 8000);
@@ -1924,7 +1945,7 @@ const KagazRemoteView = (() => {
   }
   async function dragEnter(payload) {
     if (!cur || cur.session == null || cur.away) return;
-    if (!cur.device.paired && !KagazRdpModes.windowsHelpers(cur.device)) return;
+    if (!cur.device.paired && !KagazRdpModes.windowsHelpers(cur.device) && !KagazRdpModes.unixHelper(cur.device)) return;
     const paths = (payload && payload.paths) || [];
     if (!paths.length || cur.drag) return;
     const d = { paths, id: null, ready: false, pressed: false, over: dragAt(payload.position), state: cur };
@@ -1947,6 +1968,7 @@ const KagazRemoteView = (() => {
     if (!d || d.id !== p.id) return;
     if (p.failed) {
       log(`files dragged: the helper there did not start (${p.failed})`);
+      if (KagazRdpModes.unixHelper(cur.device)) helperNotice();
       return;
     }
     d.ready = true;
@@ -2060,6 +2082,10 @@ const KagazRemoteView = (() => {
         toast(`Bringing the files copied on ${there} here: ${Math.floor((news.done / Math.max(news.total, 1)) * 100)}%`, 4000);
       }
     } else if (news.state === "fetched") {
+      if (PHONE) {
+        toast('Saving received files on this phone…', 10000);
+        return;
+      }
       const what = news.count === 1 ? "The file" : `The ${news.count} files`;
       toast(`${what} copied on ${there} can be pasted here now (Ctrl + V in a folder).`, 8000);
       log(`files copied there fetched, ${news.count}`);
@@ -2133,6 +2159,32 @@ const KagazRemoteView = (() => {
   }
 
   $("rv-clip").addEventListener("click", () => {
+    if (PHONE && cur?.session != null) {
+      const state = cur;
+      const paste = button('', 'Paste clipboard', async () => {
+        closePop();
+        if (await pushClipboard(true) && cur === state) {
+          press([["Control", "ControlLeft"], ["v", "KeyV"]]);
+          toast('Clipboard sent to the computer.');
+        }
+      });
+      const send = button('', 'Send files…', () => sendFiles());
+      send.disabled = !state.info?.files;
+      const receive = button('', 'Get copied files', async () => {
+        closePop();
+        try {
+          await invoke('remote_fetch_their_files', { session: state.session, big: false });
+          if (cur === state) toast('Fetching files copied on the computer. Copy files there first if nothing arrives.', 8000);
+        } catch (_) { if (cur === state) toast('Could not fetch copied files. Try again.', 6000); }
+      });
+      receive.disabled = !state.info?.files;
+      const tools = [el('strong', '', 'Clipboard & files'), paste, send, receive];
+      if (KagazRdpModes.unixHelper(state.device)) tools.push(button('', 'Start session helper…', () => {
+        closePop();invoke('remote_helper_start',{session:state.session}).catch(e=>toast(sentence(e),8000));
+      }));
+      openPop('rv-clip', 'clipboard', tools);
+      return;
+    }
     closePop();
     pushClipboard(false);
     stage.focus();
@@ -2246,7 +2298,7 @@ const KagazRemoteView = (() => {
       ? "Smoother lets the device send areas of many colours as JPEG, when its VNC server can."
       : "Over Remote Desktop the computer suits its picture to the connection and draws its screen at this window's size.");
     // What cannot be chosen here is not offered.
-    const parts = chooses ? [slider, autoLabel, sizeLabel] : [];
+    const parts = chooses ? [slider, autoLabel, sizeLabel] : [sizeLabel];
     // A Windows computer reached over Remote Desktop can draw and encode
     // its screen with its graphics chip (H.264): Windows' own settings,
     // which Kagaz can turn on there (Windows asks for an administrator).
@@ -2560,7 +2612,7 @@ const KagazRemoteView = (() => {
     hear("remote-received", (ev) => {
       const r = ev.payload || {};
       if (!cur) return;
-      const what = r.count === 1 ? "A file" : `${r.count} files`;
+      const what = r.count === 1 ? (PHONE ? "An item" : "A file") : `${r.count} ${PHONE ? "items" : "files"}`;
       if (!r.kept) {
         toast(r.why ? `Files from ${cur.device.name} could not be saved: ${r.why}` : `${what} from ${cur.device.name}: not saved.`, 0);
         log(`files from the device not kept, ${r.count}`);
@@ -2578,6 +2630,14 @@ const KagazRemoteView = (() => {
       if (!cur || cur.session == null) return;
       toast(`On ${cur.device.name}, press Enter in the Run box to start the helper.`, 20000);
       log("run box: line pasted, waiting for Enter there");
+    });
+    hear('remote-helper-terminal', () => {
+      if (cur) toast('In the Ubuntu terminal, check the Kagaz helper command and press Enter. Then choose Enable for this session in its small window. Install this Kagaz build on Ubuntu first if the command is unavailable.',0);
+    });
+    hear('remote-helper-status', ev => {
+      if (!cur || ev.payload?.session !== cur.session) return;
+      cur.helperWorkarea = ev.payload?.ready ? ev.payload.workarea : null;
+      toast(ev.payload?.ready ? 'Ubuntu session helper is ready for file dragging.' : 'Could not reach the Ubuntu session helper. Check that the session port is reachable, then start it again.',0);
     });
     hear("remote-close-asked", async () => {
       receiver.cancel(true);

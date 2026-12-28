@@ -63,6 +63,8 @@ const KagazRemoteSettings = (() => {
   // vnc (it can be connected over VNC), canRemember, and what to do with
   // a change: settings(next), user(name), remember(on).
   function device(d, o) {
+    const ubuntu = KagazRdpModes.unixHelper(d);
+    const sharing = d.rdp_mode === 'desktop-sharing';
     const settings = { ...(d.settings || {}) };
     const keep = () => o.settings({ ...settings });
     const screen = el("section", "set-section");
@@ -76,6 +78,7 @@ const KagazRemoteSettings = (() => {
         keep();
       });
       const sizeRow = el("div", "set-row");
+      if (sharing) size.disabled = true;
       const sizeLabel = el("label", "", "Size");
       sizeLabel.htmlFor = "remote-size";
       sizeRow.append(sizeLabel, size);
@@ -94,7 +97,9 @@ const KagazRemoteSettings = (() => {
           else settings.mute = true;
           keep();
         });
-      screen.append(sizeRow, older, sound, el("p", "muted small", "The computer suits its picture to the connection, and shows one screen sized for this window."));
+      screen.append(sizeRow, older, sound, el("p", "muted small", sharing
+        ? "Desktop Sharing mirrors Ubuntu’s existing monitor. Kagaz scales that picture; Remote Login can draw a separate desktop at the phone or window’s size."
+        : "The computer suits its picture to the connection, and shows one screen sized for this window."));
     } else {
       screen.append(el("h3", "", "Picture"));
       const picRow = el("div", "set-row");
@@ -156,9 +161,10 @@ const KagazRemoteSettings = (() => {
     if (o.rdp && !d.paired) {
       files.append(el("h3", "", "Files"));
       const ssh = (d.ways || []).some((w) => w.speaks === "ssh");
-      const ways = [["ask", "It asks where to save them"], ["open", "Their folder opens there"], ["clipboard", "On its clipboard, to paste"]];
+      const ways = ubuntu ? [["clipboard", "On its clipboard, to paste"]]
+        : [["ask", "It asks where to save them"], ["open", "Their folder opens there"], ["clipboard", "On its clipboard, to paste"]];
       if (ssh) ways.push(["ssh", "Over SSH, into a folder"]);
-      const how = settings.send_files || "ask";
+      const how = ubuntu && settings.send_files !== 'ssh' ? 'clipboard' : settings.send_files || "ask";
       const sshRow = el("div");
       const drawSsh = (v) => {
         sshRow.replaceChildren();
@@ -188,6 +194,7 @@ const KagazRemoteSettings = (() => {
         keep();
       }));
       files.append(howRow, sshRow);
+      if (ubuntu) files.append(el('p','muted small','Send files and folders over the RDP clipboard, then paste in Files. Native dragging uses Kagaz’s session helper on Ubuntu; it stops when the session ends.'));
       drawSsh(how);
       // A folder of this computer, shown there as a drive both ways.
       const shared = settings.shared_folder;
@@ -210,7 +217,7 @@ const KagazRemoteSettings = (() => {
         });
         pick.append(stop);
       }
-      files.append(setRow("Share a folder with it", shared ? `${shared}: a drive there, both ways, from the next connection` : "None: only files you send are shown there", pick));
+      if (!ubuntu) files.append(setRow("Share a folder with it", shared ? `${shared}: a drive there, both ways, from the next connection` : "None: only files you send are shown there", pick));
       // Files from it to here (its drop zone, copied there and pasted
       // here): where they go.
       const comes = settings.receive_files || "ask";

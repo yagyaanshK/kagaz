@@ -81,9 +81,18 @@ test('a custom port is applied to the selected mode', async () => {
   assert.deepEqual(call, { mode: 'standard', port: 4444 }); assert.equal(f.port.value, '4444');
 });
 
-test('Remote Login explains both its credentials and the current handoff limitation', async () => {
+test('Remote Login explains its credentials, handoff and the separate existing desktop', async () => {
   const f = fixture(async mode => ({ rdp_mode: mode, ways: [{ speaks: 'rdp', port: 3389 }] }));
   f.select.value = 'remote-login'; await f.select.emit('change');
   const text = f.root.children.map(n => n.textContent || '').join(' ');
-  assert.match(text, /Login Details first/); assert.match(text, /does not yet support the session handoff/);
+  assert.match(text, /Login Details first/); assert.match(text, /follows the session handoff/);
+  assert.match(text, /choose Desktop Sharing/);
+});
+
+test('Ubuntu file transfers use the RDP clipboard without offering a Windows helper', () => {
+  const { api } = fixture();
+  for (const d of [{ rdp_mode: 'desktop-sharing' }, { rdp_mode: 'remote-login', system: 'windows' }, { system: 'linux' }, { paired: true }]) {
+    assert(api.clipboardFiles(d)); assert(!api.windowsHelpers(d));
+  }
+  assert(!api.clipboardFiles({ system: 'windows' }));
 });

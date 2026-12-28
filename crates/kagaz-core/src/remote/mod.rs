@@ -13,6 +13,7 @@
 pub mod far;
 pub mod keys;
 pub mod link;
+pub mod helper;
 pub mod pair;
 pub mod pattern;
 #[cfg(not(target_os = "ios"))]

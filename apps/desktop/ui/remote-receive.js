@@ -1,6 +1,6 @@
-// Receiving Windows files on the notch below Kagaz's toolbar, over the
+// Receiving files on the notch below Kagaz's toolbar, over the
 // remote screen. The helper probes only there; ordinary drags within
-// the remote desktop stay with Windows. Nothing is copied until release.
+// the remote desktop stay with the computer. Nothing is copied until release.
 const KagazReceive = (() => {
   // All rectangles are in viewport coordinates. The notch's dotted area
   // must fit within the visible picture, even with letterboxing or pan.
@@ -45,17 +45,17 @@ const KagazReceive = (() => {
       end(r, false);
       if (session() !== r.session) { gesture = null; o.show(false, false); return; }
       o.release(r.point);
-      // Do not start another Windows press while the physical button is
+      // Do not start another remote press while the physical button is
       // still down after cancelling this gesture.
       if (gesture) gesture.failed = true;
       o.show(false, false);
       if (unavailable) o.unavailable();
-      else o.notice(why || 'Windows did not offer any files. Try dragging them again.');
+      else o.notice(why || 'The computer did not offer any files. Try dragging them again.');
     }
     function commit(r) {
       if (capture !== r || session() !== r.session || !r.ready || !r.id || !r.released) return;
       capture = null; clear(r);
-      // The local drop is the intent to copy. Cancel Explorer's original
+      // The local drop is the intent to copy. Cancel the original
       // drag before releasing its mouse, so it cannot drop somewhere else.
       o.release(r.point);
       o.show(false, false);
@@ -118,10 +118,10 @@ const KagazReceive = (() => {
           r.released = true;
           gesture = null;
           o.show(false, false);
-          o.notice('Getting the files from Windows…');
+          o.notice('Getting the files from the computer…');
           commit(r);
         }
-        // Keep the Windows drag held until the helper can supply its
+        // Keep the remote drag held until the helper can supply its
         // files. A fast release over the notch is remembered, not lost.
         return true;
       }

@@ -5,11 +5,17 @@ const KagazRdpModes = (() => {
   const help = {
     standard: 'The selected RDP service. For Ubuntu, choose Desktop Sharing or Remote Login to keep their sign-ins separate.',
     'desktop-sharing': 'Controls the desktop already open in Ubuntu. Enable Desktop Sharing there and use that tab’s Login Details. When Remote Login is also on, sharing usually uses port 3390.',
-    'remote-login': 'Ubuntu’s separate remote login service, usually on port 3389. Use that tab’s Login Details first, then your Ubuntu account on its login screen. Ubuntu may ask to end an existing session. Kagaz does not yet support the session handoff required by some Ubuntu versions.',
+    'remote-login': 'Ubuntu’s separate remote login service, usually on port 3389. Use that tab’s Login Details first, then your Ubuntu account on its login screen. Kagaz follows the session handoff. Ubuntu may ask to end an existing local session; choose Desktop Sharing to control the desktop already open there.',
   };
   let serial = 0;
   function windowsHelpers(d) {
     return !d.paired && (!d.rdp_mode || d.rdp_mode === 'standard') && (!d.system || d.system === 'windows');
+  }
+  function clipboardFiles(d) {
+    return !!d.paired || !windowsHelpers(d);
+  }
+  function unixHelper(d) {
+    return !d.paired && (d.system === 'linux' || ['desktop-sharing','remote-login'].includes(d.rdp_mode));
   }
   function describe(d, speaks = 'rdp') {
     const way = d.ways?.find(w => w.speaks === speaks);
@@ -65,5 +71,5 @@ const KagazRdpModes = (() => {
     draw();
     return section;
   }
-  return { create, describe, windowsHelpers };
+  return { create, describe, windowsHelpers, clipboardFiles, unixHelper };
 })();

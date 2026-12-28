@@ -647,6 +647,63 @@ pub fn save_path(name: &str) -> Result<String, String> {
 }
 
 #[derive(Serialize)]
+struct RemoteFilesArgs {
+    action: &'static str,
+    sources: Vec<String>,
+    folder: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ImportedRemoteFiles {
+    pub paths: Vec<PathBuf>,
+    pub batch: PathBuf,
+}
+
+pub fn import_remote_files(app: &AppHandle, sources: Vec<String>) -> Result<ImportedRemoteFiles, String> {
+    phone(app)?.run_mobile_plugin("remoteFiles", RemoteFilesArgs { action: "import", sources, folder: None, label: None })
+        .map_err(|_| "Could not read the selected files on this phone.".into())
+}
+
+#[derive(Deserialize)]
+pub struct SavedRemoteFiles {
+    pub count: usize,
+    pub location: String,
+    pub folder: Option<String>,
+}
+
+pub fn publish_remote_files(app: &AppHandle, sources: Vec<String>) -> Result<SavedRemoteFiles, String> {
+    let mut chosen = super::saving::phone_folder();
+    // SAF preserves folders, including empty ones, without broad storage access.
+    if chosen.is_none() && sources.iter().any(|p| Path::new(p).is_dir()) {
+        chosen = pick_folder(app)?;
+        if chosen.is_none() { return Err("Saving was cancelled. Tap Get copied files to try again.".into()); }
+    }
+    let result = phone(app)?.run_mobile_plugin("remoteFiles", RemoteFilesArgs {
+        action: "save", sources, folder: chosen.as_ref().map(|v| v.0.clone()), label: chosen.as_ref().map(|v| v.1.clone()),
+    }).map_err(|_| "Could not save the received files. Check storage space and folder access, then try again.".into());
+    result
+}
+
+pub fn show_remote_folder(app: &AppHandle, folder: String) -> Result<(), String> {
+    phone(app)?.run_mobile_plugin::<()>("showDownloads", FolderArgs { folder: Some(folder) }).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize, Default)]
+pub struct RemoteClipboard {
+    pub text: Option<String>,
+    pub picture: Option<PathBuf>,
+}
+
+pub fn remote_clipboard(app: &AppHandle, action: &'static str, text: Option<String>, picture: Option<String>) -> Result<RemoteClipboard, String> {
+    #[derive(Serialize)]
+    struct Args { action: &'static str, text: Option<String>, picture: Option<String> }
+    let value: Option<RemoteClipboard> = phone(app)?.run_mobile_plugin("remoteClipboard", Args { action, text, picture })
+        .map_err(|_| "The phone clipboard is unavailable. Return to Kagaz and try again.".to_string())?;
+    Ok(value.unwrap_or_default())
+}
+
+#[derive(Serialize)]
 struct ListenArgs {
     on: bool,
 }

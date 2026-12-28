@@ -189,6 +189,84 @@ struct Open {
     password: Option<String>,
     /// The session's folder of files sent through a drive, where it has one.
     sent: Option<std::path::PathBuf>,
+    windows_helpers: bool,
+    unix_helper: Option<Arc<Mutex<UnixHelper>>>,
+    receive_files: Arc<AtomicBool>,
+    #[cfg(target_os = "android")]
+    uploads: Mutex<Vec<std::path::PathBuf>>,
+    #[cfg(target_os = "android")]
+    received: Mutex<Vec<Vec<String>>>,
+    #[cfg(target_os = "android")]
+    saving: Arc<AtomicBool>,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Some(helper) = &self.unix_helper {
+            if let Ok(mut helper) = helper.lock() { helper.client = None; }
+        }
+        #[cfg(target_os = "android")]
+        for batch in self.uploads.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            let _ = std::fs::remove_dir_all(batch);
+        }
+    }
+}
+
+#[derive(Default)]
+struct UnixHelper {
+    expected: Option<String>,
+    client: Option<Arc<Mutex<remote::helper::Client>>>,
+    receive: Option<String>,
+    drag: Option<String>,
+}
+
+fn unix_command(app: &AppHandle, session: u64, command: remote::helper::Command) -> Result<serde_json::Value, String> {
+    let helper = app.state::<Viewers>().with(session, |o| o.unix_helper.clone())?
+        .ok_or("This session does not use the Ubuntu helper.")?;
+    let client = helper.lock().unwrap_or_else(|e| e.into_inner()).client.clone()
+        .ok_or("Start Kagaz’s session helper on Ubuntu first, then try again.")?;
+    let result = client.lock().unwrap_or_else(|e| e.into_inner()).command(command)
+        .map_err(|_| "The Ubuntu session helper did not answer. Start it again and check that its session port is reachable.".to_string());
+    result
+}
+
+fn open_device(app: &AppHandle, session: u64) -> String {
+    app.state::<Viewers>().with(session, |o| o.device.clone()).unwrap_or_default()
+}
+
+fn unix_announcement(app: &AppHandle, session: u64, text: &str) -> bool {
+    if !text.starts_with(remote::helper::NOTICE) { return false; }
+    let Ok((helper, address, window)) = app.state::<Viewers>().with(session, |o| (o.unix_helper.clone(), o.address, o.window.clone())) else { return true };
+    let Some(helper) = helper else { return true };
+    let ready = {
+        let mut state = helper.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(expected) = state.expected.as_deref() else { return true };
+        let Some(ready) = remote::helper::Ready::parse(text, expected) else { return true };
+        state.expected = None;
+        ready
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        use tauri::Emitter;
+        let result = remote::helper::Client::connect(address, &ready, Duration::from_secs(3));
+        let Ok(mut client) = result else {
+            let _ = app.emit_to(&window, "remote-helper-status", serde_json::json!({"session":session,"ready":false}));return;
+        };
+        let workarea=app.state::<Viewers>().with(session,|o|{let (w,h)=o.screen.size();[w,h]}).ok()
+            .and_then(|screen|client.command(remote::helper::Command::Workarea{screen}).ok())
+            .and_then(|value|serde_json::from_value::<[i32;4]>(value["rect"].clone()).ok());
+        let client = Arc::new(Mutex::new(client));
+        if app.state::<Viewers>().with(session, |_| ()).is_err() { return; }
+        helper.lock().unwrap_or_else(|e| e.into_inner()).client = Some(client.clone());
+        let _ = app.emit_to(&window, "remote-helper-status", serde_json::json!({"session":session,"ready":true,"workarea":workarea}));
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            if app.state::<Viewers>().with(session, |_| ()).is_err() { break; }
+            if client.lock().unwrap_or_else(|e| e.into_inner()).command(remote::helper::Command::Ping).is_err() { break; }
+        }
+        helper.lock().unwrap_or_else(|e| e.into_inner()).client = None;
+    });
+    true
 }
 
 /// The sessions open, in whichever window each is shown.
@@ -409,18 +487,51 @@ fn set_clipboard_files(_app: &AppHandle, _paths: Vec<String>) -> bool {
 }
 
 // The clipboard of the other systems comes with their viewers.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn clipboard_now(_app: &AppHandle) -> Copied {
     Copied::default()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn set_clipboard(_app: &AppHandle, _text: Option<String>, _png: Option<Vec<u8>>) -> bool {
     false
 }
 
 /// Does this build carry the clipboard between here and the device?
-const CLIPBOARD_HERE: bool = cfg!(target_os = "linux");
+const CLIPBOARD_HERE: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+#[cfg(target_os = "android")]
+fn clipboard_now(app: &AppHandle) -> Copied {
+    let Ok(copied) = super::mobile::remote_clipboard(app, "get", None, None) else { return Copied::default() };
+    let png = copied.picture.and_then(|path| {
+        let bytes = std::fs::read(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        let bytes = bytes.filter(|b| b.len() <= MOST_PICTURE)?;
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(MOST_PICTURE as u64);
+        limits.max_image_width = Some(8192); limits.max_image_height = Some(8192);
+        reader.limits(limits);
+        let image = reader.decode().ok()?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(out.into_inner())
+    });
+    Copied { text: copied.text, png }
+}
+
+#[cfg(target_os = "android")]
+fn set_clipboard(app: &AppHandle, text: Option<String>, png: Option<Vec<u8>>) -> bool {
+    let picture = png.and_then(|png| {
+        if png.len() > MOST_PICTURE { return None; }
+        let dir = kagaz_core::paths::cache_dir().join("remote-clipboard");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(format!("{}.png", uuid::Uuid::new_v4()));
+        std::fs::write(&path, png).ok()?;
+        Some(path.to_string_lossy().to_string())
+    });
+    super::mobile::remote_clipboard(app, "set", text, picture).is_ok()
+}
 
 /// Take what changes on the session's screen to the page until either
 /// side ends it.
@@ -432,6 +543,7 @@ type Pipe = ();
 
 fn forward(app: AppHandle, id: u64, session: remote::Session, channel: Channel<InvokeResponseBody>, open: &Open, pipe: Option<Pipe>) {
     let (unpainted, stop) = (open.unpainted.clone(), open.stop.clone());
+    let (receive_files, window) = (open.receive_files.clone(), open.window.clone());
     std::thread::spawn(move || {
         let mut seq = 0u32;
         // The page opens the pipe as soon as it hears of it; a page that
@@ -479,6 +591,7 @@ fn forward(app: AppHandle, id: u64, session: remote::Session, channel: Channel<I
             for event in taken.events {
                 let (packet, last) = match event {
                     Event::Clipboard(text) => {
+                        if unix_announcement(&app, id, &text) { continue; }
                         let characters = text.chars().count();
                         let kept = set_clipboard(&app, Some(text), None);
                         let news = serde_json::json!({ "type": "clipboard", "characters": characters, "kept": kept });
@@ -496,7 +609,32 @@ fn forward(app: AppHandle, id: u64, session: remote::Session, channel: Channel<I
                         // Files copied on the device, here now: on this
                         // computer's clipboard, for a paste in a folder.
                         if let remote::Sending::Fetched { paths, .. } = &how {
-                            set_clipboard_files(&app, paths.clone());
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if receive_files.swap(false, Ordering::AcqRel) {
+                                use tauri::Emitter;
+                                let (app, window, paths) = (app.clone(), window.clone(), paths.clone());
+                                let device = open_device(&app, id);
+                                std::thread::spawn(move || {
+                                    let lot = kagaz_core::paths::cache_dir().join("helper-received").join(uuid::Uuid::new_v4().to_string());
+                                    let result = std::fs::create_dir_all(&lot).and_then(|_| {
+                                        for path in paths {
+                                            let from = std::path::Path::new(&path);
+                                            let name = from.file_name().ok_or_else(|| std::io::Error::other("Unusable received name"))?;
+                                            std::fs::rename(from, lot.join(name))?;
+                                        }
+                                        Ok(())
+                                    });
+                                    if result.is_ok() { arrived(&app, &window, &device, &lot); }
+                                    else { let _ = app.emit_to(&window,"remote-received",serde_json::json!({"count":0,"kept":false,"why":"Could not save the received files. Try Get copied files again."})); }
+                                });
+                            } else { set_clipboard_files(&app, paths.clone()); }
+                            #[cfg(target_os = "android")]
+                            {
+                                let _ = app.state::<Viewers>().with(id, |o| {
+                                    o.received.lock().unwrap_or_else(|e| e.into_inner()).push(paths.clone());
+                                });
+                                save_phone_received(&app, id);
+                            }
                         }
                         let mut news = serde_json::to_value(&how).unwrap_or_default();
                         news["type"] = "sending".into();
@@ -619,7 +757,7 @@ pub async fn remote_connect(
             accept_new: accept_certificate,
         };
         let view = view.map(|(width, height, scale)| View { width, height, scale, video });
-        let session = session::open(
+        let mut session = session::open(
             answer.addr,
             answer.way,
             &sign_in,
@@ -635,6 +773,7 @@ pub async fn remote_connect(
             OpenError::CertificateChanged => Failed::Certificate,
             other => Failed::other(format!("{}: {other}", device.name)),
         })?;
+        if device.rdp_mode == remote::store::RdpMode::DesktopSharing { session.info.resizes = false; }
         // It let the person in: who signed in is the device's from now
         // on, and the certificate it showed is the one to expect (the
         // first, or the new one the person took).
@@ -690,6 +829,16 @@ pub async fn remote_connect(
             user: sign_in.user.clone(),
             password: if device.paired { None } else { sign_in.password.clone() },
             sent: session.info.sent.clone(),
+            windows_helpers: device.windows_rdp_helpers(),
+            unix_helper: (!device.paired && (device.system == "linux" || device.rdp_mode != remote::store::RdpMode::Standard))
+                .then(|| Arc::new(Mutex::new(UnixHelper::default()))),
+            receive_files: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "android")]
+            uploads: Mutex::new(Vec::new()),
+            #[cfg(target_os = "android")]
+            received: Mutex::new(Vec::new()),
+            #[cfg(target_os = "android")]
+            saving: Arc::new(AtomicBool::new(false)),
         };
         let (width, height) = session.screen.size();
         // A paired computer is asked, every time, where it can be reached
@@ -881,6 +1030,19 @@ pub struct Sent {
     folder: Option<String>,
 }
 
+fn file_send_method<'a>(paired: bool, helpers: bool, chosen: Option<&'a str>, dropped: bool, drive: bool) -> &'a str {
+    match chosen {
+        _ if paired => "clipboard",
+        Some("ssh") => "ssh",
+        _ if !helpers => "clipboard",
+        Some("clipboard") => "clipboard",
+        _ if dropped && drive => "drop",
+        Some("ask" | "open") if drive => chosen.unwrap_or("ask"),
+        _ if drive => "ask",
+        _ => "clipboard",
+    }
+}
+
 /// Send files to the device, the way chosen for it (`how`, else its
 /// setting): on its clipboard to be pasted; through the session's Kagaz
 /// drive, with the computer asking where to save them or opening their
@@ -903,19 +1065,10 @@ pub async fn remote_send_files(
             .with(session, |o| (o.device.clone(), o.sent.clone(), o.window.clone(), o.input.clone(), o.numbers.clone()))?;
         let device = Devices::load(&Devices::default_path()).ok().and_then(|d| d.find(&device_id).ok().cloned());
         let paired = device.as_ref().is_some_and(|d| d.paired);
+        let helpers = app.state::<Viewers>().with(session, |o| o.windows_helpers)?;
         let chosen = how.or_else(|| device.as_ref().and_then(|d| d.settings.send_files.clone()));
-        let how = match chosen.as_deref() {
-            _ if paired => "clipboard",
-            // Dropped: where they were let go, unless they are to be
-            // pasted there.
-            Some("clipboard") => "clipboard",
-            _ if at.is_some() && sent.is_some() => "drop",
-            Some("ask" | "open") if sent.is_some() => chosen.as_deref().unwrap_or("ask"),
-            Some("ssh") => "ssh",
-            _ if sent.is_some() => "ask",
-            _ => "clipboard",
-        }
-        .to_string();
+        let how = file_send_method(paired, helpers, chosen.as_deref(), at.is_some(), sent.is_some()).to_string();
+        #[cfg(not(target_os = "android"))]
         let paths: Vec<std::path::PathBuf> = match paths {
             Some(paths) => paths.into_iter().map(Into::into).collect(),
             None => {
@@ -923,6 +1076,26 @@ pub async fn remote_send_files(
                 let picked = app.dialog().file().set_title("Send to the device").blocking_pick_files();
                 picked.unwrap_or_default().into_iter().filter_map(|p| p.into_path().ok()).collect()
             }
+        };
+        #[cfg(target_os = "android")]
+        let paths: Vec<std::path::PathBuf> = {
+            let picked = match paths {
+                Some(paths) => paths,
+                None => {
+                    use tauri_plugin_dialog::DialogExt;
+                    app.dialog().file().set_title("Send to the device").blocking_pick_files()
+                        .unwrap_or_default().into_iter().map(|p| p.to_string()).collect()
+                }
+            };
+            if picked.is_empty() { return Ok(Sent::default()); }
+            let imported = super::mobile::import_remote_files(&app, picked)?;
+            if let Err(error) = app.state::<Viewers>().with(session, |o| {
+                o.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(imported.batch.clone());
+            }) {
+                let _ = std::fs::remove_dir_all(imported.batch);
+                return Err(error);
+            }
+            imported.paths
         };
         if paths.is_empty() {
             return Ok(Sent::default());
@@ -1108,12 +1281,12 @@ fn incoming_marker(name: &str) -> Option<(Incoming, &str)> {
 /// A lot of files from the computer, moved where its device's setting
 /// says: Downloads, a folder chosen once, or (unless said) a folder the
 /// person chooses now. The page is told where they went.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn arrived(app: &AppHandle, window: &str, device_id: &str, lot: &std::path::Path) {
     use tauri::Emitter;
     let count = std::fs::read_dir(lot).map(|e| e.count()).unwrap_or(0);
     if count == 0 {
-        let _ = app.emit_to(window, "remote-received", serde_json::json!({ "count": 0, "kept": false, "why": "Windows reported a completed transfer, but no files arrived. Drop them again and check the message on Windows." }));
+        let _ = app.emit_to(window, "remote-received", serde_json::json!({ "count": 0, "kept": false, "why": "The computer reported a completed transfer, but no files arrived. Drop them again and check the message there." }));
         return;
     }
     let device = Devices::load(&Devices::default_path()).ok().and_then(|d| d.find(device_id).ok().cloned());
@@ -1159,7 +1332,42 @@ fn arrived(app: &AppHandle, window: &str, device_id: &str, lot: &std::path::Path
 /// elsewhere); `big`: whatever their size (the person said so).
 #[tauri::command]
 pub fn remote_fetch_their_files(app: AppHandle, session: u64, big: Option<bool>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    if app.state::<Viewers>().with(session, |o| !o.received.lock().unwrap_or_else(|e| e.into_inner()).is_empty())? {
+        save_phone_received(&app, session);
+        return Ok(());
+    }
     app.state::<Viewers>().with(session, |o| o.input.send(Input::TheirFiles { big: big.unwrap_or(false) }))
+}
+
+#[cfg(target_os = "android")]
+fn save_phone_received(app: &AppHandle, session: u64) {
+    let Ok((window, saving)) = app.state::<Viewers>().with(session, |o| (o.window.clone(), o.saving.clone())) else { return };
+    if saving.swap(true, Ordering::AcqRel) { return; }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        use tauri::Emitter;
+        let mut failed = false;
+        loop {
+            let paths = app.state::<Viewers>().with(session, |o| o.received.lock().unwrap_or_else(|e| e.into_inner()).first().cloned()).ok().flatten();
+            let Some(paths) = paths else { break };
+            let result = super::mobile::publish_remote_files(&app, paths.clone());
+            let (news, success) = match result {
+                Ok(saved) => (serde_json::json!({ "count": saved.count, "kept": true, "folder": saved.location, "first": saved.folder }), true),
+                Err(why) => (serde_json::json!({ "count": 0, "kept": false, "why": why }), false),
+            };
+            let _ = app.emit_to(&window, "remote-received", news);
+            if !success { failed = true; break; }
+            let _ = app.state::<Viewers>().with(session, |o| {
+                let mut pending = o.received.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.first() == Some(&paths) { pending.remove(0); }
+            });
+        }
+        saving.store(false, Ordering::Release);
+        if !failed && app.state::<Viewers>().with(session, |o| !o.received.lock().unwrap_or_else(|e| e.into_inner()).is_empty()).unwrap_or(false) {
+            save_phone_received(&app, session);
+        }
+    });
 }
 
 /// A drag made on the computer has left the session's window here with
@@ -1174,6 +1382,7 @@ pub fn remote_fetch_their_files(app: AppHandle, session: u64, big: Option<bool>)
 #[tauri::command]
 pub async fn remote_drag_out(window: tauri::WebviewWindow, session: u64) -> Result<Option<usize>, String> {
     let app = window.app_handle().clone();
+    if !app.state::<Viewers>().with(session, |o| o.windows_helpers)? { return Ok(None); }
     blocking(move || {
         #[cfg(target_os = "linux")]
         {
@@ -1270,6 +1479,8 @@ fn file_uri(path: &str) -> String {
 /// The viewer owns the drop target; the helper must not show its own box.
 #[tauri::command]
 pub fn remote_receive_enable(app: AppHandle, session: u64) -> Result<bool, String> {
+    if app.state::<Viewers>().with(session, |o| o.unix_helper.is_some())? { return Ok(true); }
+    if !app.state::<Viewers>().with(session, |o| o.windows_helpers)? { return Ok(false); }
     if let Some(sent) = app.state::<Viewers>().with(session, |o| o.sent.clone())? {
         let dir = sent.join(".kagaz");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1293,7 +1504,34 @@ fn receive_take(session: u64, id: &str) -> Option<std::path::PathBuf> {
 /// At the toolbar, ask the Windows helper for this drag's file list. It
 /// briefly probes the drag and then gets out of its way; no copy yet.
 #[tauri::command]
-pub async fn remote_receive_begin(app: AppHandle, session: u64) -> Result<Option<String>, String> {
+pub async fn remote_receive_begin(app: AppHandle, session: u64, area: Option<[i32; 4]>) -> Result<Option<String>, String> {
+    if app.state::<Viewers>().with(session, |o| o.unix_helper.is_some())? {
+        return blocking(move || {
+            use remote::helper::Command;
+            use tauri::Emitter;
+            let rect = area.ok_or("The receive target is outside the remote picture.")?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let screen = app.state::<Viewers>().with(session,|o|{let (w,h)=o.screen.size();[w,h]})?;
+            unix_command(&app, session, Command::Receive { id: id.clone(), rect, screen })?;
+            let (helper, window) = app.state::<Viewers>().with(session, |o| (o.unix_helper.clone().unwrap(), o.window.clone()))?;
+            helper.lock().unwrap_or_else(|e| e.into_inner()).receive = Some(id.clone());
+            let probe = id.clone();
+            std::thread::spawn(move || {
+                let end = std::time::Instant::now() + Duration::from_secs(4);
+                loop {
+                    if helper.lock().unwrap_or_else(|e| e.into_inner()).receive.as_deref() != Some(probe.as_str()) { break; }
+                    let count = unix_command(&app, session, Command::ReceiveStatus { id: probe.clone() }).ok()
+                        .and_then(|v| v["count"].as_u64()).unwrap_or(0);
+                    if count > 0 || std::time::Instant::now() >= end {
+                        let _ = app.emit_to(&window,"remote-receive-ready",serde_json::json!({"session":session,"id":probe,"count":count}));break;
+                    }
+                    std::thread::sleep(Duration::from_millis(70));
+                }
+            });
+            Ok(Some(id))
+        }).await;
+    }
+    if !app.state::<Viewers>().with(session, |o| o.windows_helpers)? { return Ok(None); }
     blocking(move || {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1338,7 +1576,26 @@ pub async fn remote_receive_begin(app: AppHandle, session: u64) -> Result<Option
 /// Only a release on the toolbar commits the copy. Leaving it or
 /// cancelling the gesture discards the helper's prepared list.
 #[tauri::command]
-pub fn remote_receive_end(session: u64, id: String, keep: bool) -> Result<(), String> {
+pub async fn remote_receive_end(app: AppHandle, session: u64, id: String, keep: bool) -> Result<(), String> {
+    if app.state::<Viewers>().with(session, |o| o.unix_helper.is_some())? {
+        return blocking(move || {
+            let helper = app.state::<Viewers>().with(session, |o| o.unix_helper.clone().unwrap())?;
+            {
+                let mut state = helper.lock().unwrap_or_else(|e| e.into_inner());
+                if state.receive.as_deref() != Some(id.as_str()) { return Ok(()); }
+                state.receive = None;
+            }
+            if keep {
+                unix_command(&app, session, remote::helper::Command::ReceiveCommit { id })?;
+                std::thread::sleep(Duration::from_millis(350));
+                app.state::<Viewers>().with(session, |o| {
+                    o.receive_files.store(true, Ordering::Release);
+                    o.input.send(Input::TheirFiles { big: true });
+                })?;
+            } else { unix_command(&app, session, remote::helper::Command::ReceiveCancel { id })?; }
+            Ok(())
+        }).await;
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(sent) = receive_take(session, &id) {
         if keep {
@@ -1357,6 +1614,10 @@ pub fn remote_receive_end(session: u64, id: String, keep: bool) -> Result<(), St
 /// drive (no Remote Desktop to Windows, a computer running Kagaz).
 #[tauri::command]
 pub fn remote_helper_running(app: AppHandle, session: u64) -> bool {
+    if let Ok(Some(helper)) = app.state::<Viewers>().with(session, |o| o.unix_helper.clone()) {
+        return helper.lock().unwrap_or_else(|e| e.into_inner()).client.is_some();
+    }
+    if app.state::<Viewers>().with(session, |o| o.windows_helpers).ok() != Some(true) { return false; }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let sent = app.state::<Viewers>().with(session, |o| o.sent.clone()).ok().flatten();
@@ -1373,6 +1634,37 @@ pub fn remote_helper_running(app: AppHandle, session: u64) -> bool {
 /// files from it), from Windows' Run box unless it runs already.
 #[tauri::command]
 pub async fn remote_helper_start(app: AppHandle, session: u64) -> Result<(), String> {
+    if let Some(helper) = app.state::<Viewers>().with(session, |o| o.unix_helper.clone())? {
+        return blocking(move || {
+            use tauri::Emitter;
+            let token = remote::helper::token();
+            let (input, window) = app.state::<Viewers>().with(session, |o| (o.input.clone(),o.window.clone()))?;
+            {
+                let mut helper = helper.lock().unwrap_or_else(|e| e.into_inner());
+                if helper.client.is_some() { return Ok(()); }
+                helper.expected = Some(token.clone());
+            }
+            let line = format!("kagaz-desktop --session-helper {token}");
+            let clipboard = input.hold_clipboard(&line)?;
+            // Open Ubuntu's terminal; the person presses Enter after seeing
+            // the command. Never run commands in an unknown focused window.
+            for (key, code, down) in [("Control","ControlLeft",true),("Alt","AltLeft",true),("t","KeyT",true),
+                ("t","KeyT",false),("Alt","AltLeft",false),("Control","ControlLeft",false)] {
+                input.send(Input::Key { key:key.into(),code:code.into(),down });
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            for (key, code, down) in [("Control","ControlLeft",true),("Shift","ShiftLeft",true),("v","KeyV",true),
+                ("v","KeyV",false),("Shift","ShiftLeft",false),("Control","ControlLeft",false)] {
+                input.send(Input::Key { key:key.into(),code:code.into(),down });
+            }
+            if !clipboard.wait_read(Duration::from_secs(4)) {
+                return Err("Ubuntu did not paste the helper command. Open its terminal and start the helper again.".into());
+            }
+            std::thread::sleep(Duration::from_millis(400));drop(clipboard);
+            let _ = app.emit_to(&window,"remote-helper-terminal",());
+            Ok(())
+        }).await;
+    }
     blocking(move || {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1404,6 +1696,47 @@ static DRAGS: Mutex<Vec<(String, std::path::PathBuf, String)>> = Mutex::new(Vec:
 /// one whose files are to be pasted, a session without a drive).
 #[tauri::command]
 pub async fn remote_drag_begin(app: AppHandle, session: u64, paths: Vec<String>) -> Result<Option<String>, String> {
+    if app.state::<Viewers>().with(session, |o| o.unix_helper.is_some())? {
+        return blocking(move || {
+            use remote::helper::Command;
+            use tauri::Emitter;
+            let id = uuid::Uuid::new_v4().to_string();
+            let (helper, input, window) = app.state::<Viewers>().with(session, |o| (o.unix_helper.clone().unwrap(),o.input.clone(),o.window.clone()))?;
+            if helper.lock().unwrap_or_else(|e| e.into_inner()).client.is_none() {
+                return Err("Start Kagaz’s session helper on Ubuntu to drop files into its applications. Send files can also offer them to paste in a folder.".into());
+            }
+            let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+            input.send(Input::Files(paths.clone()));
+            helper.lock().unwrap_or_else(|e| e.into_inner()).drag = Some(id.clone());
+            let probe = id.clone();
+            std::thread::spawn(move || {
+                let prepared = (|| -> Result<(),String> {
+                    std::thread::sleep(Duration::from_millis(350));
+                    let screen=app.state::<Viewers>().with(session,|o|{let (w,h)=o.screen.size();[w,h]})?;
+                    unix_command(&app,session,Command::PrepareDrag { id:probe.clone(),screen })?;
+                    let end = std::time::Instant::now()+Duration::from_secs(4);
+                    loop {
+                        if helper.lock().unwrap_or_else(|e| e.into_inner()).drag.as_deref() != Some(probe.as_str()) { return Err("Drag cancelled".into()); }
+                        let count = unix_command(&app,session,Command::DragStatus { id:probe.clone() })?["count"].as_u64().unwrap_or(0);
+                        if count > 0 { break; }
+                        if std::time::Instant::now()>=end { return Err("Ubuntu has not received the offered file list. Try Send files and paste in a folder.".into()); }
+                        std::thread::sleep(Duration::from_millis(70));
+                    }
+                    unix_command(&app,session,Command::StartDrag {
+                        id:probe.clone(), names:(0..paths.len()).map(|n| format!("Selected item {}", n+1)).collect(), x:0,y:0,
+                    })?;
+                    Ok(())
+                })();
+                let news = match prepared {
+                    Ok(())=>serde_json::json!({"id":probe}),
+                    Err(why)=>serde_json::json!({"id":probe,"failed":why}),
+                };
+                let _ = app.emit_to(&window,"remote-drag-ready",news);
+            });
+            Ok(Some(id))
+        }).await;
+    }
+    if !app.state::<Viewers>().with(session, |o| o.windows_helpers)? { return Ok(None); }
     blocking(move || {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1468,6 +1801,30 @@ pub struct DragEnd {
 /// files are saved where that was, the way Send files does.
 #[tauri::command]
 pub async fn remote_drag_end(app: AppHandle, session: u64, id: String, pressed: bool, at: Option<(i32, i32)>) -> Result<DragEnd, String> {
+    if let Some(helper) = app.state::<Viewers>().with(session, |o| o.unix_helper.clone())? {
+        return blocking(move || {
+            use remote::helper::Command;
+            {
+                let mut helper = helper.lock().unwrap_or_else(|e| e.into_inner());
+                if helper.drag.as_deref() != Some(id.as_str()) { return Ok(DragEnd {how:"none".into(),effect:0}); }
+                helper.drag = None;
+            }
+            if pressed {
+                let end = std::time::Instant::now()+Duration::from_secs(5);
+                loop {
+                    let state = unix_command(&app,session,Command::DragStatus {id:id.clone()})?;
+                    if state["done"]==true {
+                        return Ok(DragEnd {how:"drop".into(),effect:state["effect"].as_i64().unwrap_or(0) as i32});
+                    }
+                    if std::time::Instant::now()>=end { break; }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+            unix_command(&app,session,Command::CancelDrag {id})?;
+            let _ = at;
+            Ok(DragEnd {how:"none".into(),effect:0})
+        }).await;
+    }
     blocking(move || {
         let drag = {
             let mut drags = DRAGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1596,6 +1953,9 @@ fn run_there(app: &AppHandle, window: &str, input: &kagaz_core::remote::InputSen
 /// what to do next.
 #[tauri::command]
 pub async fn remote_graphics(app: AppHandle, session: u64, on: bool) -> Result<String, String> {
+    if !app.state::<Viewers>().with(session, |o| o.windows_helpers)? {
+        return Err("Graphics encoding is managed by this computer's remote desktop service.".into());
+    }
     blocking(move || {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -2068,6 +2428,18 @@ pub fn remote_disconnect(viewers: tauri::State<'_, Viewers>, session: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ubuntu_files_never_start_a_windows_helper_even_with_an_old_drive_setting() {
+        for setting in [None, Some("ask"), Some("open"), Some("clipboard")] {
+            assert_eq!(super::file_send_method(false, false, setting, true, true), "clipboard");
+        }
+        assert_eq!(super::file_send_method(false, false, Some("ssh"), true, true), "ssh");
+        assert_eq!(super::file_send_method(true, false, Some("ssh"), false, false), "clipboard");
+        assert_eq!(super::file_send_method(false, true, None, true, true), "drop");
+        assert_eq!(super::file_send_method(false, true, None, false, true), "ask");
+        assert_eq!(super::file_send_method(false, true, None, false, false), "clipboard");
+    }
+
     use super::*;
 
     #[test]

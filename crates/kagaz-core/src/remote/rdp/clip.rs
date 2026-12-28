@@ -279,6 +279,8 @@ pub struct Offered {
     path: PathBuf,
     /// Its name as the computer sees it.
     pub name: String,
+    relative: Option<String>,
+    directory: bool,
     pub size: u64,
     /// When it was last changed, as Windows counts time.
     changed: Option<u64>,
@@ -333,56 +335,68 @@ pub(crate) fn numbered(name: &str, n: usize) -> String {
 }
 
 impl Offer {
-    /// The files at these paths, as they are now. A folder, or something
-    /// that cannot be read, is said by name.
+    /// Files and folders as they are now. Traversal is bounded and never
+    /// follows symbolic links into unselected trees.
     pub fn of(paths: &[PathBuf]) -> Result<Offer, String> {
-        if paths.is_empty() {
-            return Err("no file was chosen".into());
-        }
+        if paths.is_empty() { return Err("no file was chosen".into()); }
         let mut files: Vec<Offered> = Vec::new();
-        for path in paths {
-            let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-            let about = std::fs::metadata(path).map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => format!("{shown} is not there"),
-                std::io::ErrorKind::PermissionDenied => format!("{shown} may not be read"),
-                _ => format!("{shown} could not be read ({e})"),
+        fn collect(path: &std::path::Path, name: String, relative: Option<String>, depth: usize, files: &mut Vec<Offered>) -> Result<(), String> {
+            if depth > 32 || files.len() >= 10000 {
+                return Err("The selected folder tree is too large or too deep for clipboard transfer.".into());
+            }
+            let wire_name = relative.as_ref().map(|parent| format!("{parent}\\{name}")).unwrap_or_else(|| name.clone());
+            if wire_name.encode_utf16().count() > 259 {
+                return Err("A selected folder path is too long for RDP clipboard transfer.".into());
+            }
+            let about = std::fs::symlink_metadata(path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => format!("{name} is not there"),
+                std::io::ErrorKind::PermissionDenied => format!("{name} may not be read"),
+                _ => format!("{name} could not be read"),
             })?;
-            if about.is_dir() {
-                return Err(format!("{shown} is a folder; only files can be sent yet"));
+            if about.file_type().is_symlink() || (!about.is_dir() && !about.is_file()) {
+                return Err("Clipboard transfer supports regular files and folders; symbolic links and special files are not sent.".into());
             }
-            if !about.is_file() {
-                return Err(format!("{shown} is not a file"));
-            }
-            std::fs::File::open(path).map_err(|_| format!("{shown} may not be read"))?;
-            let plain = name_there(&shown);
-            let taken = |name: &str| files.iter().any(|f| f.name.to_lowercase() == name.to_lowercase());
-            let name = (1..)
-                .map(|n| if n == 1 { plain.clone() } else { numbered(&plain, n) })
-                .find(|name| !taken(name))
-                .expect("a number is free");
-            let changed = about
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                // Windows counts tenths of a microsecond from the year 1601.
+            let directory = about.is_dir();
+            if !directory { std::fs::File::open(path).map_err(|_| "A selected file could not be read.".to_string())?; }
+            let changed = about.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| (d.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(d.subsec_nanos() / 100));
             files.push(Offered {
-                path: path.clone(),
-                name,
-                size: about.len(),
-                changed,
-                sent: AtomicU64::new(0),
+                path: path.to_path_buf(), name, relative, directory,
+                size: if directory { 0 } else { about.len() }, changed, sent: AtomicU64::new(0),
             });
+            if directory {
+                let mut children: Vec<_> = std::fs::read_dir(path).map_err(|_| "A selected folder could not be read.".to_string())?
+                    .take(10001).collect::<Result<_, _>>().map_err(|_| "A selected folder could not be read.".to_string())?;
+                if children.len() > 10000 - files.len() { return Err("The selected folder contains too many entries for clipboard transfer.".into()); }
+                children.sort_by_key(|e| e.file_name());
+                let mut names: Vec<String> = Vec::new();
+                for child in children {
+                    let plain = name_there(&child.file_name().to_string_lossy());
+                    let shown = (1..).map(|n| if n == 1 { plain.clone() } else { numbered(&plain, n) })
+                        .find(|n| !names.iter().any(|old| old.to_lowercase() == n.to_lowercase())).expect("a number is free");
+                    names.push(shown.clone());
+                    collect(&child.path(), shown, Some(wire_name.clone()), depth + 1, files)?;
+                }
+            }
+            Ok(())
+        }
+        for path in paths {
+            let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
+            let plain = name_there(&shown);
+            let taken = |name: &str| files.iter().any(|f| f.relative.is_none() && f.name.to_lowercase() == name.to_lowercase());
+            let name = (1..).map(|n| if n == 1 { plain.clone() } else { numbered(&plain, n) })
+                .find(|name| !taken(name)).expect("a number is free");
+            collect(path, name, None, 0, &mut files)?;
         }
         Ok(Offer { files })
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.files.iter().map(|f| f.name.clone()).collect()
+        self.files.iter().filter(|f| f.relative.is_none()).map(|f| f.name.clone()).collect()
     }
 
     pub fn bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.files.iter().fold(0u64, |total, f| total.saturating_add(f.size))
     }
 
     /// What the computer's clipboard is told of them: names, sizes, when
@@ -391,9 +405,10 @@ impl Offer {
         self.files
             .iter()
             .map(|f| {
-                let d = FileDescriptor::new(f.name.clone())
-                    .with_attributes(ClipboardFileAttributes::NORMAL)
-                    .with_file_size(f.size);
+                let mut d = FileDescriptor::new(f.name.clone())
+                    .with_attributes(if f.directory { ClipboardFileAttributes::DIRECTORY } else { ClipboardFileAttributes::NORMAL });
+                d.relative_path = f.relative.clone();
+                if !f.directory { d = d.with_file_size(f.size); }
                 match f.changed {
                     Some(at) => d.with_last_write_time(at),
                     None => d,
@@ -409,6 +424,7 @@ impl Offer {
         let Some(file) = usize::try_from(request.index).ok().and_then(|i| self.files.get(i)) else {
             return (failed(), None);
         };
+        if file.directory { return (failed(), None); }
         let taken = || Sending::Taken {
             name: file.name.clone(),
             size: file.size,
@@ -471,6 +487,48 @@ pub fn from_wire(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_and_empty_folders_roundtrip_with_nested_contents() {
+        let root = std::env::temp_dir().join(format!("kagaz-clip-folders-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("documents/empty")).unwrap();
+        std::fs::create_dir_all(root.join("documents/notes")).unwrap();
+        std::fs::write(root.join("documents/notes/a.txt"), b"synthetic data").unwrap();
+        let offer = Offer::of(&[root.join("documents")]).unwrap();
+        assert_eq!(offer.names(), ["documents"]);
+        assert_eq!(offer.bytes(), 14);
+        let descriptors = offer.descriptors();
+        assert_eq!(descriptors.len(), 4);
+        assert!(descriptors[0].attributes.unwrap().contains(ClipboardFileAttributes::DIRECTORY));
+        assert_eq!(descriptors[1].name, "empty");
+        assert_eq!(descriptors[1].relative_path.as_deref(), Some("documents"));
+        assert_eq!(descriptors[3].relative_path.as_deref(), Some("documents\\notes"));
+        let mut fetch = super::super::theirs::Fetch::new(descriptors, Some(1)).unwrap();
+        while let Some(request) = fetch.next(7).unwrap() {
+            let (response, _) = offer.answer(&request);
+            assert!(!response.is_error());
+            assert!(matches!(fetch.took(7, Some(response.data().to_vec())), super::super::theirs::Took::More));
+        }
+        assert!(fetch.finished());
+        assert!(fetch.dir.join("documents/empty").is_dir());
+        assert_eq!(std::fs::read(fetch.dir.join("documents/notes/a.txt")).unwrap(), b"synthetic data");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(fetch.dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_offers_never_follow_links_or_escape_the_selected_tree() {
+        let root = std::env::temp_dir().join(format!("kagaz-clip-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("selected")).unwrap();
+        std::fs::write(root.join("outside.txt"), b"not selected").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), root.join("selected/link")).unwrap();
+        assert!(Offer::of(&[root.join("selected")]).is_err());
+        std::fs::remove_file(root.join("selected/link")).unwrap();
+        std::os::unix::fs::symlink(root.join("selected"), root.join("selected/loop")).unwrap();
+        assert!(Offer::of(&[root.join("selected")]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn lines_end_the_way_each_side_keeps_them() {
