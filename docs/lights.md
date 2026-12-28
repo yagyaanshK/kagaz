@@ -57,6 +57,45 @@ order at a time goes out, and only the newest waits.
 Alexa and the brand's app go on working. A change made there shows in Kagaz
 within some seconds while the Lights page is open.
 
+## Over Bluetooth
+
+Some Tuya lights are **combo devices**: Bluetooth and Wi-Fi in one. They can
+be found and driven over Bluetooth directly, with no cloud and no home
+network — the way Kagaz already does Atomberg fans. A light that is Bluetooth
+only for its first setup, and Wi-Fi for everything after, cannot; the two look
+alike until a light is probed.
+
+**Finding them over the air.** A combo light advertises with company id
+`0x07D0` (Tuya), service UUID `0xA201`, the short name `TY`, and service data
+of one `0x01` byte followed by the light's 16-character device id. Its
+manufacturer data carries a protocol version, a few flags (among them whether
+the light is already bound to an account) and an encrypted body. Kagaz's
+"Found over Bluetooth" card already lists these.
+
+**The control channel.** A combo light that is connected over Bluetooth
+exposes GATT service `0x1910` with two characteristics: `0x2b11`
+(write / write-without-response) for orders in, and `0x2b10` (notify) for
+status out. This is the same channel Tuya's own app uses.
+
+**But the channel is encrypted.** Unlike Atomberg's plain bytes, every order
+written to `0x2b11` is sealed with AES under a session key agreed per device
+at pairing, from the light's own secret. So Kagaz cannot simply write an
+on/off byte; it needs that key. There are two ways to it, and **Kagaz supports
+both**:
+
+1. **Pair in Kagaz.** Kagaz runs Tuya's Bluetooth pairing itself: it does the
+   handshake with the light, derives the session key, and from then on drives
+   the light over Bluetooth with nothing else involved — no account, no cloud,
+   no Wi-Fi. This is the fully local route and works for a light that has no
+   Wi-Fi at all, or when the network is down.
+2. **Key from the account.** The same account sign-in that gives each light's
+   Wi-Fi key (the three ways above) also yields what a Bluetooth session needs.
+   A light already connected to Kagaz over Wi-Fi can then be opened over
+   Bluetooth too — useful when it is in range but off the network.
+
+The data points are the same as over Wi-Fi (20 on, 22 brightness, and so on);
+only the transport and the sealing differ.
+
 ## Schedules
 
 A light's sheet has **Schedules**. Each schedule turns a light — or its whole
@@ -89,8 +128,13 @@ over. Away-from-home firing needs the cloud and is not done yet.
   pretend Tuya, and the page on the Ubuntu, Windows and Android layouts.
 - Schedule maths (sun times, the day mask, the fire window) is tested; a
   schedule firing on a real light is not tried yet.
+- A real Wipro bulb was probed over Bluetooth: it connects, and it exposes the
+  Tuya control service `0x1910` with `0x2b11` (write) and `0x2b10` (notify) —
+  so it is a combo device, drivable over Bluetooth. The advert carried company
+  id `0x07D0`, service UUID `0xA201` and the `0x01`-plus-device-id service data.
 - **Not yet:** the scan with a real app, a developer project with real
-  details, and changing a real light.
+  details, changing a real light over Wi-Fi, and the Bluetooth pairing
+  handshake and a Bluetooth order to a real light.
 
 ## Next
 

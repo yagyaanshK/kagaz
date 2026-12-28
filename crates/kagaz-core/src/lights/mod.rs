@@ -9,6 +9,10 @@ pub mod connect;
 pub mod store;
 pub mod schedule;
 pub mod wire;
+/// The same lights over Bluetooth, from this computer's own adapter. Not on
+/// Android, where the phone's Bluetooth is Kotlin's side.
+#[cfg(not(target_os = "android"))]
+pub mod ble;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

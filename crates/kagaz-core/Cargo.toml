@@ -122,6 +122,8 @@ ironrdp-rdpdr-native = "0.9"
 # tokio runtime runs each short exchange; the phone's Bluetooth is Kotlin's.
 btleplug = "0.13"
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+# Reading btleplug's notify stream (Tuya lights report over GATT notifications).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
