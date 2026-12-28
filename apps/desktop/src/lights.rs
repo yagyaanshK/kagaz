@@ -96,11 +96,24 @@ pub struct Connected {
     lights_now: usize,
     /// Devices of other kinds in the same account.
     others: usize,
+    /// Recognized lights for which the account did not supply a usable key.
+    keys_missing: usize,
+}
+
+fn available(mut haul: Haul) -> Result<(Haul, usize), String> {
+    let listed = haul.lights.len();
+    haul.lights.retain(|light| Keys::valid_key(&light.key));
+    let keys_missing = listed - haul.lights.len();
+    if listed > 0 && haul.lights.is_empty() {
+        return Err(format!("This account lists {listed} Wi-Fi light(s), but does not provide usable keys for local control. No lights were imported. Use a project that is already authorized for these devices, or a supplied device key."));
+    }
+    Ok((haul, keys_missing))
 }
 
 /// Keeps the keys, and lists the lights not listed yet by the names and
 /// rooms they have in their app. The person's own names here stay.
 fn take(haul: Haul) -> Result<Connected, String> {
+    let (haul, keys_missing) = available(haul)?;
     let good: Vec<_> = {
         let _list = LIST.lock().map_err(|e| e.to_string())?;
         let at = Keys::default_path();
@@ -123,7 +136,7 @@ fn take(haul: Haul) -> Result<Connected, String> {
         }
         Ok(())
     })?;
-    Ok(Connected { view, lights_now: good.len(), others: haul.others })
+    Ok(Connected { view, lights_now: good.len(), others: haul.others, keys_missing })
 }
 
 /// Starts a sign-in for the account with this user code: the picture for
@@ -510,6 +523,38 @@ pub fn start_schedules(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+
+    fn known(key: &str) -> super::connect::Known {
+        super::connect::Known {
+            id: "example-light".into(), name: "Test light".into(), room: String::new(),
+            key: key.into(), uuid: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_account_without_local_keys_is_not_reported_as_having_no_lights() {
+        let haul = super::Haul { lights: vec![known(""), known("invalid-key")], others: 0 };
+        let error = match super::available(haul) { Err(e) => e, Ok(_) => panic!("missing keys were accepted") };
+        assert!(error.contains("lists 2 Wi-Fi light(s)"));
+        assert!(error.contains("No lights were imported"));
+        assert!(!error.contains("example-light") && !error.contains("invalid-key"));
+    }
+
+    #[test]
+    fn missing_keys_are_counted_when_other_lights_can_be_imported() {
+        let haul = super::Haul { lights: vec![known("0123456789abcdef"), known(""), known("too-short")], others: 4 };
+        let (good, missing) = super::available(haul).unwrap();
+        assert_eq!(good.lights.len(), 1);
+        assert_eq!(missing, 2);
+        assert_eq!(good.others, 4);
+    }
+
+    #[test]
+    fn an_empty_light_account_is_distinct_from_missing_key_access() {
+        let (good, missing) = super::available(super::Haul { lights: vec![], others: 2 }).unwrap();
+        assert!(good.lights.is_empty());
+        assert_eq!((good.others, missing), (2, 0));
+    }
 
     fn request() -> super::QrSignIn {
         super::QrSignIn::begin("ExampleUser", &|_| Ok(serde_json::json!({"success":true,"result":{"qrcode":"example-token"}}))).unwrap()

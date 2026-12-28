@@ -226,9 +226,12 @@ impl Keys {
     pub fn get(&self, id: &str) -> Option<super::wire::Key> {
         self.keys.get(id)?.as_bytes().try_into().ok()
     }
+    pub fn valid_key(key: &str) -> bool {
+        key.len() == 16 && key.bytes().all(|b| b.is_ascii_graphic())
+    }
     /// False: not a light's key (16 plain characters).
     pub fn set(&mut self, id: &str, key: &str) -> bool {
-        let good = key.len() == 16 && key.bytes().all(|b| b.is_ascii_graphic());
+        let good = Self::valid_key(key);
         if good {
             self.keys.insert(id.into(), key.into());
         }

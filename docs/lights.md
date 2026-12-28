@@ -20,10 +20,11 @@ the account it was set up with knows.
 
 ## Connecting: three ways to the keys
 
-1. **The lights' own app scans a code.** The person types the user code
-   their app shows (Me, Settings, Account and Security), Kagaz shows a code,
-   the app scans it and asks to confirm. This is Tuya's "device sharing"
-   sign-in, the one Home Assistant uses. No password reaches Kagaz.
+1. **Smart Life or Tuya Smart scans a code.** The person types the user code
+   from the app and account that already contain their lights (Me, Settings,
+   Account and Security). Kagaz shows a code for that app to scan and confirm.
+   This is Tuya's "device sharing" sign-in, the one Home Assistant uses.
+   No password reaches Kagaz. It is not a general Wipro-account login.
 2. **The person's own Tuya developer project**, with its Access ID and Access
    Secret. Kagaz tries Tuya's data centres until one knows it.
 3. **A light's own key**, typed for one light.
@@ -42,9 +43,23 @@ own yet. Tuya could stop that at any time: new sign-ins would fail, lights
 already connected would go on, as they need only their keys. A client id of
 Kagaz's own has to be asked of Tuya.
 
-A brand's own app may refuse the code ("use the designated app"), as other
-people have reported for some brands. Smart Life is meant to work; lights
-then have to be set up in it once, and Alexa linked to it.
+A brand's own app may refuse the code ("use the designated app"). This was
+observed with Wipro. Tuya Smart, Smart Life and branded apps have separate
+account systems: using the same email in another app does not transfer the
+account or its devices. See Tuya's [account-system explanation](https://support.tuya.com/en/help/_detail/K93eolrqjoiu7)
+and the [Home Assistant integration prerequisites](https://www.home-assistant.io/integrations/tuya/).
+
+Keeping a Wipro setup requires an authorization route accepted for that
+account, a project already authorized for the devices, or device keys supplied
+by the owner. A new developer project does not automatically grant access to
+an OEM account. Moving a test bulb to Tuya Smart or Smart Life requires
+pairing it there and changes its Wipro binding; routines and voice links may
+need recreating. Kagaz does not reset or migrate bulbs automatically.
+
+An account that lists lights but supplies no usable local keys produces an
+access error, rather than "no lights". Partial imports report the number of
+lights missing keys. Saving keys adds the lights; a successful local status
+read is still needed to establish that they are reachable and controllable.
 
 ## Controlling them
 
@@ -77,19 +92,19 @@ exposes GATT service `0x1910` with two characteristics: `0x2b11`
 (write / write-without-response) for orders in, and `0x2b10` (notify) for
 status out. This is the same channel Tuya's own app uses.
 
-**But the channel is encrypted.** Unlike Atomberg's plain bytes, every order
-written to `0x2b11` is sealed with AES under a session key Kagaz and the light
-agree at the start of each connection, made from the light's own key
-(`local_key`) and a random number the light gives. So Bluetooth is a second
-*transport*, not a second way to the key: a stock Tuya light's `local_key` is
-assigned by Tuya's servers when it is set up, and only they hold it. There is
-no way to control such a light that does not start with that key.
+**Discovery is not authorization.** Kagaz's current Bluetooth implementation
+requires authorized device credentials before it can establish a control
+session. Finding an advertisement or a GATT service does not establish that
+access. This is an experimental second transport, not an account-connection
+or onboarding implementation.
 
-**One key, either transport.** Kagaz gets the key the same three ways it
+**Experimental Bluetooth credentials.** The implementation takes the key the same three ways it
 already does for the network (a code the app scans, a developer project, or a
 key typed for one light), and keeps it the same way (`light-keys.toml`). With
-it in hand, a light can be driven **over the network, over Bluetooth, or both**
-— whichever is in reach. The account also tells Kagaz what each light
+it in hand, the CLI can attempt a Bluetooth connection. This reuse of the
+LAN key has not been validated against a real bulb; passing framing and
+codec tests does not establish hardware compatibility. The desktop Lights
+page still uses the LAN transport. The account also tells Kagaz what each light
 advertises itself as over Bluetooth (its `uuid`, which is not a secret — a
 combo light broadcasts it to all); that is how a listed light is matched to the
 one heard over the air. The handshake is: ask the light about itself (sealed
@@ -124,7 +139,7 @@ over. Away-from-home firing needs the cloud and is not done yet.
 
 ## What has been tried
 
-- Seen on a real network: four Wipro bulbs found, all version 3.5.
+- Real Tuya version 3.5 light broadcasts have been observed on a network.
 - Tuya accepts a real user code and gives a code to scan.
 - Signing and sealing the sign-in's requests: the same values as Tuya's own
   published library makes.
@@ -134,15 +149,18 @@ over. Away-from-home firing needs the cloud and is not done yet.
   schedule firing on a real light is not tried yet.
 - A real Wipro bulb was probed over Bluetooth: it connects, and it exposes the
   Tuya control service `0x1910` with `0x2b11` (write) and `0x2b10` (notify) —
-  so it is a combo device, drivable over Bluetooth. The advert carried company
+  consistent with a Tuya Bluetooth transport. This does not establish that
+  pairing or control commands work. The advert carried company
   id `0x07D0`, service UUID `0xA201` and the `0x01`-plus-device-id service data.
 - The Bluetooth transport is written (`lights/ble.rs`): the sealed handshake,
   the fragment framing and the data-point codec, with its own tests. The
   account sign-in now also keeps each light's advertised `uuid`, so a listed
   light can be found over the air. `kagaz light <name> on --bluetooth` drives a
   light that way.
-- **Not yet, for want of a real account's keys on hand:** the scan with a real
-  app, a developer project with real details, changing a real light over Wi-Fi,
+- Wipro refused the device-sharing QR authorization with "Please use the
+  designated app". Its existing bulb pairings have been preserved.
+- **Not yet, for want of a real account's keys on hand:** a successful account
+  authorization, a developer project with real details, changing a real light over Wi-Fi,
   and the Bluetooth handshake and an order against a real bulb.
 
 ## Next

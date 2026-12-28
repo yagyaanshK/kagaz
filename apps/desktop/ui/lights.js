@@ -763,8 +763,8 @@ const KagazLights = (() => {
 
   // ---------- connecting ----------
 
-  // One sheet, one step at a time. First what works for most: the user
-  // code of the app the lights are in, then a picture that app scans.
+  // Tuya's device-sharing QR sign-in is for Smart Life / Tuya Smart.
+  // Branded apps have separate accounts and may reject its authorization.
   function connect() {
     KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet", "light-join");
@@ -846,11 +846,24 @@ const KagazLights = (() => {
           }
         };
         page("Connect your lights", [
-          steps("On your phone, open the app your lights are in: *Wipro Next*, *Smart Life*, *Tuya Smart* or another.", "Go to *Me*, then *Settings*, then *Account and Security*.", "Type the *User Code* you see there:"),
+          steps("On your phone, open *Smart Life* or *Tuya Smart*: use the app and account that already list these lights.", "Go to *Me*, then *Settings*, then *Account and Security*.", "Type the *User Code* you see there:"),
           form([f.label], go),
+          press("light-other", "My lights are in Wipro or another brand app", brand),
         ], [press("light-other", "Other ways", () => others()), cancel(), ok]);
         if (why) tellNote(why, true);
         setTimeout(() => f.input.focus(), 0);
+      }
+
+      function brand() {
+        invoke("lights_qr_stop");
+        page("Lights in Wipro or another brand app", [
+          el("p", "", "Wipro, Smart Life and Tuya Smart use separate accounts. Signing into another app with the same email does not bring your lights across."),
+          el("p", "", "Kagaz's QR sign-in supports Smart Life and Tuya Smart. A brand app may reject it with “Please use the designated app”. Repeating that scan does not connect its account."),
+          el("p", "", "To keep your existing setup, use a device key you already have, or a Tuya developer project that is already authorized for these lights, under Other ways."),
+          el("h4", "", "Test with one bulb"),
+          steps("Choose just one bulb. Reset it into pairing mode using its manufacturer's instructions.", "Add that bulb in *Tuya Smart* or *Smart Life*, on its supported Wi-Fi network.", "Once that app lists the bulb, return here and use that app's *User Code*."),
+          el("p", "small cap-warn", "Moving this bulb changes its Wipro binding. Its routines and voice-assistant links may need recreating. Leave the other bulbs as they are."),
+        ], [press("", "Back", () => first()), press("", "Other ways", () => others()), press("accent", "Bulb is in Tuya Smart or Smart Life", () => first())]);
       }
 
       function scan(picture) {
@@ -858,7 +871,7 @@ const KagazLights = (() => {
         img.src = picture;
         img.alt = "Code for the lights' app to scan";
         const help = el("details", "light-help");
-        help.append(el("summary", "", "\u201cPlease use the designated app\u201d?"), el("p", "small muted", "Some brands' own apps (Wipro among them) allow only their own kind to scan. Install the Tuya Smart app, sign in to the same account, and scan with it instead \u2014 your lights stay where they are. Then type that app's user code here. Smart Life works the same way."));
+        help.append(el("summary", "", "\u201cPlease use the designated app\u201d?"), el("p", "small muted", "This sign-in needs the Smart Life or Tuya Smart account that already contains your lights. Wipro and other brand accounts are separate; the same email in another app does not transfer devices."), press("light-other", "See options for Wipro and other brand apps", brand));
         const parts = [steps("In the same app, go to *Me* and tap the *scan* icon at the top.", "Point the phone at this code, then tap *Confirm*."), img, help];
         if (OS === "android" || OS === "ios") parts.splice(2, 0, el("p", "small muted", "This phone cannot scan its own screen: open Kagaz on a computer or another phone for this."));
         const mine = page("Scan this code", parts, [press("", "Back", () => { invoke("lights_qr_stop"); first(); }), press("", "New code", () => again())]);
@@ -894,16 +907,18 @@ const KagazLights = (() => {
         found = found.filter((f) => !lights.some((l) => l.id === f.id));
         for (const l of lights) if (connected.has(l.id)) away.delete(l.id);
         const n = got.lights_now;
-        const lines = [el("p", "light-done", n ? "Controlled on your own Wi-Fi from here on. " + (account ? "Kagaz has signed out of your account and keeps only the lights' keys, on this device." : "Their keys are kept on this device only.") : "That account has no Wi-Fi lights. Is it the one your lights are in?")];
+        const lines = [el("p", "light-done", n ? "Keys saved for local control. Kagaz will now try these lights on your Wi-Fi. " + (account ? "Kagaz has signed out of your account and keeps only the lights' keys, on this device." : "Their keys are kept on this device only.") : "That account has no Wi-Fi lights. Is it the one your lights are in?")];
+        if (got.keys_missing) lines.push(el("p", "small cap-warn", `${got.keys_missing} other light${got.keys_missing === 1 ? " was" : "s were"} listed without usable local-control keys and could not be connected.`));
         if (got.others) lines.push(el("p", "small muted", `${got.others} other device${got.others === 1 ? "" : "s"} in the same account ${got.others === 1 ? "is" : "are"} of a kind Kagaz does not control yet.`));
         const ok = press("accent", "Done", () => finish(null));
-        page(n ? `${n} light${n === 1 ? "" : "s"} connected` : "No lights there", lines, n ? [ok] : [press("", "Try another", () => first()), ok]);
+        page(n ? `${n} light${n === 1 ? "" : "s"} added` : "No lights there", lines, n ? [ok] : [press("", "Try another", () => first()), ok]);
         render();
         rescan();
         if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
       }
 
       function others() {
+        invoke("lights_qr_stop");
         const list = el("div", "tv-ways");
         const row = (ic, name, what, go) => {
           const r = press("tv-way", "", go);
