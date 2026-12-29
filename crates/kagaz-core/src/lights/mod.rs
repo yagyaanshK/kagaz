@@ -6,6 +6,14 @@
 //! was set up with holds (`store` keeps it).
 
 pub mod connect;
+/// Signing in to a Wipro / Smart Life account for its lights' keys (the
+/// app's own classic sign-in, beside `connect`'s two borrowed ways).
+pub mod wipro;
+/// The desktop signer for `wipro`: Tuya's native signature, run under an
+/// emulator in a helper process. Not on Android, which loads the real
+/// library through JNI instead.
+#[cfg(not(target_os = "android"))]
+pub mod wipro_sidecar;
 pub mod store;
 pub mod schedule;
 pub mod wire;
