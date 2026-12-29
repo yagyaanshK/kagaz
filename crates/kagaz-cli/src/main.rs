@@ -307,6 +307,17 @@ enum Command {
         #[arg(long, short)]
         bluetooth: bool,
     },
+    /// Sign in to a Wipro / Smart Life account to add its lights and their keys
+    LightLogin {
+        /// The account's email address
+        email: String,
+        /// The dialing code of the account's country (India is 91)
+        #[arg(long, default_value = "91")]
+        country: String,
+        /// A room to put the added lights in
+        #[arg(long, default_value = "")]
+        room: String,
+    },
     /// The rooms the fans are in: list, add, rename, remove
     Rooms {
         #[command(subcommand)]
@@ -1324,6 +1335,7 @@ fn main() -> Result<()> {
         Command::Fan { fan, action } => fans::fan(&fan, action),
         Command::Lights { seconds } => lights::list(seconds),
         Command::Light { light, to, bluetooth } => lights::light(&light, &to, bluetooth),
+        Command::LightLogin { email, country, room } => lights::login(&email, &country, &room),
         Command::Rooms { action } => fans::rooms(action),
         Command::Remote { action } => remote::run(action),
         Command::Tvs { action: Some(a), .. } => tv::settings(a),

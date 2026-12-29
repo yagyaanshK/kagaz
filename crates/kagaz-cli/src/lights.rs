@@ -2,7 +2,10 @@
 
 use anyhow::{anyhow, bail, Result};
 use kagaz_core::lights::store::Keys;
+use kagaz_core::lights::wipro::{self, AppIdentity, Session};
+use kagaz_core::lights::wipro_sidecar::SidecarSigner;
 use kagaz_core::lights::{self, Colour, Command, Lights, Mode, State, Talk};
+use std::io::Write as _;
 use std::time::Duration;
 
 fn words(s: &State) -> String {
@@ -92,6 +95,94 @@ pub fn light(name: &str, to: &[String], bluetooth: bool) -> Result<()> {
     println!("{}: {}", l.name, words(&now));
     Ok(())
 }
+
+/// Signs in to a Wipro / Smart Life account and keeps its lights' keys, so
+/// that from then on Kagaz drives them on the home network. The account is
+/// not kept; the password is read without echoing and never stored.
+pub fn login(email: &str, country: &str, room: &str) -> Result<()> {
+    let password = read_password(&format!("Password for {email}: "))?;
+    if password.is_empty() {
+        bail!("no password given");
+    }
+
+    println!("Signing in…");
+    let signer = SidecarSigner::spawn().map_err(|e| anyhow!("{e}"))?;
+    let identity = AppIdentity::load().map_err(|e| anyhow!("{e}"))?;
+    let mut session = Session::start(&signer, &wipro::send, identity).map_err(|e| anyhow!("{e}"))?;
+    session.login_email(country, email, &password).map_err(|e| anyhow!("{e}"))?;
+
+    let haul = session.lights().map_err(|e| anyhow!("{e}"))?;
+    if haul.lights.is_empty() {
+        println!("Signed in, but the account has no Wi-Fi lights Kagaz can add{}.", if haul.others > 0 { format!(" ({} other device(s))", haul.others) } else { String::new() });
+        return Ok(());
+    }
+
+    let mut keys = Keys::load(&Keys::default_path())?;
+    for k in &haul.lights {
+        keys.set(&k.id, &k.key);
+    }
+    keys.save(&Keys::default_path())?;
+    let list = Lights::update(&Lights::default_path(), |list| {
+        for k in &haul.lights {
+            list.add(&k.id, &k.name, room);
+            list.set_uuid(&k.id, &k.uuid);
+        }
+        Ok(())
+    })?;
+
+    println!("Added {} light(s):", haul.lights.len());
+    for k in &haul.lights {
+        let where_ = list.find(&k.id).map(|l| l.room.clone()).unwrap_or_default();
+        println!("  {}{}", k.name, if where_.is_empty() { String::new() } else { format!(" ({where_})") });
+    }
+    println!("Run `kagaz lights` to find them on the network.");
+    Ok(())
+}
+
+/// Reads a line from the terminal without showing it (for a password). On a
+/// terminal the echo is turned off and back on; from a pipe it just reads.
+fn read_password(prompt: &str) -> Result<String> {
+    use std::io::BufRead as _;
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+    let restore = echo_off();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    if restore.is_some() {
+        println!();
+    }
+    restore_echo(restore);
+    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+#[cfg(unix)]
+fn echo_off() -> Option<libc::termios> {
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
+            return None;
+        }
+        let original = t;
+        t.c_lflag &= !libc::ECHO;
+        (libc::tcsetattr(0, libc::TCSANOW, &t) == 0).then_some(original)
+    }
+}
+
+#[cfg(unix)]
+fn restore_echo(original: Option<libc::termios>) {
+    if let Some(t) = original {
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &t);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn echo_off() -> Option<()> {
+    None
+}
+#[cfg(not(unix))]
+fn restore_echo(_: Option<()>) {}
 
 #[cfg(test)]
 mod tests {
