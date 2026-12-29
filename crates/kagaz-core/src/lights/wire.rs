@@ -287,6 +287,25 @@ pub struct Link {
 
 impl Link {
     pub fn open(at: SocketAddr, id: &str, version: Version, key: &Key) -> Result<Link, Trouble> {
+        // Lights that agree a key (3.4, 3.5) routinely drop the first
+        // connection before replying; a second try moments later gets through.
+        let tries = if version == Version::V33 { 1 } else { 2 };
+        let mut last = Trouble::Away;
+        for attempt in 0..tries {
+            match Link::open_once(at, id, version, key) {
+                Ok(l) => return Ok(l),
+                Err(e) => {
+                    last = e;
+                    if attempt + 1 < tries {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    fn open_once(at: SocketAddr, id: &str, version: Version, key: &Key) -> Result<Link, Trouble> {
         let tcp = TcpStream::connect_timeout(&at, WAIT).map_err(|_| Trouble::Away)?;
         tcp.set_nodelay(true).ok();
         tcp.set_write_timeout(Some(WAIT)).ok();
