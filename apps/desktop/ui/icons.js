@@ -105,6 +105,7 @@ const KagazIcons = (() => {
     bell: '<path d="M6 9.5a6 6 0 0 1 12 0c0 4 1 5.8 2 6.8.3.3.1.7-.3.7H4.3c-.4 0-.6-.4-.3-.7 1-1 2-2.8 2-6.8zM10 17v.5a2 2 0 0 0 4 0V17"/>',
     tag: '<path d="M3 4.5v6.6c0 .5.2 1 .6 1.4l8.4 8.4a2 2 0 0 0 2.8 0l6-6a2 2 0 0 0 0-2.8L12.4 3.6c-.4-.4-.9-.6-1.4-.6H4.5A1.5 1.5 0 0 0 3 4.5z"/><path d="M7.5 7.5h.01" class="dot"/>',
     speaker: `<path d="${SPEAKER}"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>`,
+    music: '<path d="M9 17.5V6l10.5-2v11.5M9 9.5l10.5-2"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="17" cy="15.5" r="2.5"/>',
     mute: `<path d="${SPEAKER}"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>`,
     mic: `<path d="${MIC}"/>`,
     micOff: `<path d="${MIC}M4 4l16 16"/>`,

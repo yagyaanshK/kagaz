@@ -8,11 +8,12 @@
 use super::blocking;
 use super::attempt::Attempt;
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
+use kagaz_core::lights::music::{self, Doing, Look, Music, Part, Source};
 use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
 use kagaz_core::lights::store::{Keys, StoreError};
 use kagaz_core::lights::wire::Trouble;
 use kagaz_core::lights::{self, Command, Found, Lights, State, Talk};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,8 @@ static TALKS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 /// The sign-in whose code is on the page.
 static SIGN_IN: Mutex<Attempt<QrSignIn>> = Mutex::new(Attempt::new());
 const IDLE: Duration = Duration::from_secs(30);
+/// The lights moving with the sound, while the person has that on.
+static MUSIC: Mutex<Option<Arc<Music>>> = Mutex::new(None);
 
 #[derive(Serialize)]
 pub struct View {
@@ -267,6 +270,14 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
         let light = list.find(id).cloned().ok_or_else(|| other(StoreError::Unknown.to_string()))?;
         (light, keys.get(id).ok_or(Trouble::WrongKey)?)
     };
+    // A light moving with the music has its one connection taken. Looking
+    // at it waits; changing it takes it out of the music first.
+    if let Some(m) = music_now().filter(|m| m.has(id)) {
+        if let (Command::Read, Some(s)) = (command, &light.last_state) {
+            return Ok(s.clone());
+        }
+        m.release(id);
+    }
     let slot = slot(id);
     let mut talk = slot.lock().unwrap_or_else(|e| e.into_inner());
     // A kept connection may have been closed by the light meanwhile: then
@@ -281,6 +292,107 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
     let state = t.send(command)?;
     *talk = Some(t);
     Ok(state)
+}
+
+// ---------- music ----------
+
+fn music_now() -> Option<Arc<Music>> {
+    MUSIC.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether this device can do it, and what it is doing now, if anything.
+#[derive(Serialize)]
+pub struct Playing {
+    can: bool,
+    now: Option<Doing>,
+    /// It has ended, but these lights are not back as they were yet.
+    returning: Vec<String>,
+}
+
+#[tauri::command]
+pub fn lights_music() -> Playing {
+    let mut music = MUSIC.lock().unwrap_or_else(|e| e.into_inner());
+    if music.as_ref().is_some_and(|m| m.over()) {
+        *music = None;
+    }
+    let (now, returning) = match music.as_ref() {
+        Some(m) if m.ended() => (None, m.doing().lights.into_iter().map(|l| l.0).filter(|id| m.has(id)).collect()),
+        m => (m.map(|m| m.doing()), vec![]),
+    };
+    Playing { can: music::available(), now, returning }
+}
+
+/// The lights of one room to take part, and how they look.
+#[derive(Deserialize)]
+pub struct MusicRoom {
+    room: String,
+    ids: Vec<String>,
+    look: Look,
+}
+
+/// Starts it, or changes who takes part and how while it goes on: the
+/// rooms that stay do so without a break.
+#[tauri::command]
+pub async fn lights_music_set(source: Source, rooms: Vec<MusicRoom>) -> Result<Playing, String> {
+    blocking(move || {
+        let list = Lights::load(&Lights::default_path()).map_err(|e| e.to_string())?;
+        let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
+        let parts = || -> Vec<Part> {
+            let of = |r: &MusicRoom, id: &String| {
+                let (l, key) = list.find(id).zip(keys.get(id))?;
+                Some(Part { room: r.room.clone(), look: r.look, id: l.id.clone(), address: l.address.clone(), version: l.version.clone(), key })
+            };
+            rooms.iter().flat_map(|r| r.ids.iter().filter_map(move |id| of(r, id))).collect()
+        };
+        // Many lights take one connection only: the kept ones make way.
+        if let Some(talks) = TALKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            talks.retain(|id, _| !rooms.iter().any(|r| r.ids.contains(id)));
+        }
+        if let Some(m) = music_now().filter(|m| !m.ended() && m.source() == source) {
+            if m.set(parts())? {
+                return Ok(lights_music());
+            }
+        }
+        end_music(Duration::from_secs(8));
+        let m = Music::start(parts(), source)?;
+        *MUSIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(m));
+        Ok(lights_music())
+    })
+    .await
+}
+
+/// The list as it then is, and the lights still on their way back.
+#[derive(Serialize)]
+pub struct Stopped {
+    #[serde(flatten)]
+    view: View,
+    returning: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn lights_music_stop() -> Result<Stopped, String> {
+    blocking(|| {
+        end_music(Duration::from_secs(6));
+        Ok(Stopped { view: lights_saved()?, returning: lights_music().returning })
+    })
+    .await
+}
+
+/// Every light is put back as it was. One that does not answer within
+/// `wait` goes on being tried for a while, unless Kagaz closes.
+pub fn end_music(wait: Duration) {
+    let Some(m) = music_now() else { return };
+    let after = m.stop(wait);
+    if m.over() {
+        MUSIC.lock().unwrap_or_else(|e| e.into_inner()).take_if(|now| Arc::ptr_eq(now, &m));
+    }
+    let _list = LIST.lock();
+    let _ = Lights::update(&Lights::default_path(), |l| {
+        for (id, s) in &after {
+            l.note_state(id, s);
+        }
+        Ok(())
+    });
 }
 
 /// Tells a listed light something (or asks, with `read`); how it is then.
@@ -325,6 +437,9 @@ pub fn light_set_room(id: String, room: String) -> Result<View, String> {
 /// Takes the light off the list, and its key with it.
 #[tauri::command]
 pub fn light_forget(id: String) -> Result<View, String> {
+    if let Some(m) = music_now() {
+        m.release(&id);
+    }
     {
         let _list = LIST.lock().map_err(|e| e.to_string())?;
         let at = Keys::default_path();

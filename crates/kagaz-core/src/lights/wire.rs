@@ -397,11 +397,7 @@ impl Link {
 
     /// Tells the light `points` and brings back how it then stands.
     pub fn tell(&mut self, points: &Points) -> Result<Points, Trouble> {
-        let (word, said) = match self.version {
-            Version::V33 => (word::CONTROL, json!({ "devId": self.id, "uid": self.id, "t": since_epoch().to_string(), "dps": points })),
-            _ => (word::CONTROL_NEW, json!({ "protocol": 5, "t": since_epoch(), "data": { "dps": points } })),
-        };
-        self.send(word, said.to_string().as_bytes(), true)?;
+        let word = self.order(points)?;
         let end = Instant::now() + WAIT;
         while let Some(s) = self.next(end)? {
             if s.word == word {
@@ -409,6 +405,28 @@ impl Link {
             }
         }
         Err(Trouble::Away)
+    }
+
+    /// Tells it without waiting for its answer, for changes that follow one
+    /// another fast. Brings what it said of itself since the last time.
+    pub fn push(&mut self, points: &Points) -> Result<Points, Trouble> {
+        self.order(points)?;
+        let mut heard = Points::new();
+        let end = Instant::now() + Duration::from_millis(1);
+        while let Some(s) = self.next(end)? {
+            heard.extend(points_in(&s.body).unwrap_or_default());
+        }
+        Ok(heard)
+    }
+
+    /// Sends the order; the word its answer will have.
+    fn order(&mut self, points: &Points) -> Result<u32, Trouble> {
+        let (word, said) = match self.version {
+            Version::V33 => (word::CONTROL, json!({ "devId": self.id, "uid": self.id, "t": since_epoch().to_string(), "dps": points })),
+            _ => (word::CONTROL_NEW, json!({ "protocol": 5, "t": since_epoch(), "data": { "dps": points } })),
+        };
+        self.send(word, said.to_string().as_bytes(), true)?;
+        Ok(word)
     }
 }
 
@@ -446,24 +464,28 @@ pub(super) mod stand_in {
     //! sent as a real one must, so a mistake on Kagaz's side shows.
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     pub struct Bulb {
         pub at: SocketAddr,
         pub points: Arc<Mutex<Points>>,
+        /// How many more messages it gets lost, its connection with each.
+        pub weak: Arc<AtomicUsize>,
     }
 
     pub fn bulb(version: Version, key: Key, points: Value) -> Bulb {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let at = l.local_addr().unwrap();
         let points = Arc::new(Mutex::new(points.as_object().unwrap().clone()));
-        let p = points.clone();
+        let weak = Arc::new(AtomicUsize::new(0));
+        let (p, w) = (points.clone(), weak.clone());
         std::thread::spawn(move || {
             for tcp in l.incoming().flatten() {
-                serve(tcp, version, key, &p);
+                serve(tcp, version, key, &p, &w);
             }
         });
-        Bulb { at, points }
+        Bulb { at, points, weak }
     }
 
     fn answer(version: Version, key: &Key, number: u32, word: u32, said: &[u8], label: bool) -> Vec<u8> {
@@ -492,11 +514,13 @@ pub(super) mod stand_in {
         out
     }
 
-    fn serve(mut tcp: TcpStream, version: Version, own: Key, points: &Mutex<Points>) {
+    fn serve(mut tcp: TcpStream, version: Version, own: Key, points: &Mutex<Points>, weak: &AtomicUsize) {
         let (mut key, mut inbox, mut buf) = (own, Vec::new(), [0u8; 4096]);
         let mut words: Option<([u8; 16], [u8; 16])> = None;
         let mut agreed = version == Version::V33;
         let mut number = 0;
+        // What this side has been told of the light.
+        let mut known = points.lock().unwrap().clone();
         loop {
             let said = match take(version, &key, &mut inbox) {
                 Ok(Some(s)) => s,
@@ -509,6 +533,11 @@ pub(super) mod stand_in {
                 },
                 Err(_) => return, // it hangs up on a wrong key
             };
+            // Every third message only, so an order gets through now and then.
+            if weak.load(Ordering::Relaxed) > 0 && agreed && number % 3 == 2 {
+                weak.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
             number += 1;
             let mut say = |key: &Key, word: u32, said: &[u8], label: bool| tcp.write_all(&answer(version, key, number, word, said, label)).unwrap();
             match said.word {
@@ -537,7 +566,15 @@ pub(super) mod stand_in {
                         assert!(said.body.starts_with(version.label()));
                     }
                     let new = points_in(&said.body).unwrap();
-                    points.lock().unwrap().extend(new.clone());
+                    let now = {
+                        let mut p = points.lock().unwrap();
+                        p.extend(new.clone());
+                        p.clone()
+                    };
+                    // With it, what changed elsewhere meanwhile.
+                    let mut new = new;
+                    new.extend(now.iter().filter(|(k, v)| known.get(*k) != Some(v)).map(|(k, v)| (k.clone(), v.clone())));
+                    known = now;
                     // The change is announced to all first, then answered.
                     let change = json!({ "protocol": 4, "t": 1, "data": { "dps": new }, "dps": new }).to_string();
                     say(&key, word::STATUS, change.as_bytes(), true);

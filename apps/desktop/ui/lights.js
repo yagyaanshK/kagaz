@@ -13,6 +13,7 @@
 
 const KagazLights = (() => {
   const OS = window.__KAGAZ_OS__ || "gnome";
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
   let rooms = [];
   let lights = [];
   let connected = new Set(); // ids Kagaz has the key of
@@ -63,6 +64,8 @@ const KagazLights = (() => {
   }
   function standing(l) {
     if (!connected.has(l.id)) return "Not connected yet";
+    if (inMusic(l)) return "Moving with the music";
+    if (returning(l)) return "Going back to how it was\u2026";
     const w = away.get(l.id);
     if (w) return w.why === "key" ? "Connect it again" : w.why === "away" ? "Not reachable" : "Needs a look";
     return l.last_state ? words(l.last_state) : "Checking…";
@@ -209,7 +212,7 @@ const KagazLights = (() => {
     sw.checked = ok && s.on;
     sw.disabled = !ok;
     const dim = c.querySelector(".light-dim");
-    dim.hidden = !ok || s.brightness == null;
+    dim.hidden = !ok || s.brightness == null || inMusic(l);
     dim.classList.toggle("off", ok && !s.on);
     if (!dim.hidden) setSlider(dim, s.brightness);
   }
@@ -264,7 +267,6 @@ const KagazLights = (() => {
   function render() {
     if (held) { redraw = true; return; }
     redraw = false;
-    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
     const root = document.createDocumentFragment();
     const loose = lights.filter((l) => !l.room || !rooms.includes(l.room)).sort(byName);
     const named = rooms.map((r) => [r, lights.filter((l) => l.room === r).sort(byName)]).filter(([, x]) => x.length);
@@ -273,6 +275,7 @@ const KagazLights = (() => {
     $("lights-rooms").replaceChildren(root);
 
     const n = drawConnect();
+    drawMusic();
     $("lights-empty").classList.toggle("hidden", !!(lights.length || n || scanning));
     // Once there are lights, a quiet way to add more stays, so another
     // account or a sign-in from a different network is always one tap away.
@@ -421,6 +424,255 @@ const KagazLights = (() => {
       dressSheet();
       sheetPaint = (id) => { if (id === l.id) dressSheet(); };
       dlg.addEventListener("close", () => { sheetPaint = null; held = false; if (redraw) render(); });
+    });
+  }
+
+  // ---------- music ----------
+
+  // Lights that move with the sound. Off until started here; what was
+  // chosen last is offered again. The page asks how it goes while it shows.
+  let music = { can: false, now: null, returning: [] };
+  const MUSIC_KEPT = "kagaz.lights.music";
+  const inMusic = (l) => !!music.now && music.now.lights.some(([id, s]) => id === l.id && s !== "left" && s !== "leaving" && s !== "plain");
+  const returning = (l) => (music.returning || []).includes(l.id) || (!!music.now && music.now.lights.some(([id, s]) => id === l.id && s === "leaving"));
+
+  function musicKept() {
+    let k = {};
+    try { k = JSON.parse(localStorage.getItem(MUSIC_KEPT)) || {}; } catch (_) {}
+    const of = k.rooms && typeof k.rooms === "object" ? k.rooms : {};
+    const picks = {};
+    for (const [room, r] of Object.entries(of)) {
+      // Rave is chosen anew each time, its warning in sight.
+      if (r) picks[room] = { mood: r.mood === "party" || r.mood === "off" ? r.mood : "relaxed", out: Array.isArray(r.out) ? r.out : [] };
+    }
+    return { source: k.source === "microphone" ? "microphone" : "computer", style: k.style === "bands" ? "bands" : "pitch", rooms: picks };
+  }
+  const MOODS = [
+    ["relaxed", "Relaxed", "Warm, soft colours that drift slowly."],
+    ["party", "Party", "Teal, violet and pink that follow the music at an easy pace."],
+    ["rave", "Rave", "Full colours, fast and strong. Fast coloured light can bring on seizures: only when it is fine for everyone here."],
+  ];
+  const keepMusic = (m) => { try { localStorage.setItem(MUSIC_KEPT, JSON.stringify(m)); } catch (_) {} };
+  // Lights with colours, that can be reached.
+  const musical = () => lights.filter((l) => connected.has(l.id) && l.last_state && l.last_state.colour && (away.get(l.id) || {}).why !== "key");
+
+  // The lights that can take part by room, those in none last.
+  function musicRooms() {
+    const all = musical().slice().sort(byName);
+    return [...rooms.map((r) => [r, all.filter((l) => l.room === r)]), ["", all.filter((l) => !l.room || !rooms.includes(l.room))]].filter(([, x]) => x.length);
+  }
+  const roomTitle = (room, only) => room || (only ? "Your lights" : "No room");
+  // What each room is to do: a room not chosen before stays as it is, unless
+  // it is the only one.
+  function musicPicks(kept, groups, now) {
+    const picks = {};
+    for (const [room, inside] of groups) {
+      const k = kept.rooms[room] || { mood: groups.length === 1 ? "relaxed" : "off", out: [] };
+      picks[room] = { mood: k.mood === "off" && groups.length === 1 ? "relaxed" : k.mood, out: new Set(k.out.filter((id) => inside.some((l) => l.id === id))) };
+      if (!now) continue;
+      const on = now.rooms.find((r) => r.room === room);
+      picks[room].mood = on ? on.mood : groups.length === 1 ? picks[room].mood : "off";
+      if (on) picks[room].out = new Set(inside.filter((l) => !inMusic(l)).map((l) => l.id));
+      if (on && picks[room].out.size === inside.length) picks[room].out.clear();
+    }
+    return picks;
+  }
+  // The rooms as the app side takes them.
+  const musicOrder = (groups, picks, style) => groups
+    .map(([room, inside]) => ({ room, ids: picks[room].mood === "off" ? [] : inside.filter((l) => !picks[room].out.has(l.id)).map((l) => l.id), look: { style, mood: picks[room].mood } }))
+    .filter((r) => r.ids.length);
+
+  // The mood, or each room's when they differ.
+  function moodName(now) {
+    const name = (m) => (MOODS.find(([id]) => id === m) || ["", ""])[1];
+    const of = now.quiet ? [] : now.rooms || [];
+    if (!of.length) return "";
+    const same = of.every((r) => r.mood === of[0].mood);
+    return ` \u00b7 ${same ? name(of[0].mood) : of.map((r) => `${roomTitle(r.room)}: ${name(r.mood)}`).join(", ")}`;
+  }
+  function musicWords(now) {
+    const playing = now.lights.filter(([, s]) => s === "playing").length;
+    const gone = now.lights.filter(([, s]) => s === "away").length;
+    if (!playing) return gone ? "The lights cannot be reached" : "Starting\u2026";
+    const n = `${playing} light${playing === 1 ? "" : "s"}`;
+    const quiet = now.source === "computer" ? "nothing is playing on this computer" : "the microphone hears nothing";
+    return `${now.quiet ? `${n} waiting: ${quiet}` : `${n} moving with ${now.source === "computer" ? "this computer\u2019s sound" : "the microphone"}`}${moodName(now)}${gone ? ` \u00b7 ${gone} not reachable` : ""}`;
+  }
+  function drawMusic() {
+    const box = $("lights-music");
+    const show = music.can && (!!music.now || musical().length > 0);
+    box.classList.toggle("hidden", !show);
+    if (!show) return;
+    box.classList.toggle("on", !!music.now);
+    const back = lights.filter(returning).length;
+    const text = music.now ? musicWords(music.now) : back ? `${back} light${back === 1 ? " is" : "s are"} going back to how ${back === 1 ? "it was" : "they were"}` : "Lights that move with the sound";
+    const p = box.querySelector("p");
+    if (p.textContent !== text) p.textContent = text;
+    box.querySelector(".light-music-open").textContent = music.now ? "Change" : "Set up";
+    box.querySelector(".light-music-stop").hidden = !music.now;
+  }
+
+  let musicTimer = null, musicPaint = null;
+  function setMusic(m) {
+    const how = () => JSON.stringify(lights.map((l) => [inMusic(l), returning(l)]));
+    const was = how();
+    music = m;
+    drawMusic();
+    if (how() !== was) lights.forEach((l) => paint(l));
+    if (musicPaint) musicPaint();
+    clearTimeout(musicTimer);
+    if ((music.now || (music.returning || []).length) && visible()) musicTimer = setTimeout(askMusic, music.now && musicPaint ? 200 : 1000);
+  }
+  async function askMusic() {
+    clearTimeout(musicTimer);
+    const was = !!music.now || !!(music.returning || []).length;
+    try { setMusic(await invoke("lights_music")); } catch (_) { return; }
+    // It ended by itself, or the last light is back as it was.
+    if (was && !music.now && !(music.returning || []).length) refresh();
+  }
+  async function stopMusic() {
+    const b = $("lights-music").querySelector(".light-music-stop");
+    b.disabled = true;
+    try {
+      const v = await invoke("lights_music_stop");
+      for (const l of lights) if (inMusic(l)) l.last_state = null; // as saved, below
+      take(v);
+      music.returning = v.returning;
+    } catch (e) {
+      $("lights-note").dataset.trouble = String(e);
+    }
+    b.disabled = false;
+    setMusic({ ...music, now: null });
+    render();
+    refresh();
+  }
+
+  function musicSheet() {
+    KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "light-sheet", "light-music-sheet");
+      const kept = musicKept(), groups = musicRooms(), several = groups.length > 1;
+      const pick = { source: kept.source, style: kept.style };
+      if (music.now) Object.assign(pick, { source: music.now.source, style: (music.now.rooms[0] || pick).style });
+      const picks = musicPicks(kept, groups, music.now);
+      const order = () => musicOrder(groups, picks, pick.style);
+
+      const body = el("div", "light-controls");
+      const block = (name, ...parts) => {
+        const d = el("div", "light-block");
+        d.append(el("span", "light-label", name), ...parts);
+        body.appendChild(d);
+        return d;
+      };
+      // Rooms not listed now keep what was chosen for them.
+      const keep = () => keepMusic({ ...pick, rooms: { ...kept.rooms, ...Object.fromEntries(Object.entries(picks).map(([room, k]) => [room, { mood: k.mood, out: [...k.out] }])) } });
+      // While it goes on, a change shows at once; the other rooms go on.
+      const changed = () => { keep(); dress(); if (music.now) apply(); };
+      const tabs = (label, options, on, key) => {
+        const t = el("div", "light-tabs");
+        t.setAttribute("role", "group");
+        t.setAttribute("aria-label", label);
+        for (const [id, name] of options) {
+          const b = el("button", "light-tab", name);
+          b.type = "button";
+          b._is = () => on[key] === id;
+          b.addEventListener("click", () => { on[key] = id; changed(); });
+          t.appendChild(b);
+        }
+        return t;
+      };
+      const source = tabs("Listen to", [["computer", "This computer"], ["microphone", "Microphone"]], pick, "source");
+      const sourceNote = el("p", "small muted light-music-note");
+      block("Listen to", source, sourceNote);
+      const row = (name, on, change) => {
+        const r = el("label", "light-music-row");
+        r.append(el("span", "light-words", name), toggle(on, name, change));
+        return r;
+      };
+      // Each room: its mood, or Off, and which of its lights.
+      const blocks = groups.map(([room, inside]) => {
+        const p = picks[room], title = roomTitle(room, !several);
+        const mood = tabs(several ? `Mood in ${title}` : "Mood", [...(several ? [["off", "Off"]] : []), ...MOODS.map(([id, name]) => [id, name])], p, "mood");
+        const moodNote = el("p", "small muted light-music-note");
+        moodNote.setAttribute("aria-live", "polite");
+        const which = el("details", "light-music-which"), summary = el("summary", "");
+        const list = el("div", "light-music-lights");
+        for (const l of inside) list.appendChild(row(l.name, !p.out.has(l.id), (v) => { if (v) p.out.delete(l.id); else p.out.add(l.id); changed(); }));
+        which.append(summary, list);
+        block(several ? title : "Mood", mood, moodNote, which);
+        return () => {
+          const m = MOODS.find(([id]) => id === p.mood), n = inside.length - p.out.size;
+          for (const b of mood.children) b.setAttribute("aria-pressed", String(b._is()));
+          moodNote.textContent = m ? m[2] : "Its lights stay as they are.";
+          moodNote.classList.toggle("cap-warn", p.mood === "rave");
+          moodNote.classList.toggle("muted", p.mood !== "rave");
+          which.hidden = !m || inside.length < 2;
+          summary.textContent = n === inside.length ? (n === 2 ? "Both lights" : `All ${n} lights`) : `${n} of ${inside.length} lights`;
+        };
+      });
+      const style = tabs("Style", [["pitch", "Colour by pitch"], ["bands", "Bass, mids, treble"]], pick, "style");
+      const styleNote = el("p", "small muted light-music-note");
+      block("Style", style, styleNote);
+      const meter = el("div", "light-music-meter");
+      meter.setAttribute("aria-hidden", "true");
+      meter.appendChild(el("span"));
+      const note = el("p", "small");
+      note.setAttribute("role", "status");
+      const actions = el("div", "actions");
+      const close = el("button", "", "Close");
+      close.type = "button";
+      close.addEventListener("click", () => finish(null));
+      const go = el("button", "accent", "Start");
+      go.type = "button";
+      let busy = false, again = false;
+      async function apply() {
+        if (busy) { again = true; return; }
+        busy = true;
+        note.classList.remove("cap-warn");
+        dress();
+        try {
+          do {
+            again = false;
+            // The last room switched off: nothing is left to move.
+            if (order().length) setMusic(await invoke("lights_music_set", { source: pick.source, rooms: order() }));
+            else if (music.now) await stopMusic();
+          } while (again);
+        } catch (e) {
+          note.textContent = String(e);
+          note.classList.add("cap-warn");
+          await askMusic();
+        }
+        busy = false;
+        dress();
+      }
+      go.addEventListener("click", async () => {
+        if (!music.now) return apply();
+        go.disabled = true;
+        await stopMusic();
+        dress();
+      });
+      actions.append(close, go);
+      const foot = el("div", "light-music-foot");
+      foot.append(meter, note, actions);
+      dlg.append(el("h3", "ask-title", "Music"), el("p", "small muted light-music-intro", `Lights that move with the sound, which is only listened to, never kept or sent. ${several ? "Each room can have its own mood. " : ""}Stop puts each light back as it was.`), body, foot);
+
+      function dress() {
+        blocks.forEach((b) => b());
+        for (const b of [...source.children, ...style.children]) b.setAttribute("aria-pressed", String(b._is()));
+        sourceNote.textContent = pick.source === "computer" ? "Whatever plays here: music, films, a browser tab." : "What the room hears, from this computer\u2019s microphone.";
+        styleNote.textContent = pick.style === "pitch" ? "All lights together: colour by how high the sound is, brightness by how loud." : order().some((r) => r.ids.length > 1) ? "The lights of a room take turns, each its own colour: bass, mids, treble." : "A colour each for bass, mids and treble, whichever stands out.";
+        go.textContent = music.now ? "Stop" : "Start";
+        go.classList.toggle("accent", !music.now);
+        go.disabled = busy || (!music.now && !order().length);
+        meter.hidden = !music.now;
+        if (music.now) {
+          meter.firstChild.style.transform = `scaleX(${music.now.quiet ? 0 : Math.max(0.02, music.now.level)})`;
+          if (!note.classList.contains("cap-warn")) note.textContent = musicWords(music.now);
+        } else if (!note.classList.contains("cap-warn")) note.textContent = order().length ? "" : several ? "Choose a mood for a room to begin." : "Choose at least one light.";
+      }
+      dress();
+      musicPaint = dress;
+      askMusic();
+      dlg.addEventListener("close", () => { musicPaint = null; held = false; if (redraw) render(); });
     });
   }
 
@@ -1017,7 +1269,7 @@ const KagazLights = (() => {
     if (!held) await Promise.all(lights.filter((l) => connected.has(l.id) && (away.get(l.id) || {}).why !== "key").map((l) => read(l)));
     later();
   }
-  document.addEventListener("visibilitychange", () => { if (visible()) refresh(); });
+  document.addEventListener("visibilitychange", () => { if (visible()) { askMusic(); refresh(); } });
 
   async function loadSchedules() {
     try {
@@ -1033,6 +1285,7 @@ const KagazLights = (() => {
     }
     await loadSchedules();
     render();
+    askMusic();
     refresh();
     if (Date.now() - lastScan > 2 * 60 * 1000) rescan();
   }
@@ -1043,6 +1296,8 @@ const KagazLights = (() => {
   } catch (_) {}
 
   $("lights-rescan").addEventListener("click", rescan);
+  $("lights-music").querySelector(".light-music-open").addEventListener("click", musicSheet);
+  $("lights-music").querySelector(".light-music-stop").addEventListener("click", stopMusic);
   $("lights-connect").querySelector("button").addEventListener("click", () => connect());
   $("lights-empty-connect").addEventListener("click", () => connect());
   $("lights-more").addEventListener("click", () => connect());

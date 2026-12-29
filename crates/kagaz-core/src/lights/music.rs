@@ -1,0 +1,1102 @@
+//! Lights that move with the sound: what this computer plays, or what its
+//! microphone hears. The sound is only listened to: nothing of it is kept
+//! or sent. It runs from when the person starts it to when they stop it,
+//! and each light is then put back as it was.
+//!
+//! Each room has its own [`Look`], and only the lights chosen take part; the
+//! others are not touched.
+//!
+//! Three parts. [`Ear`] makes of the sound how loud it is, how its bass,
+//! middle and treble stand and how high it lies, each against the last
+//! few seconds, so quiet and loud music do the same.
+//! [`Lamp`] makes of that a colour and a brightness for each light. A
+//! thread for each light sends it the newest of them, without waiting for
+//! its answer as an ordinary change does.
+//!
+//! Fast or flashing coloured light can bring on seizures (the owner,
+//! 2026-12-30, on seeing a first version on real bulbs). So each [`Mood`]
+//! has bounds of its own that no sound can pass ([`Mood::bounds`]): how fast
+//! colour and brightness go, and how far. In every mood no light brightens
+//! more than twice a second (accessibility guidance, WCAG 2.3.1, sets the
+//! bound for flashing at three), nothing flashes on a beat, and none is red,
+//! the colour that harms most. They are applied in one place, last of all,
+//! in [`Lamp::step`].
+
+use super::wire::{Key, Link, Points, Trouble, Version, PORT};
+use super::{state, Numbers, State};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{sleep, JoinHandle};
+use std::time::{Duration, Instant};
+
+const RATE: usize = 48_000;
+/// The sound looked at in one go, 43 ms.
+const WINDOW: usize = 2048;
+/// How far on the next look is, 20 ms.
+const HOP: usize = RATE / 50;
+const STEP: f32 = HOP as f32 / RATE as f32;
+/// Between two orders to one light.
+const EVERY: Duration = Duration::from_millis(200);
+
+/// The least time between two brightenings of a light, in seconds.
+const APART: f32 = 0.6;
+/// What counts as brightening or dimming, of 1000.
+const NOTABLE: f32 = 100.0;
+
+/// How the lights feel, from the calmest to the strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mood {
+    /// Warm and subtle, drifting.
+    Relaxed,
+    /// Livelier colours at a middling pace.
+    Party,
+    /// Full colours, fast.
+    Rave,
+}
+
+/// What a mood keeps to.
+struct Bounds {
+    /// Bass, middle and treble; a sound's pitch goes from the first of
+    /// `hues` to the last. All go up, so gliding never passes red.
+    bands: [f32; 3],
+    hues: (f32, f32),
+    /// How strong its colours are, of 1000.
+    colour: u16,
+    /// Brightness, of 1000.
+    bright: (f32, f32),
+    /// The fastest its hue turns, in degrees a second.
+    turn: f32,
+    /// The fastest its brightness changes, of 1000 a second.
+    glide: f32,
+    /// How long it takes to follow a change, in seconds.
+    ease: f32,
+}
+
+impl Mood {
+    fn bounds(self) -> Bounds {
+        match self {
+            // Candle to gold.
+            Mood::Relaxed => Bounds { bands: [24.0, 35.0, 46.0], hues: (24.0, 46.0), colour: 600, bright: (350.0, 600.0), turn: 6.0, glide: 60.0, ease: 1.2 },
+            // Teal, violet, pink.
+            Mood::Party => Bounds { bands: [315.0, 170.0, 265.0], hues: (170.0, 315.0), colour: 800, bright: (300.0, 800.0), turn: 60.0, glide: 300.0, ease: 0.5 },
+            // Green, blue, hot pink.
+            Mood::Rave => Bounds { bands: [320.0, 120.0, 230.0], hues: (120.0, 320.0), colour: 1000, bright: (150.0, 1000.0), turn: 200.0, glide: 1600.0, ease: 0.12 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// What this computer plays, on whichever output it plays it.
+    Computer,
+    Microphone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    /// Every light the same: its colour by how high the sound lies, its
+    /// brightness by how loud it is.
+    Pitch,
+    /// The lights take turns at bass, middle and treble, a colour for each.
+    Bands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    pub style: Style,
+    pub mood: Mood,
+}
+
+/// What a light is told: its hue, and its strength and brightness of 1000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shade {
+    hue: u16,
+    strength: u16,
+    bright: u16,
+}
+
+// ---------- listening ----------
+
+/// What the sound is like now; all from 0 to 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Heard {
+    /// Nothing to speak of is playing.
+    quiet: bool,
+    level: f32,
+    /// Bass, middle, treble.
+    bands: [f32; 3],
+    pitch: f32,
+}
+
+/// Where a value stands between the least and the most of the last seconds.
+struct Range {
+    ends: Option<(f32, f32)>,
+    /// The least distance between the ends, so a steady sound does not have
+    /// its smallest wavering blown up.
+    span: f32,
+}
+
+impl Range {
+    fn new(span: f32) -> Range {
+        Range { ends: None, span }
+    }
+    fn place(&mut self, v: f32) -> f32 {
+        let (lo, hi) = self.ends.unwrap_or((v, v));
+        // Both ends come in by about half in six seconds.
+        let give = (hi - lo) * STEP * 0.12;
+        let (lo, hi) = (v.min(lo + give), v.max(hi - give));
+        self.ends = Some((lo, hi));
+        let short = (self.span - (hi - lo)).max(0.0) / 2.0;
+        ((v - lo + short) / (hi - lo + 2.0 * short)).clamp(0.0, 1.0)
+    }
+}
+
+struct Ear {
+    window: VecDeque<f32>,
+    hann: Vec<f32>,
+    turns: Vec<(f32, f32)>,
+    /// Below this loudness it is quiet: a microphone always hears the room.
+    hush: f32,
+    level: Range,
+    bands: [Range; 3],
+    pitch: Range,
+}
+
+impl Ear {
+    fn new(source: Source) -> Ear {
+        let circle = |i: usize| 2.0 * std::f32::consts::PI * i as f32 / WINDOW as f32;
+        Ear {
+            window: std::iter::repeat_n(0.0, WINDOW).collect(),
+            hann: (0..WINDOW).map(|i| 0.5 - 0.5 * circle(i).cos()).collect(),
+            turns: (0..WINDOW / 2).map(|i| (circle(i).cos(), -circle(i).sin())).collect(),
+            hush: if source == Source::Computer { 0.0005 } else { 0.004 },
+            // In decibels, and in octaves.
+            level: Range::new(9.0),
+            bands: [Range::new(9.0), Range::new(9.0), Range::new(9.0)],
+            pitch: Range::new(1.0),
+        }
+    }
+
+    /// The next [`HOP`] of sound, left and right in turn.
+    fn hear(&mut self, sound: &[i16]) -> Heard {
+        for lr in sound.chunks_exact(2) {
+            self.window.pop_front();
+            self.window.push_back((lr[0] as f32 + lr[1] as f32) / 65536.0);
+        }
+        let loud = (self.window.iter().map(|x| x * x).sum::<f32>() / WINDOW as f32).sqrt();
+        if loud < self.hush {
+            return Heard { quiet: true, ..Heard::default() };
+        }
+        let mut wave: Vec<(f32, f32)> = self.window.iter().zip(&self.hann).map(|(x, h)| (x * h, 0.0)).collect();
+        fourier(&mut wave, &self.turns);
+        let (mut power, mut high, mut all) = ([0.0f32; 3], 0.0f32, 0.0f32);
+        for (i, (re, im)) in wave[..WINDOW / 2].iter().enumerate() {
+            let hz = i as f32 * RATE as f32 / WINDOW as f32;
+            let band = match hz {
+                h if h < 30.0 => continue,
+                h if h < 250.0 => 0,
+                h if h < 2000.0 => 1,
+                h if h < 10_000.0 => 2,
+                _ => break,
+            };
+            let p = re * re + im * im;
+            power[band] += p;
+            high += hz.log2() * p.sqrt();
+            all += p.sqrt();
+        }
+        let db = |p: f32| 10.0 * (p + 1e-9).log10();
+        let [b, m, t] = &mut self.bands;
+        Heard {
+            quiet: false,
+            level: self.level.place(db(loud * loud)),
+            bands: [b.place(db(power[0])), m.place(db(power[1])), t.place(db(power[2]))],
+            pitch: self.pitch.place(high / all.max(1e-9)),
+        }
+    }
+}
+
+/// The Fourier transform in place, of a power of two of points.
+fn fourier(v: &mut [(f32, f32)], turns: &[(f32, f32)]) {
+    let n = v.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            v.swap(i, j);
+        }
+    }
+    let mut size = 2;
+    while size <= n {
+        for start in (0..n).step_by(size) {
+            for k in 0..size / 2 {
+                let (c, s) = turns[k * (n / size)];
+                let (a, b) = (v[start + k], v[start + k + size / 2]);
+                let t = (b.0 * c - b.1 * s, b.0 * s + b.1 * c);
+                v[start + k] = (a.0 + t.0, a.1 + t.1);
+                v[start + k + size / 2] = (a.0 - t.0, a.1 - t.1);
+            }
+        }
+        size *= 2;
+    }
+}
+
+// ---------- what the lights do ----------
+
+/// Keeps a light from brightening too often: see the top.
+struct Calm {
+    rising: bool,
+    /// The most since it began to rise, or the least since it began to fall.
+    end: f32,
+    since: f32,
+}
+
+impl Calm {
+    fn let_through(&mut self, want: f32) -> f32 {
+        self.since += STEP;
+        if self.rising {
+            self.end = self.end.max(want);
+            if want < self.end - NOTABLE {
+                (self.rising, self.end) = (false, want);
+            }
+            return want;
+        }
+        self.end = self.end.min(want);
+        if want <= self.end + NOTABLE {
+            return want;
+        }
+        if self.since < APART {
+            return self.end + NOTABLE;
+        }
+        (self.rising, self.end, self.since) = (true, want, 0.0);
+        want
+    }
+}
+
+struct Lamp {
+    hue: f32,
+    strength: f32,
+    bright: f32,
+    /// Where it is heading, itself smoothed, so it eases into each turn.
+    to: (f32, f32),
+    calm: Calm,
+}
+
+/// What the lights rest at while nothing plays: low, in the mood's middle.
+fn rest(b: &Bounds) -> (f32, f32) {
+    ((b.hues.0 + b.hues.1) / 2.0, 380.0)
+}
+
+impl Lamp {
+    fn new(look: &Look) -> Lamp {
+        let b = look.mood.bounds();
+        let (hue, bright) = rest(&b);
+        Lamp { hue, bright, strength: b.colour as f32, to: (hue, bright), calm: Calm { rising: false, end: bright, since: APART } }
+    }
+
+    /// The next [`STEP`] seconds, for the light `at` of the `of` in its room.
+    fn step(&mut self, h: &Heard, look: &Look, at: usize, of: usize) -> Shade {
+        let b = look.mood.bounds();
+        let (hue, loud) = match look.style {
+            Style::Pitch => (b.hues.0 + h.pitch * (b.hues.1 - b.hues.0), h.level),
+            // One light alone shows whichever stands out.
+            Style::Bands if of == 1 => {
+                let w = h.bands.map(|v| (v + 0.05).powi(4));
+                (w.iter().zip(b.bands).map(|(w, hue)| w * hue).sum::<f32>() / w.iter().sum::<f32>(), h.level)
+            }
+            Style::Bands => (b.bands[at % 3], h.bands[at % 3]),
+        };
+        let (hue, bright) = if h.quiet { rest(&b) } else { (hue, b.bright.0 + (b.bright.1 - b.bright.0) * loud) };
+        let near = 1.0 - (-STEP / b.ease).exp();
+        self.to.0 += (hue - self.to.0) * near;
+        self.to.1 += (bright - self.to.1) * near;
+        // The bounds, whatever came before. Coming from another mood's
+        // colours a light glides over at Party's pace, never jumps.
+        let outside = |v: f32, (lo, hi): (f32, f32)| v < lo - 0.5 || v > hi + 0.5;
+        let turn = if outside(self.hue, b.hues) { b.turn.max(60.0) } else { b.turn } * STEP;
+        let glide = if outside(self.bright, b.bright) { b.glide.max(300.0) } else { b.glide } * STEP;
+        self.hue += (self.to.0 - self.hue).clamp(-turn, turn);
+        self.strength += (b.colour as f32 - self.strength).clamp(-300.0 * STEP, 300.0 * STEP);
+        let bright = self.bright + (self.to.1 - self.bright).clamp(-glide, glide);
+        self.bright = self.calm.let_through(bright);
+        Shade { hue: self.hue.round() as u16, strength: self.strength.round() as u16, bright: self.bright.round() as u16 }
+    }
+}
+
+// ---------- the lights ----------
+
+/// One light to take part, and how its room looks.
+pub struct Part {
+    pub room: String,
+    pub look: Look,
+    pub id: String,
+    pub address: String,
+    pub version: String,
+    pub key: Key,
+}
+
+/// How a light is taking part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Standing {
+    Starting,
+    Playing,
+    /// Out of reach; tried again every few seconds.
+    Away,
+    /// Told to leave, and on its way back to how it was.
+    Leaving,
+    /// It has no colours to show.
+    Plain,
+    /// Taken out, or switched off elsewhere.
+    Left,
+}
+
+struct Seat {
+    id: String,
+    at: Option<SocketAddr>,
+    version: String,
+    key: Key,
+    room: Mutex<(String, Look)>,
+    lamp: Mutex<Lamp>,
+    want: Mutex<Option<Shade>>,
+    leave: AtomicBool,
+    /// Someone waits for it to be out: little time to put it back.
+    hurry: AtomicBool,
+    /// Its room was switched off in the music, or it was: it may come back.
+    out: AtomicBool,
+    standing: Mutex<Standing>,
+    /// How it stood once it was put back.
+    after: Mutex<Option<State>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long a light that does not answer is tried to be put back.
+const RETURN: Duration = Duration::from_secs(40);
+const HURRIED: Duration = Duration::from_secs(5);
+
+impl Seat {
+    /// Takes a light. Its thread begins once `first`, the one that had it
+    /// before, has put it back.
+    fn take(p: Part, first: Option<JoinHandle<()>>) -> Result<Arc<Seat>, String> {
+        let seat = Arc::new(Seat {
+            // An address with its port is a test's.
+            at: p.address.parse().ok().or_else(|| p.address.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, PORT))),
+            id: p.id,
+            version: p.version,
+            key: p.key,
+            lamp: Mutex::new(Lamp::new(&p.look)),
+            room: Mutex::new((p.room, p.look)),
+            want: Mutex::new(None),
+            leave: AtomicBool::new(false),
+            hurry: AtomicBool::new(false),
+            out: AtomicBool::new(false),
+            standing: Mutex::new(Standing::Starting),
+            after: Mutex::new(None),
+            thread: Mutex::new(None),
+        });
+        let s = seat.clone();
+        let thread = std::thread::Builder::new().name("kagaz-music-light".into()).spawn(move || {
+            if let Some(f) = first {
+                let _ = f.join();
+            }
+            s.play();
+        });
+        *held(&seat.thread) = Some(thread.map_err(|e| e.to_string())?);
+        Ok(seat)
+    }
+    /// Its thread is done with it, the light put back (or given up).
+    fn done(&self) -> bool {
+        matches!(*held(&self.standing), Standing::Left | Standing::Plain)
+    }
+    fn stands(&self, s: Standing) {
+        *held(&self.standing) = s;
+    }
+    fn left(&self) -> bool {
+        self.leave.load(Ordering::Relaxed)
+    }
+    fn open(&self) -> Result<Link, Trouble> {
+        let v = Version::read(&self.version).ok_or(Trouble::Away)?;
+        Link::open(self.at.ok_or(Trouble::Away)?, &self.id, v, &self.key)
+    }
+
+    /// The light's own thread, from taking it to putting it back.
+    fn play(&self) {
+        let mut before: Option<(Numbers, Points)> = None;
+        while !self.left() {
+            match self.turn(&mut before) {
+                Ok(end) => return self.stands(end),
+                Err(_) => {
+                    self.stands(Standing::Away);
+                    for _ in 0..20 {
+                        if self.left() {
+                            break;
+                        }
+                        sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        // The connection broke before it was put back: on a weak Wi-Fi that is
+        // common, and a light must not be left in the music's colour.
+        if let Some((n, was)) = &before {
+            self.stands(Standing::Leaving);
+            let (end, mut soon) = (Instant::now() + RETURN, None);
+            loop {
+                if self.open().and_then(|mut l| self.put_back(&mut l, n, was)).is_ok() {
+                    break;
+                }
+                if self.hurry.load(Ordering::Relaxed) {
+                    soon.get_or_insert(Instant::now() + HURRIED);
+                }
+                if Instant::now() >= soon.unwrap_or(end).min(end) {
+                    break;
+                }
+                sleep(Duration::from_millis(500));
+            }
+        }
+        self.stands(Standing::Left);
+    }
+
+    /// One connection's worth.
+    fn turn(&self, before: &mut Option<(Numbers, Points)>) -> Result<Standing, Trouble> {
+        let mut link = self.open()?;
+        if before.is_none() {
+            let p = link.read()?;
+            match Numbers::of(&p) {
+                Some(n) if p.get(n.colour).and_then(Value::as_str).is_some_and(|s| n.colour(s).is_some()) => *before = Some((n, p)),
+                _ => return Ok(Standing::Plain),
+            }
+        }
+        let (n, was) = before.as_ref().expect("read above");
+        let mut told: Option<(Shade, Instant)> = None;
+        while !self.left() {
+            let round = Instant::now();
+            if let Some(want) = *held(&self.want) {
+                let same = told.is_some_and(|(t, at)| t.hue.abs_diff(want.hue) < 2 && t.strength.abs_diff(want.strength) < 20 && t.bright.abs_diff(want.bright) < 12 && at.elapsed() < Duration::from_secs(5));
+                if !same {
+                    let mut p = Points::new();
+                    if told.is_none() {
+                        p.insert(n.on.into(), json!(true));
+                        if was.contains_key(n.mode) {
+                            p.insert(n.mode.into(), json!("colour"));
+                        }
+                    }
+                    p.insert(n.colour.into(), json!(n.colour_text(want.hue, want.strength as u32, want.bright as u32)));
+                    let says = link.push(&p)?;
+                    // Switched off by someone, at its app or by voice: that
+                    // is what they want, and it stays so.
+                    if told.is_some() && says.get(n.on) == Some(&json!(false)) {
+                        return Ok(Standing::Left);
+                    }
+                    told = Some((want, Instant::now()));
+                    self.stands(Standing::Playing);
+                }
+            }
+            sleep(EVERY.saturating_sub(round.elapsed()));
+        }
+        self.stands(Standing::Leaving);
+        self.put_back(&mut link, n, was)?;
+        Ok(Standing::Left)
+    }
+
+    /// As it was before, and seen to be. The colour it remembers goes first,
+    /// on its own: a light told its colour shows it, so its mode has to come
+    /// after. All of it is written once whatever the light says of itself, which
+    /// may be old; after that only what still differs.
+    fn put_back(&self, link: &mut Link, n: &Numbers, was: &Points) -> Result<(), Trouble> {
+        let mode = was.get(n.mode).and_then(Value::as_str);
+        let keys: &[&str] = match mode {
+            Some("colour") => &[n.mode, n.colour],
+            Some("white") | None => &[n.mode, n.bright, n.cool],
+            // A scene of its own app, with what the scene is.
+            Some(_) => &[n.mode, "25"],
+        };
+        let on = was.get(n.on) == Some(&json!(true));
+        let mut now = link.read()?;
+        // A light that answers yet keeps to something else is left at that.
+        for go in 0..3 {
+            let differs = |now: &Points, k: &str| was.get(k).is_some_and(|v| now.get(k) != Some(v));
+            if was.contains_key(n.colour) && (go == 0 || differs(&now, n.colour)) && mode != Some("colour") {
+                now = link.tell(&[(n.colour.to_string(), was[n.colour].clone())].into_iter().collect())?;
+            }
+            if go == 0 || keys.iter().any(|k| differs(&now, k)) || now.get(n.on) != Some(&json!(on)) {
+                let look: Points = keys.iter().filter_map(|k| Some((k.to_string(), was.get(*k)?.clone()))).collect();
+                now = link.tell(&look)?;
+                if !on {
+                    now = link.tell(&[(n.on.to_string(), json!(false))].into_iter().collect())?;
+                }
+            }
+            // It says at times what it was a moment ago.
+            sleep(Duration::from_millis(300));
+            now = {
+                let mut all = now;
+                all.extend(link.read()?);
+                all
+            };
+            if ![n.on, n.colour].iter().chain(keys).any(|k| differs(&now, k)) {
+                break;
+            }
+        }
+        *held(&self.after) = state(&now);
+        Ok(())
+    }
+}
+
+// ---------- all of it ----------
+
+/// The sound on its way from the system to the ear.
+type Queue = Arc<Mutex<VecDeque<i16>>>;
+
+/// A room taking part, and how it looks. The lights in none are "".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Room {
+    pub room: String,
+    #[serde(flatten)]
+    pub look: Look,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Doing {
+    pub source: Source,
+    pub rooms: Vec<Room>,
+    pub lights: Vec<(String, Standing)>,
+    /// Nothing is playing (or nothing reaches the microphone).
+    pub quiet: bool,
+    /// 0 to 1, for the page's meter.
+    pub level: f32,
+}
+
+struct Shared {
+    source: Source,
+    heard: Mutex<Heard>,
+    end: AtomicBool,
+    /// None once it is over: no light can join any more.
+    seats: Mutex<Option<Vec<Arc<Seat>>>>,
+}
+
+impl Shared {
+    fn seats(&self) -> Vec<Arc<Seat>> {
+        held(&self.seats).clone().unwrap_or_default()
+    }
+}
+
+/// The lights moving with the sound, until [`Music::stop`] or its drop.
+pub struct Music {
+    shared: Arc<Shared>,
+}
+
+/// Whether this computer can do it: so far, one with PipeWire.
+pub fn available() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::tv::pw::loads_source();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+fn listen(source: Source, to: Queue) -> Result<Box<dyn Send>, String> {
+    #[cfg(target_os = "linux")]
+    return crate::tv::pw::VideoStream::sound_heard(source == Source::Computer, move |s| {
+        let mut q = held(&to);
+        q.extend(s);
+        // A quarter of a second waiting is old: the lights follow the present.
+        let most = RATE / 2;
+        if q.len() > most {
+            let extra = q.len() - most;
+            q.drain(..extra);
+        }
+    })
+    .map(|s| Box::new(s) as Box<dyn Send>);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source, to);
+        Err("Kagaz cannot listen to the sound on this device yet".into())
+    }
+}
+
+impl Music {
+    pub fn start(parts: Vec<Part>, source: Source) -> Result<Music, String> {
+        Music::start_with(parts, source, |q| listen(source, q))
+    }
+
+    fn start_with(parts: Vec<Part>, source: Source, listen: impl FnOnce(Queue) -> Result<Box<dyn Send>, String>) -> Result<Music, String> {
+        if parts.is_empty() {
+            return Err("choose at least one light".into());
+        }
+        let queue = Queue::default();
+        let sound = listen(queue.clone())?;
+        let seats = Mutex::new(Some(Vec::new()));
+        let shared = Arc::new(Shared { source, heard: Mutex::new(Heard { quiet: true, ..Heard::default() }), end: AtomicBool::new(false), seats });
+        let music = Music { shared: shared.clone() };
+        music.set(parts)?;
+        std::thread::Builder::new()
+            .name("kagaz-music".into())
+            .spawn(move || {
+                conduct(&shared, &queue);
+                drop(sound);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(music)
+    }
+
+    pub fn source(&self) -> Source {
+        self.shared.source
+    }
+
+    /// Who takes part from now on, and how each room looks; those going on
+    /// do so without a break, those left out are put back. A light that left
+    /// by itself, switched off or changed by someone, stays out until it has
+    /// been left out here once. False: it is over, and has to be started anew.
+    pub fn set(&self, parts: Vec<Part>) -> Result<bool, String> {
+        let mut seats = held(&self.shared.seats);
+        let Some(seats) = seats.as_mut() else { return Ok(false) };
+        for s in seats.iter().filter(|s| !parts.iter().any(|p| p.id == s.id)) {
+            s.out.store(true, Ordering::Relaxed);
+            s.leave.store(true, Ordering::Relaxed);
+        }
+        for p in parts {
+            match seats.iter().position(|s| s.id == p.id) {
+                Some(i) if seats[i].out.load(Ordering::Relaxed) => {
+                    let first = held(&seats[i].thread).take();
+                    seats[i] = Seat::take(p, first)?;
+                }
+                Some(i) => *held(&seats[i].room) = (p.room, p.look),
+                None => seats.push(Seat::take(p, None)?),
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn doing(&self) -> Doing {
+        let h = *held(&self.shared.heard);
+        let seats = self.shared.seats();
+        let mut rooms: Vec<Room> = Vec::new();
+        for s in seats.iter().filter(|s| !s.left() && !s.done()) {
+            let (room, look) = held(&s.room).clone();
+            if !rooms.iter().any(|r| r.room == room) {
+                rooms.push(Room { room, look });
+            }
+        }
+        let lights = seats.iter().map(|s| (s.id.clone(), *held(&s.standing))).collect();
+        Doing { source: self.shared.source, rooms, lights, quiet: h.quiet, level: h.level }
+    }
+
+    /// Whether `id` is taking part now, or not yet back as it was.
+    pub fn has(&self, id: &str) -> bool {
+        self.shared.seats().iter().any(|s| s.id == id && !s.done())
+    }
+
+    /// Whether every light has left: there is nothing more to do.
+    pub fn over(&self) -> bool {
+        self.shared.seats().iter().all(|s| s.done())
+    }
+
+    /// Whether it was told to stop, though a light may not be back yet.
+    pub fn ended(&self) -> bool {
+        self.shared.end.load(Ordering::Relaxed)
+    }
+
+    /// Takes one light out for someone who waits to change it: it is put
+    /// back first, or given up after some seconds.
+    pub fn release(&self, id: &str) {
+        for s in self.shared.seats().iter().filter(|s| s.id == id) {
+            s.hurry.store(true, Ordering::Relaxed);
+            s.leave.store(true, Ordering::Relaxed);
+            let thread = held(&s.thread).take();
+            if let Some(t) = thread {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// Ends it: every light is put back as it was. Waits at most `wait` for
+    /// them, and those not yet back go on being tried; brings how each then
+    /// stood, of those that are.
+    pub fn stop(&self, wait: Duration) -> Vec<(String, State)> {
+        self.shared.end.store(true, Ordering::Relaxed);
+        let seats = self.shared.seats();
+        seats.iter().for_each(|s| s.leave.store(true, Ordering::Relaxed));
+        let end = Instant::now() + wait;
+        while Instant::now() < end && !seats.iter().all(|s| s.done()) {
+            sleep(Duration::from_millis(20));
+        }
+        seats.iter().filter_map(|s| Some((s.id.clone(), held(&s.after).clone()?))).collect()
+    }
+}
+
+impl Drop for Music {
+    fn drop(&mut self) {
+        self.stop(Duration::ZERO);
+    }
+}
+
+/// Turns the sound into shades for the lights until the end.
+fn conduct(shared: &Shared, queue: &Queue) {
+    let mut ear = Ear::new(shared.source);
+    let mut last = Instant::now();
+    loop {
+        let seats: Vec<Arc<Seat>> = {
+            let mut seats = held(&shared.seats);
+            let all = seats.as_ref().expect("only taken here");
+            if shared.end.load(Ordering::Relaxed) {
+                return;
+            }
+            if all.iter().all(|s| s.done()) {
+                shared.end.store(true, Ordering::Relaxed);
+                *seats = None;
+                return;
+            }
+            all.iter().filter(|s| !s.left() && !s.done()).cloned().collect()
+        };
+        sleep(Duration::from_millis(10));
+        let mut hops = Vec::new();
+        {
+            let mut q = held(queue);
+            while q.len() >= HOP * 2 {
+                hops.push(q.drain(..HOP * 2).collect::<Vec<i16>>());
+            }
+        }
+        let mut now: Vec<Heard> = hops.iter().map(|h| ear.hear(h)).collect();
+        if !now.is_empty() {
+            last = Instant::now();
+        } else if last.elapsed() > Duration::from_millis(500) {
+            // The system may send nothing at all while nothing plays.
+            now.push(Heard { quiet: true, ..Heard::default() });
+            sleep(Duration::from_millis(10));
+        }
+        // Each light's turn among those of its room.
+        let rooms: Vec<(String, Look)> = seats.iter().map(|s| held(&s.room).clone()).collect();
+        let turn = |i: usize| (rooms[..i].iter().filter(|r| r.0 == rooms[i].0).count(), rooms.iter().filter(|r| r.0 == rooms[i].0).count());
+        for heard in now {
+            *held(&shared.heard) = heard;
+            for (i, seat) in seats.iter().enumerate() {
+                let (at, of) = turn(i);
+                let shade = held(&seat.lamp).step(&heard, &rooms[i].1, at, of);
+                *held(&seat.want) = Some(shade);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wire::stand_in;
+    use super::*;
+
+    const FULL: Look = Look { style: Style::Pitch, mood: Mood::Rave };
+    /// So many lights of one room.
+    struct Show(Vec<Lamp>);
+    impl Show {
+        fn new(lamps: usize, look: &Look) -> Show {
+            Show((0..lamps).map(|_| Lamp::new(look)).collect())
+        }
+        fn step(&mut self, h: &Heard, look: &Look) -> Vec<Shade> {
+            let of = self.0.len();
+            self.0.iter_mut().enumerate().map(|(i, l)| l.step(h, look, i, of)).collect()
+        }
+    }
+    const MOODS: [Mood; 3] = [Mood::Relaxed, Mood::Party, Mood::Rave];
+
+    /// A tone, `loud` of 1, as the system gives it, from sample `from` on.
+    fn tone(hz: f32, loud: f32, from: usize) -> Vec<i16> {
+        (0..HOP).flat_map(|i| [((from + i) as f32 * hz * 2.0 * std::f32::consts::PI / RATE as f32).sin() * loud * 32000.0; 2]).map(|v| v as i16).collect()
+    }
+
+    #[test]
+    fn each_band_hears_its_own_tone() {
+        for (hz, band) in [(80.0, 0), (700.0, 1), (5000.0, 2)] {
+            let mut ear = Ear::new(Source::Computer);
+            // All three quietly, then one of them loud.
+            for i in 0..100 {
+                let all: Vec<i16> = [80.0, 700.0, 5000.0].map(|f| tone(f, 0.02, i * HOP)).into_iter().reduce(|a, b| a.iter().zip(b).map(|(x, y)| x + y).collect()).unwrap();
+                ear.hear(&all);
+            }
+            let mut h = Heard::default();
+            for i in 100..110 {
+                let all: Vec<i16> = [80.0, 700.0, 5000.0].map(|f| tone(f, if f == hz { 0.3 } else { 0.02 }, i * HOP)).into_iter().reduce(|a, b| a.iter().zip(b).map(|(x, y)| x + y).collect()).unwrap();
+                h = ear.hear(&all);
+            }
+            assert!(h.bands[band] > 0.9, "{hz}: {h:?}");
+            assert!((0..3).filter(|b| *b != band).all(|b| h.bands[b] < 0.7), "{hz}: {h:?}");
+        }
+    }
+
+    #[test]
+    fn higher_sound_is_a_higher_pitch_and_silence_is_quiet() {
+        let mut ear = Ear::new(Source::Computer);
+        let mut pitch = |hz: f32| (0..50).map(|i| ear.hear(&tone(hz, 0.2, i * HOP))).last().unwrap().pitch;
+        let (low, high) = (pitch(150.0), pitch(3000.0));
+        assert!(low < 0.6 && high > 0.9, "{low} {high}");
+        assert!(pitch(150.0) < 0.1);
+        let h = (0..10).map(|_| ear.hear(&[0; HOP * 2])).last().unwrap();
+        assert!(h.quiet);
+        // The room's own murmur is quiet to a microphone, not to the computer.
+        let murmur = |s| (0..10).map(|i| Ear::hear(&mut Ear::new(s), &tone(300.0, 0.003, i * HOP))).last().unwrap().quiet;
+        assert!(murmur(Source::Microphone) && !murmur(Source::Computer));
+    }
+
+    /// The most a light changes within any one second.
+    fn most(l: &[Shade], f: fn(&Shade) -> u16) -> u16 {
+        l.windows((1.0 / STEP) as usize + 1).map(|w| w.iter().map(f).max().unwrap() - w.iter().map(f).min().unwrap()).max().unwrap()
+    }
+    /// The most times it gets brighter by a tenth within any one second.
+    fn brightenings(l: &[Shade]) -> usize {
+        let (mut end, mut rising, mut rises) = (l[0].bright, false, Vec::new());
+        for (i, s) in l.iter().enumerate() {
+            if (rising && s.bright > end) || (!rising && s.bright < end) {
+                end = s.bright;
+            } else if s.bright.abs_diff(end) > NOTABLE as u16 + 1 {
+                (end, rising) = (s.bright, !rising);
+                if rising {
+                    rises.push(i);
+                }
+            }
+        }
+        rises.iter().map(|a| rises.iter().filter(|b| *b >= a && **b < a + (1.0 / STEP) as usize).count()).max().unwrap_or(0)
+    }
+    /// The worst sound there could be, jumping between nothing and all of it
+    /// at every pace, with silences; the look by `look`.
+    fn worst(look: impl Fn(usize) -> Look, check: impl Fn(&[Shade])) {
+        for every in [1, 2, 3, 5, 8, 13, 17, 25, 50, 100] {
+            for lamps in [1, 4] {
+                let mut show = Show::new(lamps, &look(0));
+                let mut seen: Vec<Vec<Shade>> = vec![Vec::new(); lamps];
+                for i in 0..3000 {
+                    let v = if i / every % 2 == 0 { 1.0 } else { 0.0 };
+                    let h = Heard { quiet: i / every % 7 == 6, level: v, bands: [v, 1.0 - v, v], pitch: v };
+                    for (l, s) in show.step(&h, &look(i)).into_iter().enumerate() {
+                        seen[l].push(s);
+                    }
+                }
+                seen.iter().for_each(|l| check(l));
+            }
+        }
+    }
+
+    #[test]
+    fn every_mood_keeps_to_its_bounds_whatever_the_sound() {
+        for mood in MOODS {
+            let b = mood.bounds();
+            let style = |i: usize| if i / 400 % 2 == 0 { Style::Pitch } else { Style::Bands };
+            worst(|i| Look { style: style(i), mood }, |l| {
+                assert!(l.iter().all(|s| (b.hues.0 as u16..=b.hues.1 as u16).contains(&s.hue)), "{mood:?}");
+                assert!(l.iter().all(|s| (b.bright.0 as u16..=b.bright.1 as u16).contains(&s.bright)), "{mood:?}");
+                assert!(most(l, |s| s.hue) as f32 <= b.turn + 1.0 && most(l, |s| s.bright) as f32 <= b.glide + 1.0, "{mood:?}");
+                assert!(brightenings(l) <= 2, "{mood:?}: {}", brightenings(l));
+            });
+        }
+    }
+
+    #[test]
+    fn changing_the_mood_neither_jumps_nor_passes_red() {
+        for every in [30, 77, 200, 500] {
+            worst(|i| Look { style: Style::Pitch, mood: MOODS[i / every % 3] }, |l| {
+                assert!(l.iter().all(|s| (24..=320).contains(&s.hue)));
+                assert!(l.windows(2).all(|w| w[0].hue.abs_diff(w[1].hue) <= 5 && w[0].bright.abs_diff(w[1].bright) <= 33 && w[0].strength.abs_diff(w[1].strength) <= 7));
+                assert!(brightenings(l) <= 2);
+            });
+        }
+    }
+
+    #[test]
+    fn the_moods_grow_from_calm_to_strong() {
+        let b = MOODS.map(Mood::bounds);
+        for w in b.windows(2) {
+            assert!(w[0].turn < w[1].turn && w[0].glide < w[1].glide && w[0].colour < w[1].colour && w[0].ease > w[1].ease);
+            assert!(w[0].bright.1 - w[0].bright.0 < w[1].bright.1 - w[1].bright.0);
+        }
+        // Relaxed is warm all through.
+        assert!(b[0].hues.0 >= 20.0 && b[0].hues.1 <= 50.0);
+    }
+
+    #[test]
+    fn it_moves_with_the_sound_and_rests_without() {
+        for mood in MOODS {
+            let (b, look) = (mood.bounds(), Look { style: Style::Bands, mood });
+            let mut show = Show::new(3, &look);
+            let bass = Heard { quiet: false, level: 1.0, bands: [1.0, 0.0, 0.0], pitch: 1.0 };
+            let s = (0..1000).map(|_| show.step(&bass, &look)).last().unwrap();
+            assert!(s[0].bright as f32 > b.bright.1 - 3.0 && (s[1].bright as f32) < b.bright.0 + 3.0, "{s:?}");
+            assert!(s.iter().zip(b.bands).all(|(s, h)| (s.hue as f32 - h).abs() <= 1.0), "{s:?}");
+            let s = (0..1500).map(|_| show.step(&Heard { quiet: true, ..Heard::default() }, &look)).last().unwrap();
+            assert!(s.iter().all(|s| (s.hue as f32 - rest(&b).0).abs() <= 1.0 && s.bright.abs_diff(380) <= 1), "{s:?}");
+        }
+    }
+
+    const KEY: Key = *b"0123456789abcdef";
+
+    fn part(id: &str, at: SocketAddr, version: &str) -> Part {
+        Part { room: String::new(), look: FULL, id: id.into(), address: at.to_string(), version: version.into(), key: KEY }
+    }
+    /// Music of pretend sound: a tone that comes and goes.
+    fn play(parts: Vec<Part>) -> Music {
+        Music::start_with(parts, Source::Computer, |q| {
+            std::thread::spawn(move || {
+                for i in 0..500 {
+                    held(&q).extend(tone(if i / 20 % 2 == 0 { 100.0 } else { 3000.0 }, 0.4, i * HOP));
+                    sleep(Duration::from_millis(20));
+                }
+            });
+            Ok(Box::new(()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn lights_follow_and_are_put_back_as_they_were() {
+        let white = json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" });
+        let blue = json!({ "20": true, "21": "colour", "22": 505, "23": 400, "24": "00f003e801f4" });
+        let off = json!({ "20": false, "21": "white", "22": 100, "23": 0, "24": "000003e803e8" });
+        let plain = json!({ "20": true, "21": "white", "22": 505 });
+        let bulbs: Vec<_> = [(Version::V33, &white), (Version::V34, &blue), (Version::V35, &off), (Version::V35, &plain)].map(|(v, p)| stand_in::bulb(v, KEY, p.clone())).into();
+        let m = play(bulbs.iter().zip(["3.3", "3.4", "3.5", "3.5"]).enumerate().map(|(i, (b, v))| part(&i.to_string(), b.at, v)).collect());
+        let mut colours = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            sleep(Duration::from_millis(100));
+            colours.insert(bulbs[0].points.lock().unwrap()["24"].to_string());
+        }
+        for b in &bulbs[..3] {
+            let p = b.points.lock().unwrap().clone();
+            assert_eq!((&p["20"], &p["21"]), (&json!(true), &json!("colour")));
+        }
+        assert!(colours.len() > 4, "it moved: {}", colours.len());
+        let d = m.doing();
+        assert_eq!(d.lights.iter().map(|l| l.1).collect::<Vec<_>>(), [Standing::Playing, Standing::Playing, Standing::Playing, Standing::Plain]);
+        assert!(!d.quiet);
+        // One is taken out, and back as it was; the others go on.
+        m.release("1");
+        assert!(!m.has("1") && m.has("0") && !m.has("3") && !m.over());
+        assert_eq!(Value::Object(bulbs[1].points.lock().unwrap().clone()), blue);
+        let after = m.stop(Duration::from_secs(5));
+        assert_eq!(after.len(), 3);
+        assert!(m.over());
+        for (b, was) in bulbs.iter().zip([&white, &blue, &off, &plain]) {
+            let p = b.points.lock().unwrap();
+            for k in ["20", "21", "22", "23", "24"] {
+                assert_eq!(p.get(k), was.get(k), "{k}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_room_keeps_its_own_mood_and_comes_and_goes_alone() {
+        let white = json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" });
+        let bulbs: Vec<_> = (0..3).map(|_| stand_in::bulb(Version::V33, KEY, white.clone())).collect();
+        // Bulbs 0 and 1 in the hall, 2 in the bedroom.
+        let parts = |rooms: &[(&str, Mood)]| -> Vec<Part> {
+            rooms.iter().flat_map(|(room, mood)| {
+                let of = if *room == "Hall" { 0..2 } else { 2..3 };
+                bulbs[of.clone()].iter().zip(of).map(|(b, i)| Part { room: room.to_string(), look: Look { style: Style::Pitch, mood: *mood }, ..part(&i.to_string(), b.at, "3.3") }).collect::<Vec<_>>()
+            }).collect()
+        };
+        let hue = |i: usize| {
+            let p = bulbs[i].points.lock().unwrap();
+            (p["21"] == "colour").then(|| u16::from_str_radix(&p["24"].as_str().unwrap()[..4], 16).unwrap())
+        };
+        let warm = |i: usize| hue(i).is_some_and(|h| (24..=46).contains(&h));
+        let cold = |i: usize| hue(i).is_some_and(|h| (170..=315).contains(&h));
+        let soon = |what: &str, f: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(8);
+            while !f() {
+                assert!(Instant::now() < end, "{what}");
+                sleep(Duration::from_millis(30));
+            }
+        };
+        let m = play(parts(&[("Hall", Mood::Party), ("Bedroom", Mood::Relaxed)]));
+        soon("a mood each", &|| cold(0) && cold(1) && warm(2));
+        assert_eq!(m.doing().rooms.iter().map(|r| (r.room.as_str(), r.look.mood)).collect::<Vec<_>>(), [("Hall", Mood::Party), ("Bedroom", Mood::Relaxed)]);
+        // The hall is switched off: it is as it was, the bedroom goes on.
+        assert!(m.set(parts(&[("Bedroom", Mood::Relaxed)])).unwrap());
+        soon("the hall back", &|| (0..2).all(|i| Value::Object(bulbs[i].points.lock().unwrap().clone()) == white));
+        assert!(warm(2) && m.doing().rooms.len() == 1);
+        // And on again, at once, in another mood.
+        assert!(m.set(parts(&[("Hall", Mood::Relaxed), ("Bedroom", Mood::Party)])).unwrap());
+        soon("the other way round", &|| warm(0) && warm(1) && cold(2));
+        // One switched off by someone is not switched on by a change of mood.
+        bulbs[0].points.lock().unwrap().insert("20".into(), json!(false));
+        soon("it left", &|| !m.has("0"));
+        assert!(m.set(parts(&[("Hall", Mood::Party), ("Bedroom", Mood::Party)])).unwrap());
+        soon("the hall's other", &|| cold(1));
+        assert_eq!(bulbs[0].points.lock().unwrap()["20"], false);
+        assert_eq!(m.stop(Duration::from_secs(5)).len(), 2);
+        for b in &bulbs[1..] {
+            assert_eq!(Value::Object(b.points.lock().unwrap().clone()), white);
+        }
+        assert!(m.over() && m.ended());
+    }
+
+    #[test]
+    fn a_light_out_of_reach_at_the_end_is_put_back_once_it_answers() {
+        for was in [json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "00f003e802c7" }), json!({ "20": false, "21": "scene", "22": 505, "23": 400, "24": "00f003e802c7", "25": "000e0d0000000000000000c80000" })] {
+            let b = stand_in::bulb(Version::V35, KEY, was.clone());
+            let m = play(vec![part("a", b.at, "3.5")]);
+            let end = Instant::now() + Duration::from_secs(5);
+            while b.points.lock().unwrap()["21"] != "colour" && Instant::now() < end {
+                sleep(Duration::from_millis(20));
+            }
+            // Its Wi-Fi drops every connection, half way through too.
+            b.weak.store(9, Ordering::Relaxed);
+            m.stop(Duration::from_millis(100));
+            assert!(m.has("a") && m.ended());
+            let end = Instant::now() + Duration::from_secs(25);
+            while !m.over() && Instant::now() < end {
+                sleep(Duration::from_millis(50));
+            }
+            assert!(m.over());
+            assert_eq!(Value::Object(b.points.lock().unwrap().clone()), was);
+        }
+    }
+
+    #[test]
+    fn a_light_switched_off_elsewhere_stays_off() {
+        let b = stand_in::bulb(Version::V35, KEY, json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" }));
+        let m = play(vec![part("a", b.at, "3.5")]);
+        sleep(Duration::from_millis(800));
+        assert!(m.has("a"));
+        b.points.lock().unwrap().insert("20".into(), json!(false));
+        let end = Instant::now() + Duration::from_secs(6);
+        while !m.over() && Instant::now() < end {
+            sleep(Duration::from_millis(50));
+        }
+        assert!(m.over());
+        assert_eq!(b.points.lock().unwrap()["20"], false);
+    }
+
+    /// The real sound of this computer: a tone far too soft to hear comes
+    /// in from what the default output plays, by itself. By hand:
+    /// `cargo test -p kagaz-core music -- --ignored`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn this_computers_own_sound_is_heard() {
+        let most = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let m = most.clone();
+        let _s = crate::tv::pw::VideoStream::sound_heard(true, move |s| {
+            m.fetch_max(s.iter().map(|v| (*v as i32).abs()).max().unwrap_or(0), Ordering::Relaxed);
+        })
+        .unwrap();
+        sleep(Duration::from_millis(700));
+        assert_eq!(most.swap(0, Ordering::Relaxed), 0, "something else is playing: try when it is not");
+        let mut p = std::process::Command::new("pw-cat").args(["-p", "--raw", "--rate", "48000", "--channels", "2", "--format", "s16", "-"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let sound: Vec<u8> = (0..75).flat_map(|i| tone(440.0, 0.002, i * HOP)).flat_map(i16::to_le_bytes).collect();
+        std::io::Write::write_all(p.stdin.as_mut().unwrap(), &sound).unwrap();
+        drop(p.stdin.take());
+        let _ = p.wait();
+        let most = most.load(Ordering::Relaxed);
+        assert!((40..=80).contains(&most), "{most}");
+    }
+}

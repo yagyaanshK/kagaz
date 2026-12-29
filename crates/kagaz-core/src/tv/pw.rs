@@ -516,6 +516,8 @@ enum Kind {
     SoundSink { name: String, description: String },
     SoundInput { name: String, group: Option<String> },
     SoundSource { name: String, description: String, group: String },
+    /// What the computer plays, or what its microphone hears.
+    SoundHeard { computer: bool },
 }
 
 /// A stream being taken in on PipeWire's own thread. Dropping it stops
@@ -605,6 +607,13 @@ impl VideoStream {
         Self::sound(Kind::SoundInput { name: name.into(), group: Some(group.into()) }, sound)
     }
 
+    /// Listens to what the computer plays (`computer`), or to its
+    /// microphone: whichever output or microphone the system uses, and the
+    /// next one when that changes. The speakers go on as they were.
+    pub fn sound_heard(computer: bool, sound: impl FnMut(&[i16]) + Send + 'static) -> Result<VideoStream, String> {
+        Self::sound(Kind::SoundHeard { computer }, sound)
+    }
+
     /// A microphone of Kagaz's own, listed by the system beside the real
     /// ones as `description`: `fill` gives the sound asked for (16-bit,
     /// 48 kHz, stereo, interleaved), on PipeWire's thread. It never becomes
@@ -661,7 +670,7 @@ impl VideoStream {
         let lib = self.lib;
         let fd = match &mut kind {
             Kind::Video { fd, .. } => fd.take(),
-            Kind::SoundSink { .. } | Kind::SoundInput { .. } | Kind::SoundSource { .. } => None,
+            Kind::SoundSink { .. } | Kind::SoundInput { .. } | Kind::SoundSource { .. } | Kind::SoundHeard { .. } => None,
         };
         // SAFETY: see `open`; the hook and callbacks are boxed, so they stay
         // put for as long as the stream.
@@ -704,6 +713,15 @@ impl VideoStream {
                     ),
                     c"kagaz-microphone",
                 ),
+                // The microphone shows the desktop's microphone sign, as it
+                // should; the computer's own sound is no recording app's.
+                Kind::SoundHeard { computer } => (
+                    format!(
+                        "media.type=Audio media.category=Capture node.name=kagaz-music application.name=Kagaz state.restore-props=false state.restore-target=false node.latency=960/48000 audio.position=[ FL FR ] {}",
+                        if *computer { "media.class=Stream/Input/Audio/Internal stream.capture.sink=true" } else { "media.class=Stream/Input/Audio" }
+                    ),
+                    c"kagaz-music",
+                ),
             };
             let props = std::ffi::CString::new(props).map_err(|_| "a name with a nul in it".to_string())?;
             let props = (lib.properties_new_string)(props.as_ptr());
@@ -728,7 +746,7 @@ impl VideoStream {
                     offers.push(aligned(&video_offer(*size)));
                     *node
                 }
-                Kind::SoundSink { .. } | Kind::SoundInput { .. } | Kind::SoundSource { .. } => {
+                Kind::SoundSink { .. } | Kind::SoundInput { .. } | Kind::SoundSource { .. } | Kind::SoundHeard { .. } => {
                     offers.push(aligned(&sound_offer()));
                     ID_ANY
                 }

@@ -36,3 +36,14 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# A quick build to try something out: as release, without making the whole
+# app one piece at the end, which takes one core several minutes. Bigger and
+# somewhat slower; not for distribution. The owner is asked before each build
+# which of the two it is (docs/distributions.md).
+[profile.trial]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16
+incremental = true

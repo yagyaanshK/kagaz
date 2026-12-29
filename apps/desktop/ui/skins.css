@@ -1412,6 +1412,22 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-more.hidden { display: none; }
 .rc-empty .accent { margin-top: 14px; }
 
+/* Music: its card (as the Connect card) and its sheet. */
+.light-music > button { flex: none; }
+.light-music > button[hidden], .light-music-sheet [hidden] { display: none; }
+.light-music.on > .ic { background: var(--accent); color: var(--accent-text); }
+.light-music-note, .light-music-intro { margin: 0; line-height: 1.4; }
+dialog.light-music-sheet label.light-music-row { display: flex; flex-direction: row; align-items: center; gap: 16px; min-height: 48px; margin: 0; padding: 4px 0; font-size: 15px; color: var(--text); text-align: left; cursor: pointer; }
+.light-music-row .tv-switch { flex: none; margin: 0; }
+.light-music-lights { display: flex; flex-direction: column; }
+.light-music-lights .light-music-row + .light-music-row { border-top: 1px solid var(--line); }
+.light-music-which > summary { padding: 6px 0; font-size: 14px; color: var(--muted); cursor: pointer; }
+@media (pointer: coarse) { .light-music-which > summary { padding: 13px 0; } }
+/* Start and Stop stay in sight however many lights are listed. */
+.light-music-foot { position: sticky; bottom: -18px; z-index: 1; margin: 0 -20px -18px; padding: 4px 20px 18px; background: var(--panel); }
+.light-music-meter { height: 6px; margin: 12px 0 6px; border-radius: 3px; overflow: hidden; background: rgba(127, 127, 127, 0.25); }
+.light-music-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 0.2s linear; }
+
 /* Schedules: the list and the editor. */
 .light-sched-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
 .light-sched-empty { margin: 8px 0; line-height: 1.45; }

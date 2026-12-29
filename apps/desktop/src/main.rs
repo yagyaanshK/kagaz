@@ -2216,6 +2216,9 @@ pub fn run() {
             lights::light_schedule_remove,
             lights::lights_location,
             lights::lights_location_set,
+            lights::lights_music,
+            lights::lights_music_set,
+            lights::lights_music_stop,
             fans::fans_saved,
             fans::fans_scan,
             fans::fans_bluetooth_ready,
@@ -2390,6 +2393,7 @@ pub fn run() {
             // go of the fans (a kept connection would block them).
             if let tauri::RunEvent::Exit = event {
                 fans::close_links();
+                lights::end_music(std::time::Duration::from_secs(8));
                 #[cfg(not(mobile))]
                 share::shutdown(app);
                 if let Some(state) = app.try_state::<CameraState>() {

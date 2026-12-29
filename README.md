@@ -564,6 +564,14 @@ the weekdays you choose. Sunrise and sunset come from a place you give once
 Schedules run while Kagaz is open on the lights' Wi-Fi — there is no always-on
 server, so away-from-home firing waits for the cloud.
 
+**Music**, at the top of the page on Linux, moves the lights you choose with
+the sound: what the computer plays, or what its microphone hears. Either all
+together (colour by pitch, brightness by loudness) or taking turns at bass,
+mids and treble. The mood sets the colours and the pace: **Relaxed** (warm and
+slow), **Party**, or **Rave** (strong and fast; its warning about seizures is
+meant). Each room can have its own mood while the others stay as they are. Stop puts each light back as it was; the sound is only listened to,
+never kept or sent.
+
 Not tried yet: the scan with a brand's own app, which may refuse it with
 "please use the designated app" (Tuya Smart and Smart Life accept the code),
 and controlling a real light. More: [docs/lights.md](docs/lights.md).

@@ -17,6 +17,8 @@ pub mod wipro_sidecar;
 /// The phone's signer for `wipro`: the real native library, through Kotlin.
 #[cfg(target_os = "android")]
 pub mod wipro_android;
+/// Lights that move with the sound.
+pub mod music;
 pub mod store;
 pub mod schedule;
 pub mod wire;

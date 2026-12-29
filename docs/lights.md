@@ -175,8 +175,63 @@ window). It runs **only while Kagaz is open and on the lights' Wi-Fi** — there
 is no always-on server. A light out of reach when a schedule fires is passed
 over. Away-from-home firing needs the cloud and is not done yet.
 
+## Music
+
+Lights that move with the sound (`lights/music.rs`), on Linux so far. Off
+until started from the Lights page, and over with Stop, or when Kagaz quits.
+
+- **Sound.** Through PipeWire: what the default output plays (its monitor,
+  taken in as an internal stream, so no microphone sign shows), or the default
+  microphone (which does show the sign). It follows the system when the
+  default changes. Nothing is kept or sent.
+- **Listening.** Every 20 ms, a 43 ms window: loudness, bass (30 to 250 Hz),
+  mids (to 2 kHz), treble (to 10 kHz) and the middle of the spectrum for
+  pitch. Each is placed between the least and the
+  most of the last seconds, so soft and loud music do the same.
+- **Showing.** Colour by pitch, or a colour each for bass, mids and treble, the
+  lights of a room taking turns however many there are; in one of three moods.
+- **Rooms.** Each room has its own mood, or Off, in which its lights are not
+  touched; within a room single lights can be left out. Rooms can be switched
+  on, off or to another mood while the others go on without a break. With
+  several rooms, each is Off until chosen; without rooms all lights are one.
+- **Moods and their bounds.** Fast or flashing coloured light can bring on
+  seizures, so each mood has bounds that no sound can pass, held by tests
+  against the worst sound there could be:
+
+  | | Relaxed | Party | Rave |
+  |---|---|---|---|
+  | Colours | candle to gold | teal, violet, pink | green, blue, hot pink |
+  | Strength of colour | 60% | 80% | 100% |
+  | Brightness | 35 to 60% | 30 to 80% | 15 to 100% |
+  | Hue turns at most, a second | 6 degrees | 60 | 200 |
+  | Brightness changes at most, a second | 6% | 30% | 160% |
+
+  In all of them a light brightens (by a tenth or more) at most twice a second,
+  under the three of WCAG 2.3.1; nothing flashes on a beat; no light is red;
+  and changing the mood glides over. Relaxed is the default. Rave shows its
+  warning and is never remembered: it is chosen anew each time. The bounds are
+  for each light and lower the risk; they do not make Rave safe for someone
+  sensitive to light.
+- **Sending.** A thread and a connection for each light, at most five orders a
+  second, not waiting for answers. A light out of reach is tried again every
+  two seconds.
+- **Putting back.** How each light stood is read before the first order,
+  written back at the end and read again to see that it took. If the light does
+  not answer, as on a weak Wi-Fi, it is tried again for 40 seconds (8 when
+  Kagaz closes), and the page says so meanwhile. If Kagaz is killed, the lights stay as they were at
+  that moment.
+- **Someone else.** Changing a light in Kagaz, or a schedule doing so, takes
+  that light out of the music first. One switched off from its own app or by
+  voice stays off and leaves.
+
 ## What has been tried
 
+- Music on four real Wipro bulbs (version 3.5) with this computer's sound: they
+  move, and Relaxed and Party keep to their colours and brightness. On a weak
+  Wi-Fi (answers after 0.2 to 1.7 seconds) bulbs dropped out for some seconds,
+  and three were not put back; the repeated tries above were made for that and
+  are so far tested against a pretend light that loses its connection. A mood
+  for each room is tested the same way, not on real bulbs yet.
 - Real Tuya version 3.5 light broadcasts have been observed on a network.
 - Tuya accepts a real user code and gives a code to scan.
 - Signing and sealing the sign-in's requests: the same values as Tuya's own
@@ -197,6 +252,13 @@ over. Away-from-home firing needs the cloud and is not done yet.
   light that way.
 - Wipro refused the device-sharing QR authorization with "Please use the
   designated app". Its existing bulb pairings have been preserved.
+- Music: the listening on made-up tones, the bounds over the worst cases,
+  whole shows with pretend lights of versions 3.3 to 3.5, and the computer's
+  own sound on a real PipeWire. The first, too strong version moved four real
+  version 3.5 bulbs at once and put them back into the scene they were in; the moods
+  have not been on real bulbs yet. Asked over a second connection
+  meanwhile, the bulbs' answers of their own colour stood still for seconds
+  while they went on changing: do not judge a show by those.
 - **Not yet, for want of a real account's keys on hand:** a successful account
   authorization, a developer project with real details, changing a real light over Wi-Fi,
   and the Bluetooth handshake and an order against a real bulb.

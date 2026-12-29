@@ -1,0 +1,76 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const page = fs.readFileSync(path.join(__dirname, '../lights.js'), 'utf8');
+const source = page.slice(page.indexOf('  // ---------- music ----------'), page.indexOf('  function drawMusic() {'));
+
+function music(kept, rooms = [], more) {
+  const lights = ['a', 'b', 'c', 'd'].map((id) => ({ id, last_state: { colour: { hue: 0, strength: 100 } } }));
+  lights[1].last_state = { brightness: 50 }; // no colours
+  if (more) more(lights);
+  const context = {
+    rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]),
+    localStorage: { getItem: () => kept, setItem() {} },
+  };
+  return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { music = { can: true, now }; } });', context);
+}
+const plain = (v) => JSON.parse(JSON.stringify(v));
+const now = (more) => ({ source: 'computer', quiet: false, rooms: [], lights: [['a', 'playing'], ['b', 'playing']], ...more });
+
+test('it starts relaxed, and this computer is listened to, until chosen otherwise', () => {
+  for (const kept of [null, 'not json', '{"rooms":7,"source":"other"}', '{"rooms":{"":{"mood":"x","out":3}}}']) {
+    const m = music(kept), k = m.musicKept();
+    assert.deepEqual([k.source, k.style], ['computer', 'pitch']);
+    const p = m.musicPicks(k, m.musicRooms(), null)[''];
+    assert.deepEqual([p.mood, p.out.size], ['relaxed', 0]);
+  }
+  assert.equal(music('{"rooms":{"":{"mood":"party"}}}').musicKept().rooms[''].mood, 'party');
+  // Rave is not started by habit: it is chosen each time.
+  assert.equal(music('{"rooms":{"":{"mood":"rave"}}}').musicKept().rooms[''].mood, 'relaxed');
+});
+
+const homes = (l) => { l[0].room = 'Hall'; l[1].room = 'Hall'; l[2].room = 'Den'; };
+test('with several rooms each is off until chosen, and only those on are sent', () => {
+  const m = music(null, ['Hall', 'Den', 'Empty'], homes), groups = m.musicRooms();
+  assert.deepEqual(plain(groups.map(([r, x]) => [r, x.map((l) => l.id)])), [['Hall', ['a']], ['Den', ['c']]]);
+  const picks = m.musicPicks(m.musicKept(), groups, null);
+  assert.deepEqual([picks.Hall.mood, picks.Den.mood], ['off', 'off']);
+  assert.equal(m.musicOrder(groups, picks, 'pitch').length, 0);
+  picks.Den.mood = 'party';
+  assert.deepEqual(plain(m.musicOrder(groups, picks, 'bands')), [{ room: 'Den', ids: ['c'], look: { style: 'bands', mood: 'party' } }]);
+});
+
+test('opened while it goes on, it shows what each room does now', () => {
+  const m = music('{"rooms":{"Hall":{"mood":"party"}}}', ['Hall', 'Den'], homes), groups = m.musicRooms();
+  const going = now({ rooms: [{ room: 'Den', mood: 'rave', style: 'pitch' }], lights: [['c', 'playing']] });
+  m.set(going);
+  const picks = m.musicPicks(m.musicKept(), groups, going);
+  assert.deepEqual([picks.Hall.mood, picks.Den.mood], ['off', 'rave']);
+});
+
+test('only connected lights with colours are offered', () => {
+  assert.deepEqual([...music(null).musical()].map((l) => l.id), ['a', 'c']);
+});
+
+test('the card says what is happening, silence included', () => {
+  const { musicWords } = music(null);
+  assert.equal(musicWords(now()), '2 lights moving with this computer\u2019s sound');
+  assert.match(musicWords(now({ rooms: [{ room: 'Hall', mood: 'rave' }] })), /sound · Rave$/);
+  assert.match(musicWords(now({ rooms: [{ room: 'Hall', mood: 'party' }, { room: '', mood: 'relaxed' }] })), /sound · Hall: Party, No room: Relaxed$/);
+  assert.match(musicWords(now({ rooms: [{ room: 'Hall', mood: 'party' }, { room: 'Den', mood: 'party' }] })), /sound · Party$/);
+  assert.match(musicWords(now({ quiet: true })), /waiting: nothing is playing on this computer/);
+  assert.match(musicWords(now({ quiet: true, source: 'microphone' })), /the microphone hears nothing/);
+  assert.match(musicWords(now({ lights: [['a', 'playing'], ['b', 'away']] })), /^1 light moving.*1 not reachable$/);
+  assert.equal(musicWords(now({ lights: [['a', 'away']] })), 'The lights cannot be reached');
+  assert.equal(musicWords(now({ lights: [['a', 'starting']] })), 'Starting\u2026');
+});
+
+test('a light that left the music is not in it', () => {
+  const m = music(null);
+  m.set(now({ lights: [['a', 'left'], ['b', 'plain'], ['c', 'away']] }));
+  assert.deepEqual(['a', 'b', 'c', 'd'].map((id) => m.inMusic({ id })), [false, false, true, false]);
+  m.set(now({ lights: [['a', 'leaving']] }));
+  assert.equal(m.inMusic({ id: 'a' }), false);
+});

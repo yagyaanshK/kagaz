@@ -48,6 +48,11 @@ the sound, so a TV plays the presentation and not the chat, or music alone
 with no picture at all.
 **1.6.0** adds it to online meetings: a "Kagaz microphone" to choose there,
 with the person's voice and the chosen apps.
+**1.12.0** was a first Music for Lights, withdrawn: its colours were too strong
+and fast. **1.12.1** adds **Music** to Lights on Linux, lights that move
+with the sound in three moods, one for each room, each within bounds
+([lights.md](lights.md)). It also tries a light's connection a second time, as
+many lights drop the first one.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
@@ -111,6 +116,18 @@ Channels group versioned filenames by app/platform, so testing Windows
 1.0.1 does not replace the confirmed-working Windows 1.0.0 or any other app.
 
 Regression checks: `python3 -B -m unittest discover -s scripts/tests`.
+
+## Fast or full build
+
+Two ways to build the app, and the owner is asked which one before every
+build that is to be run or installed; neither is assumed:
+
+- **Full** (`--release`): the whole app optimised as one piece. Smaller and
+  faster; its last step runs on one core for several minutes. For anything
+  staged under `dist/` or kept.
+- **Fast** (`--profile trial`): skips that step. For trying a change out. Its
+  output is in the build folder's `trial/`; the first one compiles every
+  library once. Never staged under `dist/`.
 
 ## Windows startup correction (2026-11-24)
 
