@@ -14,6 +14,7 @@ tapo-*.ts
 /doorbell-analysis/
 /tapo-analysis/
 /atomberg-analysis/
+/wipro-analysis/
 
 # Kagaz release signing key and its passwords (private, never commit)
 /.signing/
