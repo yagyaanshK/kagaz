@@ -1,6 +1,10 @@
 /src/main/**/generated
 /src/main/jniLibs/**/*.so
 /src/main/assets/tauri.conf.json
+# Wipro smart-light sign-in blob: bundled into builds, never in source.
+/src/main/assets/fixed_key.bmp
+/src/main/assets/t_s.bmp
+/src/main/assets/wipro/
 /tauri.build.gradle.kts
 /proguard-tauri.pro
 /tauri.properties

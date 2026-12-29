@@ -196,6 +196,41 @@ mod jvm {
             Ok(())
         });
     }
+
+    /// KagazWipro.chKey, via KagazNative: "ok:<8hex>" or "err:<detail>".
+    pub fn wipro_chkey() -> Result<String, String> {
+        call(|env, class| {
+            let out = env.call_static_method(class, "wiproChKey", "()Ljava/lang/String;", &[])?;
+            text(env, out)
+        })
+    }
+
+    /// KagazWipro.encKey(requestId, ecode or null): "ok:<32hex>" or "err:…".
+    pub fn wipro_enckey(request_id: &str, ecode: Option<&str>) -> Result<String, String> {
+        call(|env, class| {
+            let request_id = JObject::from(env.new_string(request_id)?);
+            let ecode = match ecode {
+                Some(e) => JObject::from(env.new_string(e)?),
+                None => JObject::null(),
+            };
+            let out = env.call_static_method(
+                class,
+                "wiproEncKey",
+                "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&request_id), JValue::Object(&ecode)],
+            )?;
+            text(env, out)
+        })
+    }
+
+    /// KagazWipro.sign(data): "ok:<64hex>" or "err:<detail>".
+    pub fn wipro_sign(data: &str) -> Result<String, String> {
+        call(|env, class| {
+            let data = JObject::from(env.new_string(data)?);
+            let out = env.call_static_method(class, "wiproSign", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Object(&data)])?;
+            text(env, out)
+        })
+    }
 }
 
 /// A remembered secret, from the Android Keystore-sealed store.
@@ -301,6 +336,47 @@ impl kagaz_core::fans::ble::Radio for FanRadio {
 
     fn close(&self, address: &str) {
         jvm::ble_close(address);
+    }
+}
+
+/// The phone's Wipro signer (kagaz-core `lights::wipro_android`), through
+/// KagazWipro.kt: the real Tuya library, fed a Context whose certificate is
+/// Tuya's so its whitebox signs as the Wipro app would.
+#[cfg(target_os = "android")]
+pub fn wipro_signer() -> Box<dyn kagaz_core::lights::wipro::Signer + Send + Sync> {
+    Box::new(WiproSigner)
+}
+
+#[cfg(target_os = "android")]
+struct WiproSigner;
+
+/// Kotlin's "ok:<text>" / "err:<detail>" answer, as a plain result.
+#[cfg(target_os = "android")]
+fn wipro_answer(out: Result<String, String>) -> Result<String, String> {
+    let out = out?;
+    if let Some(t) = out.strip_prefix("ok:") {
+        return Ok(t.to_string());
+    }
+    Err(out.strip_prefix("err:").unwrap_or(&out).to_string())
+}
+
+#[cfg(target_os = "android")]
+impl kagaz_core::lights::wipro::Signer for WiproSigner {
+    fn ch_key(&self) -> Result<String, String> {
+        wipro_answer(jvm::wipro_chkey())
+    }
+
+    fn enc_key(&self, request_id: &str, ecode: Option<&str>) -> Result<[u8; 16], String> {
+        let hex = wipro_answer(jvm::wipro_enckey(request_id, ecode))?;
+        if hex.len() != 32 {
+            return Err("the phone's signer gave a key of the wrong size".into());
+        }
+        let bytes: Vec<u8> = (0..32).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| "the phone's signer gave an unreadable key".to_string())).collect::<Result<_, _>>()?;
+        bytes.try_into().map_err(|_| "the phone's signer gave a key of the wrong size".to_string())
+    }
+
+    fn sign(&self, data: &str) -> Result<String, String> {
+        wipro_answer(jvm::wipro_sign(data))
     }
 }
 

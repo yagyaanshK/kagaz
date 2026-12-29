@@ -113,6 +113,26 @@ object KagazNative {
     }
 
     @JvmStatic fun bleClose(address: String) = KagazBle.close(address)
+
+    // ---- Rust to Android: Wipro smart-light sign-in (KagazWipro).
+
+    @JvmStatic
+    fun wiproChKey(): String {
+        val context = app ?: return "err:Android is not ready"
+        return KagazWipro.chKey(context)
+    }
+
+    @JvmStatic
+    fun wiproEncKey(requestId: String, ecode: String?): String {
+        val context = app ?: return "err:Android is not ready"
+        return KagazWipro.encKey(context, requestId, ecode)
+    }
+
+    @JvmStatic
+    fun wiproSign(data: String): String {
+        val context = app ?: return "err:Android is not ready"
+        return KagazWipro.sign(context, data)
+    }
 }
 
 /** Decline on the ring notification: this phone stops ringing (the other

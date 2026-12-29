@@ -14,6 +14,9 @@ pub mod wipro;
 /// library through JNI instead.
 #[cfg(not(target_os = "android"))]
 pub mod wipro_sidecar;
+/// The phone's signer for `wipro`: the real native library, through Kotlin.
+#[cfg(target_os = "android")]
+pub mod wipro_android;
 pub mod store;
 pub mod schedule;
 pub mod wire;
