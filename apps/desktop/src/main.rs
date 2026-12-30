@@ -19,6 +19,7 @@ mod calls;
 mod doorbell;
 mod fans;
 mod lights;
+mod wipro_credentials;
 mod media;
 mod onetouch;
 mod otqr;
@@ -2211,6 +2212,10 @@ pub fn run() {
             lights::light_forget,
             lights::light_room_rename,
             lights::light_room_remove,
+            lights::lights_wipro_status,
+            lights::lights_wipro_signin,
+            lights::lights_wipro_sync,
+            lights::lights_wipro_forget,
             lights::light_schedules,
             lights::light_schedule_set,
             lights::light_schedule_remove,

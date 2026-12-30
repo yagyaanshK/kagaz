@@ -241,6 +241,88 @@ pub fn light_key(id: String, key: String) -> Result<Connected, String> {
     Ok(c)
 }
 
+// ---------- Wipro / Smart Life account: signed-in, kept in sync ----------
+
+/// What the page shows about the remembered account. Never the password.
+#[derive(Serialize)]
+pub struct WiproAccount {
+    /// The remembered account's email, or null when none is signed in.
+    email: Option<String>,
+    /// Whether this device can remember a sign-in at all (has a vault).
+    can_remember: bool,
+}
+
+/// Signs in to the account and folds its current lights into Kagaz's stores,
+/// adding new ones (in `room`) and refreshing every light's key. Shared by the
+/// first sign-in and the background sync, so both reconcile the same way.
+fn import_account(email: &str, password: &str, country: &str, room: &str) -> Result<Connected, String> {
+    use kagaz_core::lights::wipro::{self, AppIdentity, Session};
+    let identity = AppIdentity::load()?;
+    #[cfg(not(target_os = "android"))]
+    let held = kagaz_core::lights::wipro_sidecar::SidecarSigner::spawn()?;
+    #[cfg(not(target_os = "android"))]
+    let signer: &dyn wipro::Signer = &held;
+    #[cfg(target_os = "android")]
+    let signer: &dyn wipro::Signer = kagaz_core::lights::wipro_android::signer()?;
+    let mut session = Session::start(signer, &wipro::send, identity)?;
+    session.login_email(country, email, password)?;
+    let mut haul = session.lights()?;
+    // New lights land in the account's chosen room; existing ones keep theirs
+    // (take() only uses a light's room when it first adds it).
+    if !room.is_empty() {
+        for l in haul.lights.iter_mut() {
+            l.room = room.to_string();
+        }
+    }
+    take(haul)
+}
+
+/// Whether a sign-in is remembered, and this device can remember one.
+#[tauri::command]
+pub fn lights_wipro_status() -> Result<WiproAccount, String> {
+    let email = super::wipro_credentials::read()?.map(|s| s.email);
+    Ok(WiproAccount { email, can_remember: super::wipro_credentials::SUPPORTED })
+}
+
+/// Signs in with a password the person just typed, imports the account's
+/// lights, and remembers the sign-in (where the device can) so the app can
+/// keep itself in sync afterwards with no further prompts.
+#[tauri::command]
+pub async fn lights_wipro_signin(email: String, password: String, country: String, room: String) -> Result<Connected, String> {
+    let email = email.trim().to_string();
+    if email.is_empty() || password.is_empty() {
+        return Err("Enter your Wipro email and password.".into());
+    }
+    let country = if country.trim().is_empty() { "91".into() } else { country.trim().to_string() };
+    let room = room.trim().to_string();
+    blocking(move || {
+        let connected = import_account(&email, &password, &country, &room)?;
+        // Remembering is best-effort: a locked vault must not undo a good import.
+        let _ = super::wipro_credentials::save(&super::wipro_credentials::SavedLogin {
+            email,
+            password,
+            country,
+            room,
+        });
+        Ok(connected)
+    })
+    .await
+}
+
+/// Re-syncs the account's lights from the remembered sign-in, no password
+/// prompt. "not-signed-in" when nothing is remembered.
+#[tauri::command]
+pub async fn lights_wipro_sync() -> Result<Connected, String> {
+    let saved = super::wipro_credentials::read()?.ok_or("not-signed-in")?;
+    blocking(move || import_account(&saved.email, &saved.password, &saved.country, &saved.room)).await
+}
+
+/// Forgets the remembered sign-in (the lights and their keys stay).
+#[tauri::command]
+pub fn lights_wipro_forget() -> Result<(), String> {
+    super::wipro_credentials::forget()
+}
+
 fn slot(id: &str) -> Slot {
     let mut talks = TALKS.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = talks.is_none();
