@@ -56,6 +56,8 @@ many lights drop the first one.
 **1.13.0** lets each room choose the colours and the brightness music gives its
 lights, shows the day on the Daylight card, and signs in to a Wipro account
 from the Lights screen.
+**1.14.0** adds **Theatre** to Lights: lights that take on the colours of a
+film playing on this computer's screen.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
