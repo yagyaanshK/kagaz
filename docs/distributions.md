@@ -53,6 +53,9 @@ and fast. **1.12.1** adds **Music** to Lights on Linux, lights that move
 with the sound in three moods, one for each room, each within bounds
 ([lights.md](lights.md)), and **Daylight**, lights that follow the sun. It also tries a light's connection a second time, as
 many lights drop the first one.
+**1.13.0** lets each room choose the colours and the brightness music gives its
+lights, shows the day on the Daylight card, and signs in to a Wipro account
+from the Lights screen.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
