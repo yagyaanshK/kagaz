@@ -19,6 +19,8 @@ pub mod wipro_sidecar;
 pub mod wipro_android;
 /// Lights that move with the sound.
 pub mod music;
+/// Lights that follow the sun.
+pub mod daylight;
 pub mod store;
 pub mod schedule;
 pub mod wire;
@@ -87,6 +89,9 @@ pub enum Command {
     Brightness(u8),
     Cool(u8),
     Colour(Colour),
+    /// A tone of the day, all at once; a light that is off stays off unless
+    /// `wake`.
+    Daylight { tone: daylight::Tone, wake: bool },
 }
 
 /// The two numberings Tuya lights use: the present one (20 and up) and
@@ -191,6 +196,9 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
         out.insert(n.on.into(), json!(on));
         return Ok(out);
     }
+    if !s.on && matches!(command, Command::Daylight { wake: false, .. }) {
+        return Ok(out);
+    }
     if !s.on {
         out.insert(n.on.into(), json!(true));
     }
@@ -198,6 +206,25 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
     let has_modes = now.contains_key(n.mode);
     match command {
         Command::Read | Command::Power(_) => {}
+        Command::Daylight { tone, .. } => {
+            let mode = |out: &mut Points, m: Mode, name: &str| {
+                if s.mode != m && has_modes {
+                    out.insert(n.mode.into(), json!(name));
+                }
+            };
+            if let (Some(c), Some(_)) = (tone.amber, last) {
+                mode(&mut out, Mode::Colour, "colour");
+                out.insert(n.colour.into(), json!(n.colour_text(c.hue % 360, c.strength.min(100) as u32 * 10, tone.brightness.clamp(1, 100) as u32 * 10)));
+            } else {
+                mode(&mut out, Mode::White, "white");
+                if s.brightness.is_some() {
+                    out.insert(n.bright.into(), json!(n.raw(tone.brightness)));
+                }
+                if s.cool.is_some() {
+                    out.insert(n.cool.into(), json!((tone.cool.min(100) as u32 * n.most + 50) / 100));
+                }
+            }
+        }
         Command::Brightness(p) => match (s.mode, last) {
             (Mode::Colour, Some((h, st, _))) => {
                 out.insert(n.colour.into(), json!(n.colour_text(h, st, (*p).clamp(1, 100) as u32 * 10)));
@@ -259,7 +286,14 @@ impl Talk {
             (Command::Read, _) | (_, None) => self.link.read()?,
             (_, Some(n)) => n,
         };
-        let now = if *command == Command::Read { now } else { self.link.tell(&orders(&now, command)?)? };
+        let now = match command {
+            Command::Read => now,
+            // Nothing to order: a light that is off, and is to stay so.
+            _ => match orders(&now, command)? {
+                o if o.is_empty() => now,
+                o => self.link.tell(&o)?,
+            },
+        };
         let s = state(&now).ok_or_else(|| Trouble::Other("this is not a light Kagaz knows how to control".into()))?;
         self.now = Some(now);
         Ok(s)
@@ -369,6 +403,14 @@ mod tests {
         // Off: a change also switches it on, switching off does not.
         p.insert("20".into(), json!(false));
         assert_eq!(get(&p, blue.clone()), json!({ "20": true, "24": "00f003e803e8" }));
+        // A tone of the day goes at once; a light that is off stays off.
+        let tone = |cool, amber, brightness, wake| Command::Daylight { tone: daylight::Tone { cool, amber, brightness }, wake };
+        let amber = Some(Colour { hue: 30, strength: 80 });
+        assert_eq!(get(&p, tone(50, None, 40, false)), json!({}));
+        assert_eq!(get(&p, tone(0, amber, 3, true)), json!({ "20": true, "24": "001e0320001e" }));
+        assert_eq!(get(&on, tone(50, None, 40, false)), json!({ "22": NOW.raw(40), "23": 500 }));
+        assert_eq!(get(&on, tone(0, amber, 3, false)), json!({ "21": "colour", "24": "001e0320001e" }));
+        assert_eq!(get(&points(json!({ "20": true, "22": 500 })), tone(0, amber, 3, false)), json!({ "22": NOW.raw(3) }));
         // What a light lacks is said, not sent.
         let plain = points(json!({ "20": true, "22": 500 }));
         assert!(orders(&plain, &blue).is_err() && orders(&plain, &Command::Cool(1)).is_err());
@@ -385,6 +427,10 @@ mod tests {
         assert_eq!(t.send(&Command::Brightness(30)).unwrap().brightness, Some(30));
         let s = t.send(&Command::Colour(Colour { hue: 120, strength: 80 })).unwrap();
         assert_eq!((s.mode, s.colour, s.brightness), (Mode::Colour, Some(Colour { hue: 120, strength: 80 }), Some(30)));
+        assert!(!t.send(&Command::Power(false)).unwrap().on);
+        let tone = daylight::Tone { cool: 100, amber: None, brightness: 90 };
+        assert!(!t.send(&Command::Daylight { tone, wake: false }).unwrap().on);
+        assert!(tone.shown_by(&t.send(&Command::Daylight { tone, wake: true }).unwrap()));
         assert!(!t.send(&Command::Power(false)).unwrap().on);
         assert_eq!(b.points.lock().unwrap()["20"], false);
         assert!(matches!(Talk::open_at(b.at, "x", "3.1", &key).err(), Some(Trouble::Other(_))));

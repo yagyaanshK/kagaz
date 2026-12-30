@@ -564,6 +564,13 @@ the weekdays you choose. Sunrise and sunset come from a place you give once
 Schedules run while Kagaz is open on the lights' Wi-Fi — there is no always-on
 server, so away-from-home firing waits for the cloud.
 
+**Daylight**, at the top of the page on a computer, lets the lights you choose
+follow the sun: soft at sunrise, cool and bright at noon, warm by sunset, then
+dimmer until your bedtime and a faint amber through the night. They can come on
+by themselves at sunrise. A light you change yourself keeps that until the next
+sunrise or for an hour, as you choose. It needs Kagaz open on a computer that
+is awake, on the lights' Wi-Fi.
+
 **Music**, at the top of the page on Linux, moves the lights you choose with
 the sound: what the computer plays, or what its microphone hears. Either all
 together (colour by pitch, brightness by loudness) or taking turns at bass,

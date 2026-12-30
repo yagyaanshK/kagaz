@@ -7,6 +7,7 @@
 
 use super::blocking;
 use super::attempt::Attempt;
+use kagaz_core::lights::daylight::{Day, Daylight, Do, Follow, Tone};
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
 use kagaz_core::lights::music::{self, Doing, Look, Music, Part, Source};
 use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
@@ -399,7 +400,7 @@ pub fn end_music(wait: Duration) {
 #[tauri::command]
 pub async fn light_send(id: String, command: Command) -> Result<State, Failed> {
     let done = blocking(move || {
-        let r = tell(&id, &command);
+        let r = tell_by_hand(&id, &command);
         if let Ok(s) = &r {
             let _list = LIST.lock().map_err(|e| e.to_string())?;
             let _ = Lights::update(&Lights::default_path(), |l| {
@@ -440,6 +441,7 @@ pub fn light_forget(id: String) -> Result<View, String> {
     if let Some(m) = music_now() {
         m.release(&id);
     }
+    daylight_change(|d| d.lights.retain(|l| l != &id))?;
     {
         let _list = LIST.lock().map_err(|e| e.to_string())?;
         let at = Keys::default_path();
@@ -572,6 +574,8 @@ fn apply(schedule: &Schedule) -> usize {
     for id in targets(&list, &schedule.target) {
         let mut good = true;
         let mut last = None;
+        let follow = followed(&id);
+        let mut follow = follow.as_ref().map(|f| f.lock().unwrap_or_else(|e| e.into_inner()));
         for c in &commands {
             match tell(&id, c) {
                 Ok(s) => last = Some(s),
@@ -579,6 +583,12 @@ fn apply(schedule: &Schedule) -> usize {
                     good = false;
                     break;
                 }
+            }
+        }
+        // A schedule's own shade counts as someone's change.
+        if let (Some(f), true) = (follow.as_deref_mut(), good) {
+            if let Some(s) = by_hand(&id, commands.last().unwrap_or(&Command::Read), f) {
+                last = Some(s);
             }
         }
         if good {
@@ -626,13 +636,246 @@ fn run_due(app: &AppHandle) {
     let _ = app.emit("lights-schedule-ran", due.len());
 }
 
-/// Starts the schedule engine: a quiet timer that fires due schedules while
-/// Kagaz is open. It does nothing until the person has set a schedule.
+/// Starts the schedule engine: a quiet timer that fires due schedules, and
+/// moves the lights that follow the sun, while Kagaz is open. It does
+/// nothing until the person has set one of them.
 pub fn start_schedules(app: AppHandle) {
     std::thread::spawn(move || loop {
         run_due(&app);
+        follow_all(&app);
         std::thread::sleep(Duration::from_secs(60));
     });
+}
+
+// ---------- daylight ----------
+
+/// What is known of each light that follows the sun. Whoever tells such a
+/// light something holds its lock, so a change by hand and the timer's do
+/// not cross.
+static FOLLOWS: Mutex<Option<HashMap<String, Arc<Mutex<Follow>>>>> = Mutex::new(None);
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn day_at(now: i64, bedtime: u16) -> Option<Day> {
+    let (lat, lon) = location()?;
+    Some(Day::around(now, kagaz_core::localtime::utc_offset_secs(), lat, lon, bedtime))
+}
+
+/// What was chosen, if it is on: with the day it is, and the moment.
+fn daylight_on() -> Option<(Daylight, Day, i64)> {
+    let d = Daylight::load(&Daylight::default_path()).ok().filter(|d| d.on && !d.lights.is_empty())?;
+    let now = unix_now();
+    let day = day_at(now, d.bedtime)?;
+    Some((d, day, now))
+}
+
+/// Load, change, save in one go.
+fn daylight_change(change: impl FnOnce(&mut Daylight)) -> Result<Daylight, String> {
+    let _list = LIST.lock().map_err(|e| e.to_string())?;
+    let at = Daylight::default_path();
+    let old = Daylight::load(&at).map_err(|e| e.to_string())?;
+    let mut new = old.clone();
+    change(&mut new);
+    let new = new.tidy();
+    if new != old {
+        new.save(&at).map_err(|e| e.to_string())?;
+    }
+    Ok(new)
+}
+
+fn followed(id: &str) -> Option<Arc<Mutex<Follow>>> {
+    daylight_on().filter(|(d, ..)| d.follows(id))?;
+    Some(FOLLOWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(id.into()).or_default().clone())
+}
+
+/// A light was told `command` by someone, not by the timer. Its own change
+/// is kept as long as was chosen; switched on, it takes the tone of now.
+fn by_hand(id: &str, command: &Command, f: &mut Follow) -> Option<State> {
+    let (d, day, now) = daylight_on()?;
+    f.lost();
+    let paused = |until: Option<i64>| {
+        let _ = daylight_change(|d| {
+            match until {
+                Some(t) => d.paused.insert(id.into(), t),
+                None => d.paused.remove(id),
+            };
+        });
+    };
+    match command {
+        Command::Read | Command::Daylight { .. } => None,
+        Command::Power(false) => {
+            paused(None);
+            None
+        }
+        Command::Power(true) => {
+            paused(None);
+            let tone = day.tone(now, d.most, d.least);
+            let s = tell(id, &Command::Daylight { tone, wake: false }).ok()?;
+            f.told(tone);
+            Some(s)
+        }
+        _ => {
+            paused(Some(d.until(now, &day)));
+            None
+        }
+    }
+}
+
+fn tell_by_hand(id: &str, command: &Command) -> Result<State, Trouble> {
+    let follow = if *command == Command::Read { None } else { followed(id) };
+    let Some(follow) = follow else { return tell(id, command) };
+    let mut f = follow.lock().unwrap_or_else(|e| e.into_inner());
+    let s = tell(id, command)?;
+    Ok(by_hand(id, command, &mut f).unwrap_or(s))
+}
+
+/// One look at one light that follows. Whether it is another now.
+fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
+    let Some(follow) = followed(id) else { return false };
+    let mut f = follow.lock().unwrap_or_else(|e| e.into_inner());
+    // The music puts it back as it was before, which may be hours ago.
+    if music_now().is_some_and(|m| m.has(id)) {
+        f.lost();
+        return false;
+    }
+    let Ok(s) = tell(id, &Command::Read) else {
+        f.lost();
+        return false;
+    };
+    let paused = d.paused.contains_key(id);
+    let (what, over) = f.next(&s, now, day, d, paused);
+    if over && paused {
+        let _ = daylight_change(|d| {
+            d.paused.remove(id);
+        });
+    }
+    let (tone, wake) = match what {
+        Do::Nothing => return over && paused,
+        Do::Pause => {
+            let until = d.until(now, day);
+            let _ = daylight_change(|d| {
+                d.paused.insert(id.into(), until);
+            });
+            return true;
+        }
+        Do::Set(t) => (t, false),
+        Do::Wake(t) => (t, true),
+    };
+    // Far from where it is, it goes there over some seconds.
+    for i in 1..12 {
+        let Some(t) = tone.from(&s, i as f64 / 12.0).filter(|_| !wake) else { break };
+        if tell(id, &Command::Daylight { tone: t, wake }).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let Ok(s) = tell(id, &Command::Daylight { tone, wake }) else {
+        f.lost();
+        return false;
+    };
+    f.told(tone);
+    let _list = LIST.lock();
+    let _ = Lights::update(&Lights::default_path(), |l| {
+        l.note_state(id, &s);
+        Ok(())
+    });
+    true
+}
+
+/// One pass over the lights that follow the sun, each on its own, so one
+/// out of reach does not keep the others waiting.
+fn follow_all(app: &AppHandle) {
+    let Some((mut d, day, now)) = daylight_on() else { return };
+    let ended = d.paused.values().any(|t| *t <= now);
+    if ended {
+        d = match daylight_change(|d| d.paused.retain(|_, t| *t > now)) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+    }
+    let known = match (Lights::load(&Lights::default_path()), Keys::load(&Keys::default_path())) {
+        (Ok(l), Ok(k)) => d.lights.iter().filter(|id| l.find(id).is_some() && k.get(id).is_some()).cloned().collect::<Vec<_>>(),
+        _ => return,
+    };
+    let changed = std::thread::scope(|s| {
+        let each: Vec<_> = known.iter().map(|id| s.spawn(|| follow_one(id, &d, &day, now))).collect();
+        each.into_iter().map(|t| t.join().unwrap_or(false)).fold(ended, |a, b| a | b)
+    });
+    if changed {
+        let _ = app.emit("lights-daylight", ());
+    }
+}
+
+/// What was chosen and how the day looks with it.
+#[derive(Serialize)]
+pub struct DaylightView {
+    /// Whether this device can: it has to stay open for it.
+    can: bool,
+    set: Daylight,
+    now: Option<Tone>,
+    /// Today's, in minutes since local midnight.
+    sunrise: Option<i64>,
+    sunset: Option<i64>,
+    /// Today from midnight to midnight, a tone each quarter of an hour.
+    curve: Vec<Tone>,
+}
+
+fn daylight_view(set: Daylight) -> DaylightView {
+    let now = unix_now();
+    let offset = kagaz_core::localtime::utc_offset_secs();
+    let midnight = (now + offset).div_euclid(86400) * 86400 - offset;
+    let at = |t: i64| Some((day_at(t, set.bedtime)?, t));
+    let tone = |t: i64| at(t).map(|(d, t)| d.tone(t, set.most, set.least));
+    let noon = at(midnight + 12 * 3600).map(|(d, _)| d);
+    let minutes = |t: i64| (t - midnight) / 60;
+    DaylightView {
+        can: cfg!(not(mobile)),
+        now: tone(now),
+        sunrise: noon.map(|d| minutes(d.sunrise)),
+        sunset: noon.map(|d| minutes(d.sunset)),
+        curve: (0..96).filter_map(|q| tone(midnight + q * 900)).collect(),
+        set,
+    }
+}
+
+#[tauri::command]
+pub fn lights_daylight() -> Result<DaylightView, String> {
+    Ok(daylight_view(Daylight::load(&Daylight::default_path()).map_err(|e| e.to_string())?))
+}
+
+/// How the day would look with it; nothing is kept.
+#[tauri::command]
+pub fn lights_daylight_look(daylight: Daylight) -> DaylightView {
+    daylight_view(daylight.tidy())
+}
+
+#[tauri::command]
+pub async fn lights_daylight_set(app: AppHandle, daylight: Daylight) -> Result<DaylightView, String> {
+    blocking(move || {
+        if daylight.on && location().is_none() {
+            return Err("set where you are first, so Kagaz knows your sunrise and sunset".into());
+        }
+        // Who is paused is not the page's to say.
+        let d = daylight_change(|d| *d = Daylight { paused: std::mem::take(&mut d.paused), ..daylight })?;
+        std::thread::spawn(move || follow_all(&app));
+        Ok(daylight_view(d))
+    })
+    .await
+}
+
+/// Ends a light's pause: it goes on with the sun now.
+#[tauri::command]
+pub async fn light_daylight_resume(app: AppHandle, id: String) -> Result<DaylightView, String> {
+    blocking(move || {
+        let d = daylight_change(|d| {
+            d.paused.remove(&id);
+        })?;
+        std::thread::spawn(move || follow_all(&app));
+        Ok(daylight_view(d))
+    })
+    .await
 }
 
 #[cfg(test)]

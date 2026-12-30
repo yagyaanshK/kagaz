@@ -175,6 +175,35 @@ window). It runs **only while Kagaz is open and on the lights' Wi-Fi** — there
 is no always-on server. A light out of reach when a schedule fires is passed
 over. Away-from-home firing needs the cloud and is not done yet.
 
+## Daylight
+
+Lights that follow the sun (`lights/daylight.rs`), set up from the Lights page:
+which lights, bedtime, and how bright at noon and at night. Off until turned on.
+
+- **The curve.** At sunrise the dimmest amber; over the first twenty minutes the
+  warmest white; then cooler and brighter with the sun's height to the coolest
+  white at noon, and warmer again to sunset, when it is still 60% of the way up,
+  bright enough to live by. From there warmer and dimmer until bedtime, and
+  the faint amber until sunrise. The sun's height is taken against that
+  day's own noon, so a winter noon is bright too. No minute differs from the
+  one before by more than 5% (tested over a year at five latitudes). Whites
+  below the bulb's warmest are shown with its colours; a bulb without colours
+  stays at its warmest white.
+- **On and off.** A light that is off stays off. At sunrise, if so chosen (it is
+  to begin with), the chosen lights that are off come on at their dimmest,
+  once each morning.
+- **A change by someone** is kept until the next sunrise or for an hour, as
+  chosen, or until the light is switched off and on. Changes made in Kagaz, by
+  a schedule with a shade of its own, or in another app count (the last once seen
+  at two looks in a row, as lights at times repeat an old answer). A light's
+  Schedules show the pause, with Resume.
+- **When.** The same timer as schedules, each minute, so the same limits: only
+  while Kagaz is open, the computer awake and on the lights' Wi-Fi. A computer
+  asleep at sunrise lights nothing; opened within ten minutes it still does.
+- **Music** has a light first; daylight takes it up again when that ends.
+
+What was chosen is in `<config>/light-daylight.toml`.
+
 ## Music
 
 Lights that move with the sound (`lights/music.rs`), on Linux so far. Off
@@ -238,6 +267,7 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   published library makes.
 - Everything else against stand-ins: a pretend light for each version, a
   pretend Tuya, and the page on the Ubuntu, Windows and Android layouts.
+- Daylight against pretend lights only so far, not on real bulbs.
 - Schedule maths (sun times, the day mask, the fire window) is tested; a
   schedule firing on a real light is not tried yet.
 - A real Wipro bulb was probed over Bluetooth: it connects, and it exposes the

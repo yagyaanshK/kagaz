@@ -60,7 +60,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, StoreError> {
+pub(super) fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, StoreError> {
     match std::fs::read_to_string(path) {
         Ok(t) => toml::from_str(&t).map_err(|e| StoreError::Format { path: path.into(), reason: e.message().to_string() }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
@@ -69,7 +69,7 @@ fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, StoreErr
 }
 
 /// Written beside and moved into place, readable by this user only.
-fn write<T: Serialize>(path: &Path, what: &T) -> Result<(), StoreError> {
+pub(super) fn write<T: Serialize>(path: &Path, what: &T) -> Result<(), StoreError> {
     let io = |source| StoreError::Io { path: path.into(), source };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io)?;

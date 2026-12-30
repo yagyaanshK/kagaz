@@ -100,6 +100,7 @@ const KagazLights = (() => {
         line.next = null;
         const now = await invoke("light_send", { id: l.id, command: c });
         away.delete(l.id);
+        if (c.kind !== "read" && follows(l)) askDaylight(); // its pause begins or ends
         // Under a held slider what the finger shows stays.
         if (!line.next && !held) l.last_state = now;
       }
@@ -276,6 +277,7 @@ const KagazLights = (() => {
 
     const n = drawConnect();
     drawMusic();
+    drawDaylight();
     $("lights-empty").classList.toggle("hidden", !!(lights.length || n || scanning));
     // Once there are lights, a quiet way to add more stays, so another
     // account or a sign-in from a different network is always one tap away.
@@ -382,7 +384,7 @@ const KagazLights = (() => {
       row("tag", "Name", l.name, () => rename(l));
       row("home", "Room", l.room || "None yet", () => chooseRoom(l));
       const mine = schedulesFor(l);
-      row("clock", "Schedules", mine.length ? mine.length === 1 ? "1 set" : `${mine.length} set` : "At a time, sunrise or sunset", () => openSchedules(l));
+      row("clock", "Schedules", [pausedUntil(l) ? `Daylight ${pauseText(pausedUntil(l)).replace("Paused", "paused")}` : follows(l) ? "Daylight" : "", mine.length ? `${mine.length} set` : ""].filter(Boolean).join(" \u00b7 ") || "At a time, sunrise or sunset", () => openSchedules(l));
       row("bin", "Remove from Kagaz", "", () => forget(l), true);
       dlg.appendChild(list);
       const actions = el("div", "actions");
@@ -676,6 +678,182 @@ const KagazLights = (() => {
     });
   }
 
+  // ---------- daylight ----------
+
+  // Lights that follow the sun: what was chosen, and today's curve.
+  let daylight = null;
+  const follows = (l) => !!daylight && daylight.can && daylight.set.on && daylight.set.lights.includes(l.id);
+  const pausedUntil = (l) => (follows(l) && daylight.set.paused[l.id]) || 0;
+  const dayable = () => lights.filter((l) => connected.has(l.id)).sort(byName);
+  const minuteText = (t) => clockText(((Math.round(t) % 1440) + 1440) % 1440);
+  const toneName = (t) => (t.amber ? "Amber" : whiteName(t.cool));
+  function pauseText(until) {
+    const d = new Date(until * 1000);
+    return `Paused until ${minuteText(d.getHours() * 60 + d.getMinutes())}`;
+  }
+  function daylightWords() {
+    const on = lights.filter(follows);
+    if (!on.length) return "Lights that follow the sun, from sunrise to bedtime";
+    const n = on.filter(pausedUntil).length;
+    const t = daylight.now;
+    return `${on.length} light${on.length === 1 ? " follows" : "s follow"} the sun${t ? ` \u00b7 now ${toneName(t).toLowerCase()}, ${t.brightness}%` : ""}${n ? ` \u00b7 ${n} paused` : ""}`;
+  }
+  function drawDaylight() {
+    const box = $("lights-daylight");
+    const show = !!daylight && daylight.can && dayable().length > 0;
+    box.classList.toggle("hidden", !show);
+    if (!show) return;
+    const on = lights.some(follows);
+    box.classList.toggle("on", on);
+    box.querySelector("p").textContent = daylightWords();
+    box.querySelector("button").textContent = on ? "Change" : "Set up";
+  }
+  async function askDaylight() {
+    try { daylight = await invoke("lights_daylight"); } catch (_) { return; }
+    drawDaylight();
+  }
+
+  // The curve as an area as high as it is bright, in the colours of the day.
+  function dayPicture(curve) {
+    const ns = "http://www.w3.org/2000/svg";
+    const make = (tag, at) => { const n = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(at)) n.setAttribute(k, String(v)); return n; };
+    const svg = make("svg", { viewBox: "0 0 96 100", preserveAspectRatio: "none" });
+    curve.forEach((t, i) => svg.appendChild(make("rect", { x: i, y: 100 - Math.max(6, t.brightness * 0.94), width: 1.2, height: 100, fill: t.amber ? colour(t.amber) : white(t.cool) })));
+    return svg;
+  }
+
+  function daylightSheet() {
+    KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "light-sheet", "light-day-sheet");
+      const was = daylight.set;
+      const pick = { ...was, on: true, lights: was.lights.length ? was.lights.slice() : dayable().map((l) => l.id) };
+      const chosen = new Set(pick.lights);
+      const body = el("div", "light-controls");
+      const block = (name, ...parts) => {
+        const d = el("div", "light-block");
+        d.append(el("span", "light-label", name), ...parts);
+        body.appendChild(d);
+        return d;
+      };
+      const row = (name, control, cls) => {
+        const r = el("label", "light-music-row" + (cls ? " " + cls : ""));
+        r.append(el("span", "light-words", name), control);
+        return r;
+      };
+
+      const picture = el("div", "light-curve");
+      picture.setAttribute("role", "img");
+      const times = el("p", "small muted light-curve-times");
+      block("Your day", picture, times);
+      function paintDay(v) {
+        picture.hidden = times.hidden = !v.curve.length;
+        if (!v.curve.length) return;
+        const now = new Date(), mark = el("span", "light-curve-now");
+        mark.style.left = `${((now.getHours() * 60 + now.getMinutes()) / 14.4).toFixed(2)}%`;
+        picture.replaceChildren(dayPicture(v.curve), mark);
+        const words = [`Sunrise ${minuteText(v.sunrise)}`, `Sunset ${minuteText(v.sunset)}`, `Bedtime ${minuteText(pick.bedtime)}`];
+        picture.setAttribute("aria-label", words.join(", "));
+        times.replaceChildren(...words.map((w) => el("span", "", w)));
+      }
+      let asked = 0;
+      async function look() {
+        const mine = ++asked;
+        try { const v = await invoke("lights_daylight_look", { daylight: pick }); if (mine === asked) paintDay(v); } catch (_) {}
+      }
+
+      const where = el("div", "light-music-lights");
+      const groups = [...rooms.map((r) => [r, dayable().filter((l) => l.room === r)]), ["", dayable().filter((l) => !l.room || !rooms.includes(l.room))]].filter(([, x]) => x.length);
+      const boxes = [];
+      for (const [room, inside] of groups) {
+        const each = inside.map((l) => toggle(chosen.has(l.id), l.name, (v) => { if (v) chosen.add(l.id); else chosen.delete(l.id); dress(); }));
+        // A room of several has one switch for all of them.
+        if (groups.length > 1 && inside.length > 1) {
+          const all = toggle(false, `All in ${roomTitle(room)}`, (v) => { inside.forEach((l) => (v ? chosen.add(l.id) : chosen.delete(l.id))); dress(); });
+          boxes.push(() => { const n = inside.filter((l) => chosen.has(l.id)).length; all.checked = n > 0; });
+          where.appendChild(row(roomTitle(room), all, "light-day-room"));
+        }
+        inside.forEach((l, i) => {
+          boxes.push(() => { each[i].checked = chosen.has(l.id); });
+          where.appendChild(row(groups.length > 1 && inside.length === 1 && room ? `${l.name} \u00b7 ${room}` : l.name, each[i], groups.length > 1 && inside.length > 1 ? "light-day-inside" : ""));
+        });
+      }
+      block("Lights", where);
+
+      const bed = el("input", "light-time");
+      bed.type = "time";
+      bed.value = `${String(Math.floor(pick.bedtime / 60)).padStart(2, "0")}:${String(pick.bedtime % 60).padStart(2, "0")}`;
+      bed.addEventListener("change", () => { const [h, m] = bed.value.split(":").map(Number); if (Number.isFinite(h)) { pick.bedtime = h * 60 + m; look(); } });
+      block("Evening", row("Dimmest from bedtime", bed), el("p", "small muted light-music-note", "Warm and bright enough at sunset, then slowly warmer and dimmer until bedtime, and a faint amber until sunrise."));
+
+      block("Sunrise", row("Switch lights on at sunrise", toggle(pick.wake, "Switch lights on at sunrise", (v) => { pick.wake = v; dress(); })), (() => { const p = el("p", "small muted light-music-note"); boxes.push(() => { p.textContent = pick.wake ? "Every light chosen above comes on, very dim, and brightens slowly like a wake-up light." : "Only lights that are on already follow the sun."; }); return p; })());
+
+      const hold = el("div", "light-tabs");
+      hold.setAttribute("role", "group");
+      hold.setAttribute("aria-label", "When you change a light yourself");
+      for (const [id, name] of [["sunrise", "Until sunrise"], ["hour", "For an hour"]]) {
+        const b = el("button", "light-tab", name);
+        b.type = "button";
+        b.addEventListener("click", () => { pick.hold = id; dress(); });
+        boxes.push(() => b.setAttribute("aria-pressed", String(pick.hold === id)));
+        hold.appendChild(b);
+      }
+      const holdNote = el("p", "small muted light-music-note");
+      boxes.push(() => { holdNote.textContent = `A light you change keeps that ${pick.hold === "hour" ? "for an hour" : "until the next sunrise"}, or until it is switched off and on again.`; });
+      block("When you change a light yourself, it stays so", hold, holdNote);
+
+      const most = slider("light-bright", "Brightness at noon", 20, 100, (v) => { pick.most = v; look(); });
+      const least = slider("light-bright", "Brightness at night", 1, 15, (v) => { pick.least = v; look(); });
+      setSlider(most, pick.most); setSlider(least, pick.least);
+      most.style.setProperty("--glow", white(100)); least.style.setProperty("--glow", colour({ hue: 28, strength: 90 }));
+      block("Brightness at noon", most);
+      block("Brightness at night", least);
+
+      const note = el("p", "small");
+      note.setAttribute("role", "status");
+      const actions = el("div", "actions");
+      const close = el("button", "", "Cancel");
+      close.type = "button";
+      close.addEventListener("click", () => finish(null));
+      const save = el("button", "accent", was.on ? "Save" : "Turn on");
+      save.type = "button";
+      const keep = async (d, b) => {
+        b.disabled = true;
+        note.textContent = "";
+        note.classList.remove("cap-warn");
+        try {
+          if (d.on && !place && !(await askPlace())) { b.disabled = false; return; }
+          daylight = await invoke("lights_daylight_set", { daylight: d });
+          finish(null);
+          render();
+        } catch (e) {
+          b.disabled = false;
+          note.textContent = String(e);
+          note.classList.add("cap-warn");
+        }
+      };
+      save.addEventListener("click", () => keep({ ...pick, lights: [...chosen] }, save));
+      if (was.on) {
+        const off = el("button", "danger-text", "Turn off");
+        off.type = "button";
+        off.style.marginRight = "auto";
+        off.addEventListener("click", () => keep({ ...was, on: false }, off));
+        actions.append(off);
+      }
+      actions.append(close, save);
+      const foot = el("div", "light-music-foot");
+      foot.append(note, actions);
+      dlg.append(el("h3", "ask-title", "Daylight"), el("p", "small muted light-music-intro", "Lights that follow the sun: soft at sunrise, cool and bright at noon, warm by evening. It runs while Kagaz is open on this computer, awake and on your lights\u2019 Wi-Fi."), body, foot);
+      function dress() {
+        boxes.forEach((b) => b());
+        save.disabled = !chosen.size;
+      }
+      dress();
+      paintDay(daylight);
+      look();
+      dlg.addEventListener("close", () => { held = false; if (redraw) render(); });
+    });
+  }
+
   // ---------- schedules ----------
 
   const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -730,7 +908,23 @@ const KagazLights = (() => {
       function paint() {
         const mine = schedulesFor(l);
         body.replaceChildren();
-        if (!mine.length) body.append(el("p", "muted light-sched-empty", "No schedules yet. Add one to turn this light on or off, or change its shade, at a time of day or at sunrise and sunset."));
+        if (follows(l)) {
+          const r = el("div", "light-sched"), left = el("button", "light-sched-main"), words = el("span", "light-sched-words");
+          left.type = "button";
+          const until = pausedUntil(l);
+          words.append(el("span", "light-sched-when", "Daylight"), el("span", "light-sched-what", until ? pauseText(until) : "Follows the sun"));
+          left.append(icon("sunrise"), words);
+          left.addEventListener("click", () => { finish(null); daylightSheet(); });
+          r.append(left);
+          if (until) {
+            const go = el("button", "", "Resume");
+            go.type = "button";
+            go.addEventListener("click", async () => { go.disabled = true; try { daylight = await invoke("light_daylight_resume", { id: l.id }); drawDaylight(); } catch (e) { note.textContent = String(e); } paint(); });
+            r.append(go);
+          }
+          body.appendChild(r);
+        }
+        if (!mine.length && !follows(l)) body.append(el("p", "muted light-sched-empty", "No schedules yet. Add one to turn this light on or off, or change its shade, at a time of day or at sunrise and sunset."));
         for (const s of mine) {
           const r = el("div", "light-sched" + (s.on ? "" : " off"));
           const left = el("button", "light-sched-main");
@@ -1283,7 +1477,7 @@ const KagazLights = (() => {
     } catch (e) {
       $("lights-note").dataset.trouble = String(e);
     }
-    await loadSchedules();
+    await Promise.all([loadSchedules(), askDaylight()]);
     render();
     askMusic();
     refresh();
@@ -1294,6 +1488,21 @@ const KagazLights = (() => {
   try {
     window.__TAURI__.event.listen("lights-schedule-ran", () => { if (visible()) refresh(); });
   } catch (_) {}
+
+  // The lights that follow the sun moved: they are shown as they are now.
+  try {
+    window.__TAURI__.event.listen("lights-daylight", async () => {
+      if (!visible() || held) return;
+      try {
+        const v = await invoke("lights_saved");
+        for (const l of lights) if (follows(l) && v.lights.some((n) => n.id === l.id && n.last_state)) l.last_state = null; // as saved
+        take(v);
+      } catch (_) { return; }
+      await askDaylight();
+      render();
+    });
+  } catch (_) {}
+  $("lights-daylight").querySelector("button").addEventListener("click", daylightSheet);
 
   $("lights-rescan").addEventListener("click", rescan);
   $("lights-music").querySelector(".light-music-open").addEventListener("click", musicSheet);

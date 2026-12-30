@@ -51,7 +51,7 @@ with the person's voice and the chosen apps.
 **1.12.0** was a first Music for Lights, withdrawn: its colours were too strong
 and fast. **1.12.1** adds **Music** to Lights on Linux, lights that move
 with the sound in three moods, one for each room, each within bounds
-([lights.md](lights.md)). It also tries a light's connection a second time, as
+([lights.md](lights.md)), and **Daylight**, lights that follow the sun. It also tries a light's connection a second time, as
 many lights drop the first one.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
