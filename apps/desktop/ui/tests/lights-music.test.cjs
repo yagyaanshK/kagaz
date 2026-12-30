@@ -39,7 +39,7 @@ test('with several rooms each is off until chosen, and only those on are sent', 
   assert.deepEqual([picks.Hall.mood, picks.Den.mood], ['off', 'off']);
   assert.equal(m.musicOrder(groups, picks, { style: 'pitch', shift: 0 }).length, 0);
   picks.Den.mood = 'party';
-  assert.deepEqual(plain(m.musicOrder(groups, picks, { style: 'bands', shift: 0 })), [{ room: 'Den', ids: ['c'], look: { style: 'bands', mood: 'party', colours: 'mood', own: [0, 35, 220], shift: 0 } }]);
+  assert.deepEqual(plain(m.musicOrder(groups, picks, { style: 'bands', shift: 0 })), [{ room: 'Den', ids: ['c'], look: { style: 'bands', mood: 'party', colours: 'mood', own: [0, 35, 220], shift: 0, bright: 0 } }]);
 });
 
 test('opened while it goes on, it shows what each room does now', () => {
@@ -76,9 +76,11 @@ test('a light that left the music is not in it', () => {
 });
 
 test('each room has colours of its own, kept and shown as they are', () => {
-  const kept = '{"shift":-240.4,"rooms":{"Hall":{"mood":"party","colours":"own","own":[10,20,300]},"Den":{"mood":"party","colours":"plaid","own":[1,2]}}}';
+  const kept = '{"shift":-240.4,"rooms":{"Hall":{"mood":"party","colours":"own","own":[10,20,300],"bright":140},"Den":{"mood":"party","colours":"plaid","own":[1,2]}}}';
   const m = music(kept, ['Hall', 'Den'], homes), k = m.musicKept();
   assert.equal(k.shift, -100);
+  assert.deepEqual([k.rooms.Hall.bright, k.rooms.Den.bright], [100, 0]);
+  assert.equal(m.musicOrder(m.musicRooms(), m.musicPicks(k, m.musicRooms(), null), { style: 'pitch', shift: 0 })[0].look.bright, 100);
   assert.deepEqual(plain([k.rooms.Hall.colours, k.rooms.Hall.own, k.rooms.Den.colours, k.rooms.Den.own]), ['own', [10, 20, 300], 'mood', [0, 35, 220]]);
   const groups = m.musicRooms(), look = (picks) => plain(m.musicOrder(groups, picks, { style: 'pitch', shift: 30 }).map((r) => [r.room, r.look.colours, r.look.own, r.look.shift]));
   assert.deepEqual(look(m.musicPicks(k, groups, null)), [['Hall', 'own', [10, 20, 300], 30], ['Den', 'mood', [0, 35, 220], 30]]);

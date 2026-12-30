@@ -405,9 +405,9 @@ pub fn lights_music() -> Playing {
     Playing { can: music::available(), now, returning }
 }
 
-/// The hues a look shows, from the lowest sounds to the highest.
+/// The hues and the brightness a look shows.
 #[tauri::command]
-pub fn lights_music_scale(look: Look) -> Vec<u16> {
+pub fn lights_music_scale(look: Look) -> music::Scale {
     look.scale()
 }
 

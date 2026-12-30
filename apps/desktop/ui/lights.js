@@ -455,7 +455,7 @@ const KagazLights = (() => {
   const musicShift = (v) => (Number.isFinite(v) ? Math.max(-100, Math.min(100, Math.round(v))) : 0);
   function musicColours(r) {
     const own = Array.isArray(r.own) && r.own.length === 3 && r.own.every((h) => Number.isInteger(h) && h >= 0 && h < 360) ? r.own.slice() : [0, 35, 220];
-    return { colours: PALETTES.some(([id]) => id === r.colours) ? r.colours : "mood", own };
+    return { colours: PALETTES.some(([id]) => id === r.colours) ? r.colours : "mood", own, bright: musicShift(r.bright) };
   }
   // The colours to choose from, whatever the mood; the hues only draw the choice.
   const PALETTES = [
@@ -490,7 +490,7 @@ const KagazLights = (() => {
     const picks = {};
     for (const [room, inside] of groups) {
       const k = kept.rooms[room] || { mood: groups.length === 1 ? "relaxed" : "off", out: [], ...musicColours({}) };
-      picks[room] = { mood: k.mood === "off" && groups.length === 1 ? "relaxed" : k.mood, out: new Set(k.out.filter((id) => inside.some((l) => l.id === id))), colours: k.colours, own: k.own.slice() };
+      picks[room] = { mood: k.mood === "off" && groups.length === 1 ? "relaxed" : k.mood, out: new Set(k.out.filter((id) => inside.some((l) => l.id === id))), colours: k.colours, own: k.own.slice(), bright: k.bright };
       if (!now) continue;
       const on = now.rooms.find((r) => r.room === room);
       picks[room].mood = on ? on.mood : groups.length === 1 ? picks[room].mood : "off";
@@ -501,7 +501,7 @@ const KagazLights = (() => {
     return picks;
   }
   // The rooms as the app side takes them.
-  const musicLook = (p, pick) => ({ style: pick.style, mood: p.mood, colours: p.colours, own: p.own, shift: pick.shift });
+  const musicLook = (p, pick) => ({ style: pick.style, mood: p.mood, colours: p.colours, own: p.own, shift: pick.shift, bright: p.bright });
   const musicOrder = (groups, picks, pick) => groups
     .map(([room, inside]) => ({ room, ids: picks[room].mood === "off" ? [] : inside.filter((l) => !picks[room].out.has(l.id)).map((l) => l.id), look: musicLook(picks[room], pick) }))
     .filter((r) => r.ids.length);
@@ -588,7 +588,7 @@ const KagazLights = (() => {
         return d;
       };
       // Rooms not listed now keep what was chosen for them.
-      const keep = () => keepMusic({ ...pick, rooms: { ...kept.rooms, ...Object.fromEntries(Object.entries(picks).map(([room, k]) => [room, { mood: k.mood, out: [...k.out], colours: k.colours, own: k.own }])) } });
+      const keep = () => keepMusic({ ...pick, rooms: { ...kept.rooms, ...Object.fromEntries(Object.entries(picks).map(([room, k]) => [room, { mood: k.mood, out: [...k.out], colours: k.colours, own: k.own, bright: k.bright }])) } });
       // While it goes on, a change shows at once; the other rooms go on.
       const changed = () => { keep(); dress(); if (music.now) apply(); };
       const tabs = (label, options, on, key) => {
@@ -652,14 +652,23 @@ const KagazLights = (() => {
           const mine = ++asked;
           try {
             const l = await invoke("lights_music_scale", { look });
-            if (mine === asked) strip.style.background = pick.style === "bands" ? blocksOf(l) : hues(l);
+            if (mine !== asked) return;
+            strip.style.background = pick.style === "bands" ? blocksOf(l.hues) : hues(l.hues);
+            brightNote.textContent = `Between ${l.bright[0]}% and ${l.bright[1]}%, with the loudness.`;
           } catch (_) { scaled = ""; }
         }
         const colours = el("div", "light-block light-music-colours");
         colours.append(el("span", "light-label", "Colours"), palettes, own, strip, ends);
-        block(several ? title : "Mood", mood, moodNote, colours, which);
+        // How bright, around the mood's own.
+        const bright = slider("light-shift", several ? `Brightness in ${title}` : "Brightness", -100, 100, (v) => { p.bright = Math.abs(v) < 6 ? 0 : v; changed(); });
+        const brightNote = el("p", "small muted light-music-note"), brightEnds = el("p", "small muted light-curve-times");
+        brightEnds.append(el("span", "", "Dimmer"), el("span", "", "Brighter"));
+        const brightness = el("div", "light-block");
+        brightness.append(el("span", "light-label", "Brightness"), bright, brightEnds, brightNote);
+        block(several ? title : "Mood", mood, moodNote, brightness, colours, which);
         return () => {
-          colours.hidden = p.mood === "off";
+          colours.hidden = brightness.hidden = p.mood === "off";
+          setSlider(bright, p.bright);
           own.hidden = p.colours !== "own";
           for (const b of palettes.children) {
             b.setAttribute("aria-pressed", String(b._id === p.colours));

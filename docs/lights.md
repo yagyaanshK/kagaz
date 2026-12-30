@@ -229,6 +229,9 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   way round the colour wheel. By pitch, Shift leans them to those of the low or
   the high sounds. A strip shows which sounds get which. Chosen colours are at
   least 80% strong, as a red at Relaxed's 60% would be pink.
+- **Brightness.** Each room can be dimmer or brighter than its mood: brighter
+  lifts both ends, to full and about 75 to 80% at the most; dimmer keeps their
+  proportions, down to a quarter. How fast it changes stays the mood's.
 - **Rooms.** Each room has its own mood, or Off, in which its lights are not
   touched; within a room single lights can be left out. Rooms can be switched
   on, off or to another mood while the others go on without a break. With
@@ -241,7 +244,7 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   |---|---|---|---|
   | Its own colours | candle to gold | teal, violet, pink | green, blue, hot pink |
   | Strength of colour | 60% | 80% | 100% |
-  | Brightness | 35 to 60% | 30 to 80% | 15 to 100% |
+  | Its own brightness | 35 to 60% | 30 to 80% | 15 to 100% |
   | Hue turns at most, a second | 6 degrees | 60 | 200 |
   | Brightness changes at most, a second | 6% | 30% | 160% |
 
