@@ -1,0 +1,106 @@
+//! Folding an account's current lights into Kagaz's own stores.
+//!
+//! After an account sign-in ([`wipro::Session`](super::wipro::Session)) hands
+//! back the lights it holds, `absorb` writes their keys and brings the saved
+//! list up to date: new lights are added, and every light's key and Bluetooth
+//! uuid are refreshed (a re-paired bulb's key changes). A light the user has
+//! already named or placed in a room keeps that name and room — the account
+//! does not overwrite the user's own labels.
+//!
+//! This is the shared heart of both the one-off command-line sign-in and the
+//! app's background sync, so the two always reconcile the same way.
+
+use super::connect::Haul;
+use super::store::{Keys, Lights, StoreError};
+
+/// What a sync changed, by light name — for a short "added 2, updated 5" note.
+#[derive(Default, Debug, Clone, serde::Serialize)]
+pub struct Report {
+    pub added: Vec<String>,
+    pub updated: Vec<String>,
+}
+
+impl Report {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty()
+    }
+}
+
+/// Writes the account's light keys and folds its lights into the saved list.
+/// New lights land in `default_room`; existing ones keep their name and room.
+pub fn absorb(haul: &Haul, default_room: &str) -> Result<Report, StoreError> {
+    let keys_path = Keys::default_path();
+    let mut keys = Keys::load(&keys_path)?;
+    for k in &haul.lights {
+        keys.set(&k.id, &k.key);
+    }
+    keys.save(&keys_path)?;
+
+    let mut report = Report::default();
+    Lights::update(&Lights::default_path(), |list| {
+        report = merge(list, haul, default_room);
+        Ok(())
+    })?;
+    Ok(report)
+}
+
+/// The list side of a sync, apart from disk so it can be tested on its own.
+fn merge(list: &mut Lights, haul: &Haul, default_room: &str) -> Report {
+    let mut report = Report::default();
+    for k in &haul.lights {
+        if list.find(&k.id).is_none() {
+            list.add(&k.id, &k.name, default_room);
+            report.added.push(k.name.clone());
+        } else {
+            report.updated.push(k.name.clone());
+        }
+        list.set_uuid(&k.id, &k.uuid);
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lights::connect::Known;
+
+    fn known(id: &str, name: &str, uuid: &str) -> Known {
+        Known {
+            id: id.into(),
+            name: name.into(),
+            room: String::new(),
+            key: "0123456789abcdef".into(),
+            uuid: uuid.into(),
+        }
+    }
+
+    #[test]
+    fn new_lights_are_added_and_existing_ones_keep_their_name_and_room() {
+        let mut list = Lights::default();
+        // A light the user already has, renamed and placed in a room.
+        list.add("aaaaaaaaaaaaaaaa", "Reading lamp", "Study");
+        // The account reports that same light (under a different name) plus a new one.
+        let haul = Haul {
+            lights: vec![
+                known("aaaaaaaaaaaaaaaa", "Wipro Bulb 1", "1111111111111111"),
+                known("bbbbbbbbbbbbbbbb", "Wipro Bulb 2", "2222222222222222"),
+            ],
+            others: 0,
+        };
+
+        let report = merge(&mut list, &haul, "Lights");
+
+        assert_eq!(report.added, vec!["Wipro Bulb 2"]);
+        assert_eq!(report.updated, vec!["Wipro Bulb 1"]);
+        // The existing light kept the user's name and room; uuid was refreshed.
+        let kept = list.find("aaaaaaaaaaaaaaaa").unwrap();
+        assert_eq!(kept.name, "Reading lamp");
+        assert_eq!(kept.room, "Study");
+        assert_eq!(kept.uuid, "1111111111111111");
+        // The new light arrived in the default room.
+        let fresh = list.find("bbbbbbbbbbbbbbbb").unwrap();
+        assert_eq!(fresh.name, "Wipro Bulb 2");
+        assert_eq!(fresh.room, "Lights");
+        assert_eq!(fresh.uuid, "2222222222222222");
+    }
+}

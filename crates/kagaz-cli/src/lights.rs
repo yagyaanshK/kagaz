@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use kagaz_core::lights::store::Keys;
+use kagaz_core::lights::sync;
 use kagaz_core::lights::wipro::{self, AppIdentity, Session};
 use kagaz_core::lights::wipro_sidecar::SidecarSigner;
 use kagaz_core::lights::{self, Colour, Command, Lights, Mode, State, Talk};
@@ -96,9 +97,13 @@ pub fn light(name: &str, to: &[String], bluetooth: bool) -> Result<()> {
     Ok(())
 }
 
-/// Signs in to a Wipro / Smart Life account and keeps its lights' keys, so
-/// that from then on Kagaz drives them on the home network. The account is
-/// not kept; the password is read without echoing and never stored.
+/// Signs in to a Wipro / Smart Life account and syncs its lights' keys, so
+/// that from then on Kagaz drives them on the home network. Re-running it
+/// picks up lights added to the account since: new ones are added, and every
+/// light's key is refreshed (a re-paired bulb's key changes), while lights the
+/// user has already named or placed in a room keep those. The password is read
+/// without echoing and is not stored by the command line (the app remembers it
+/// in the system vault so its sync can run on its own).
 pub fn login(email: &str, country: &str, room: &str) -> Result<()> {
     let password = read_password(&format!("Password for {email}: "))?;
     if password.is_empty() {
@@ -117,23 +122,15 @@ pub fn login(email: &str, country: &str, room: &str) -> Result<()> {
         return Ok(());
     }
 
-    let mut keys = Keys::load(&Keys::default_path())?;
-    for k in &haul.lights {
-        keys.set(&k.id, &k.key);
-    }
-    keys.save(&Keys::default_path())?;
-    let list = Lights::update(&Lights::default_path(), |list| {
-        for k in &haul.lights {
-            list.add(&k.id, &k.name, room);
-            list.set_uuid(&k.id, &k.uuid);
+    let report = sync::absorb(&haul, room)?;
+    if !report.added.is_empty() {
+        println!("Added {} light(s):", report.added.len());
+        for name in &report.added {
+            println!("  {name}");
         }
-        Ok(())
-    })?;
-
-    println!("Added {} light(s):", haul.lights.len());
-    for k in &haul.lights {
-        let where_ = list.find(&k.id).map(|l| l.room.clone()).unwrap_or_default();
-        println!("  {}{}", k.name, if where_.is_empty() { String::new() } else { format!(" ({where_})") });
+    }
+    if !report.updated.is_empty() {
+        println!("Up to date: {} light(s) already connected.", report.updated.len());
     }
     println!("Run `kagaz lights` to find them on the network.");
     Ok(())

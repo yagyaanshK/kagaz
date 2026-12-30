@@ -22,6 +22,9 @@ pub mod music;
 /// Lights that follow the sun.
 pub mod daylight;
 pub mod store;
+/// Folding an account's current lights into the saved stores (the shared
+/// reconcile behind the one-off sign-in and the app's background sync).
+pub mod sync;
 pub mod schedule;
 pub mod wire;
 /// The same lights over Bluetooth, from this computer's own adapter. Not on
