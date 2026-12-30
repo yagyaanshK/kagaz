@@ -22,6 +22,8 @@ const KagazLights = (() => {
   let place = null; // the home's latitude and longitude, once set
   const away = new Map(); // id -> what is wrong ("away", "key", "other") and its words
   let scanning = false;
+  let account = null; // the remembered Wipro sign-in: { email, can_remember }
+  let accountTimer = null; // the periodic account sync, while the page is up
   let lastScan = 0;
   let held = false; // a slider is held: nothing is redrawn under it
   let redraw = false;
@@ -1294,22 +1296,10 @@ const KagazLights = (() => {
         page("Connect your lights", [
           steps("On your phone, open *Smart Life* or *Tuya Smart*: use the app and account that already list these lights.", "Go to *Me*, then *Settings*, then *Account and Security*.", "Type the *User Code* you see there:"),
           form([f.label], go),
-          press("light-other", "My lights are in Wipro or another brand app", brand),
+          press("light-other", "My lights are in the Wipro app", () => wiproSignIn()),
         ], [press("light-other", "Other ways", () => others()), cancel(), ok]);
         if (why) tellNote(why, true);
         setTimeout(() => f.input.focus(), 0);
-      }
-
-      function brand() {
-        invoke("lights_qr_stop");
-        page("Lights in Wipro or another brand app", [
-          el("p", "", "Wipro, Smart Life and Tuya Smart use separate accounts. Signing into another app with the same email does not bring your lights across."),
-          el("p", "", "Kagaz's QR sign-in supports Smart Life and Tuya Smart. A brand app may reject it with “Please use the designated app”. Repeating that scan does not connect its account."),
-          el("p", "", "To keep your existing setup, use a device key you already have, or a Tuya developer project that is already authorized for these lights, under Other ways."),
-          el("h4", "", "Test with one bulb"),
-          steps("Choose just one bulb. Reset it into pairing mode using its manufacturer's instructions.", "Add that bulb in *Tuya Smart* or *Smart Life*, on its supported Wi-Fi network.", "Once that app lists the bulb, return here and use that app's *User Code*."),
-          el("p", "small cap-warn", "Moving this bulb changes its Wipro binding. Its routines and voice-assistant links may need recreating. Leave the other bulbs as they are."),
-        ], [press("", "Back", () => first()), press("", "Other ways", () => others()), press("accent", "Bulb is in Tuya Smart or Smart Life", () => first())]);
       }
 
       function scan(picture) {
@@ -1317,7 +1307,7 @@ const KagazLights = (() => {
         img.src = picture;
         img.alt = "Code for the lights' app to scan";
         const help = el("details", "light-help");
-        help.append(el("summary", "", "\u201cPlease use the designated app\u201d?"), el("p", "small muted", "This sign-in needs the Smart Life or Tuya Smart account that already contains your lights. Wipro and other brand accounts are separate; the same email in another app does not transfer devices."), press("light-other", "See options for Wipro and other brand apps", brand));
+        help.append(el("summary", "", "\u201cPlease use the designated app\u201d?"), el("p", "small muted", "This code is for the Smart Life or Tuya Smart app. If your lights are in the Wipro app, sign in to Wipro directly instead."), press("light-other", "Sign in to your Wipro account", () => wiproSignIn()));
         const parts = [steps("In the same app, go to *Me* and tap the *scan* icon at the top.", "Point the phone at this code, then tap *Confirm*."), img, help];
         if (OS === "android" || OS === "ios") parts.splice(2, 0, el("p", "small muted", "This phone cannot scan its own screen: open Kagaz on a computer or another phone for this."));
         const mine = page("Scan this code", parts, [press("", "Back", () => { invoke("lights_qr_stop"); first(); }), press("", "New code", () => again())]);
@@ -1328,7 +1318,7 @@ const KagazLights = (() => {
           try {
             const got = await invoke("lights_qr_check");
             if (mine !== step) return;
-            if (got) { done(got, true); return; }
+            if (got) { done(got, "account"); return; }
           } catch (e) {
             if (mine === step) tellNote(String(e), true);
             return;
@@ -1348,12 +1338,16 @@ const KagazLights = (() => {
         }
       }
 
-      function done(got, account) {
+      // mode: "account" (QR sign-in, signed out after), "stay" (Wipro account,
+      // kept signed in and synced), or falsy (a single light's own key).
+      function done(got, mode) {
         take(got);
         found = found.filter((f) => !lights.some((l) => l.id === f.id));
         for (const l of lights) if (connected.has(l.id)) away.delete(l.id);
+        if (mode === "stay") invoke("lights_wipro_status").then((s) => { account = s; accountLater(); }).catch(() => {});
         const n = got.lights_now;
-        const lines = [el("p", "light-done", n ? "Keys saved for local control. Kagaz will now try these lights on your Wi-Fi. " + (account ? "Kagaz has signed out of your account and keeps only the lights' keys, on this device." : "Their keys are kept on this device only.") : "That account has no Wi-Fi lights. Is it the one your lights are in?")];
+        const kept = mode === "stay" ? "Kagaz stays signed in on this device and adds new lights from your account on its own." : mode === "account" ? "Kagaz has signed out of your account and keeps only the lights' keys, on this device." : "Their keys are kept on this device only.";
+        const lines = [el("p", "light-done", n ? "Keys saved for local control. Kagaz will now try these lights on your Wi-Fi. " + kept : "That account has no Wi-Fi lights. Is it the one your lights are in?")];
         if (got.keys_missing) lines.push(el("p", "small cap-warn", `${got.keys_missing} other light${got.keys_missing === 1 ? " was" : "s were"} listed without usable local-control keys and could not be connected.`));
         if (got.others) lines.push(el("p", "small muted", `${got.others} other device${got.others === 1 ? "" : "s"} in the same account ${got.others === 1 ? "is" : "are"} of a kind Kagaz does not control yet.`));
         const ok = press("accent", "Done", () => finish(null));
@@ -1378,11 +1372,11 @@ const KagazLights = (() => {
         page("Other ways to connect", [list], [press("", "Back", () => first())]);
       }
 
-      function waiting(ok, run) {
+      function waiting(ok, run, mode) {
         ok.disabled = true;
         tellNote("Connecting…", false, true);
         const mine = step;
-        run().then((got) => { if (mine === step) done(got); }, (e) => {
+        run().then((got) => { if (mine === step) done(got, mode); }, (e) => {
           if (mine !== step) return;
           ok.disabled = false;
           tellNote(String(e), true);
@@ -1409,7 +1403,61 @@ const KagazLights = (() => {
       // Enter sends a form of several fields only when it has a submit button.
       const hiddenSubmit = () => Object.assign(el("button"), { type: "submit", hidden: true });
 
-      first();
+      // The way in when no account is signed in: Wipro first, since Kagaz
+      // signs into it directly, then the Smart Life / Tuya code, then the rest.
+      function chooseConnect() {
+        invoke("lights_qr_stop");
+        const list = el("div", "tv-ways");
+        const row = (ic, name, what, go) => {
+          const r = press("tv-way", "", go);
+          const w = el("span", "tv-way-words");
+          w.append(el("span", "tv-way-name", name), el("span", "tv-way-what", what));
+          r.append(icon(ic), w, icon("forward"));
+          list.appendChild(r);
+        };
+        row("bulb", "Your Wipro account", "Email and password — Kagaz stays signed in and syncs", wiproSignIn);
+        row("qr", "Smart Life or Tuya Smart app", "Scan a code from the app that has your lights", () => first());
+        row("tools", "Other ways", "A light's own key, or a Tuya developer project", others);
+        page("Connect your lights", [list], [cancel()]);
+      }
+
+      function wiproSignIn() {
+        invoke("lights_qr_stop");
+        const email = field("Email");
+        email.input.type = "email";
+        email.input.autocomplete = "username";
+        if (account && account.email) email.input.value = account.email;
+        const pass = field("Password", true);
+        const roomF = field("Room for new lights (optional)");
+        const ok = press("accent", "Sign in", () => go());
+        const go = () => {
+          if (!email.input.value.trim() || !pass.input.value) { tellNote("Enter your Wipro email and password.", true); return; }
+          waiting(ok, () => invoke("lights_wipro_signin", { email: email.input.value.trim(), password: pass.input.value, country: "91", room: roomF.input.value.trim() }), "stay");
+        };
+        page("Sign in to your Wipro account", [
+          el("p", "small muted", "Use the email and password for the Wipro app that has your lights. Kagaz keeps you signed in on this device and adds new lights from your account on its own. Your password is kept in this device's secure store, not in Kagaz's files."),
+          form([email.label, pass.label, roomF.label, hiddenSubmit()], go),
+        ], [press("", "Back", () => chooseConnect()), ok]);
+        setTimeout(() => email.input.focus(), 0);
+      }
+
+      function wiproAccount() {
+        const refresh = press("accent", "Refresh now", () => waiting(refresh, () => invoke("lights_wipro_sync"), "stay"));
+        page("Your Wipro account", [
+          el("p", "", `Signed in as ${account.email}.`),
+          el("p", "small muted", "Kagaz keeps this account signed in and adds new lights from it automatically. Refresh to check now, or add lights from another app."),
+        ], [press("", "Sign out", wiproSignOut), press("light-other", "Add from another app", () => first()), refresh]);
+      }
+
+      function wiproSignOut() {
+        invoke("lights_wipro_forget").then(() => {
+          account = { email: null, can_remember: account ? account.can_remember : true };
+          clearTimeout(accountTimer);
+          page("Signed out", [el("p", "", "Kagaz has signed out of the Wipro account. Your lights and their keys stay on this device; they just will not sync on their own until you sign in again.")], [press("", "Sign in again", () => wiproSignIn()), press("accent", "Done", () => finish(null))]);
+        }, (e) => tellNote(String(e), true));
+      }
+
+      if (account && account.email) wiproAccount(); else chooseConnect();
       dlg.addEventListener("close", () => { step++; clearTimeout(poll); invoke("lights_qr_stop"); });
     });
   }
@@ -1463,12 +1511,46 @@ const KagazLights = (() => {
     if (!held) await Promise.all(lights.filter((l) => connected.has(l.id) && (away.get(l.id) || {}).why !== "key").map((l) => read(l)));
     later();
   }
-  document.addEventListener("visibilitychange", () => { if (visible()) { askMusic(); refresh(); } });
+  document.addEventListener("visibilitychange", () => {
+    if (visible()) { askMusic(); refresh(); accountLater(); }
+    else clearTimeout(accountTimer);
+  });
 
   async function loadSchedules() {
     try {
       [schedules, place] = await Promise.all([invoke("light_schedules"), invoke("lights_location")]);
     } catch (_) {}
+  }
+
+  // Keeps a remembered Wipro account's lights up to date: on opening the
+  // page, every so often while it is up, and on a manual refresh. New lights
+  // the person added in their app appear here on their own. Quiet on failure
+  // unless asked for by hand (the account may just be offline for a moment).
+  async function syncAccount(manual) {
+    try {
+      account = await invoke("lights_wipro_status");
+    } catch (_) {
+      account = null;
+    }
+    if (!account || !account.email) return false;
+    try {
+      const before = lights.length;
+      take(await invoke("lights_wipro_sync"));
+      found = found.filter((f) => !lights.some((l) => l.id === f.id));
+      for (const l of lights) if (connected.has(l.id)) away.delete(l.id);
+      render();
+      if (lights.length !== before && typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
+      return true;
+    } catch (e) {
+      if (manual) throw e;
+      return false;
+    }
+  }
+  function accountLater() {
+    clearTimeout(accountTimer);
+    if (visible() && account && account.email) {
+      accountTimer = setTimeout(() => { syncAccount().finally(accountLater); }, 15 * 60 * 1000);
+    }
   }
 
   async function show() {
@@ -1481,6 +1563,7 @@ const KagazLights = (() => {
     render();
     askMusic();
     refresh();
+    syncAccount().finally(accountLater);
     if (Date.now() - lastScan > 2 * 60 * 1000) rescan();
   }
 
