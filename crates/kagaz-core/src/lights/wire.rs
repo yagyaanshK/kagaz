@@ -472,6 +472,8 @@ pub(super) mod stand_in {
         pub points: Arc<Mutex<Points>>,
         /// How many more messages it gets lost, its connection with each.
         pub weak: Arc<AtomicUsize>,
+        /// Every order it was given.
+        pub told: Arc<Mutex<Vec<Points>>>,
     }
 
     pub fn bulb(version: Version, key: Key, points: Value) -> Bulb {
@@ -479,13 +481,14 @@ pub(super) mod stand_in {
         let at = l.local_addr().unwrap();
         let points = Arc::new(Mutex::new(points.as_object().unwrap().clone()));
         let weak = Arc::new(AtomicUsize::new(0));
-        let (p, w) = (points.clone(), weak.clone());
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (p, w, t) = (points.clone(), weak.clone(), told.clone());
         std::thread::spawn(move || {
             for tcp in l.incoming().flatten() {
-                serve(tcp, version, key, &p, &w);
+                serve(tcp, version, key, &p, &w, &t);
             }
         });
-        Bulb { at, points, weak }
+        Bulb { at, points, weak, told }
     }
 
     fn answer(version: Version, key: &Key, number: u32, word: u32, said: &[u8], label: bool) -> Vec<u8> {
@@ -514,7 +517,7 @@ pub(super) mod stand_in {
         out
     }
 
-    fn serve(mut tcp: TcpStream, version: Version, own: Key, points: &Mutex<Points>, weak: &AtomicUsize) {
+    fn serve(mut tcp: TcpStream, version: Version, own: Key, points: &Mutex<Points>, weak: &AtomicUsize, told: &Mutex<Vec<Points>>) {
         let (mut key, mut inbox, mut buf) = (own, Vec::new(), [0u8; 4096]);
         let mut words: Option<([u8; 16], [u8; 16])> = None;
         let mut agreed = version == Version::V33;
@@ -566,6 +569,7 @@ pub(super) mod stand_in {
                         assert!(said.body.starts_with(version.label()));
                     }
                     let new = points_in(&said.body).unwrap();
+                    told.lock().unwrap().push(new.clone());
                     let now = {
                         let mut p = points.lock().unwrap();
                         p.extend(new.clone());

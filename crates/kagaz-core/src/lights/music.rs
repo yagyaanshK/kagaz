@@ -527,19 +527,24 @@ impl Seat {
             Some(_) => &[n.mode, "25"],
         };
         let on = was.get(n.on) == Some(&json!(true));
+        // One that was off goes off with the first word: told its white first,
+        // it would light up the room with it.
+        let told = |mut p: Points| {
+            if !on {
+                p.insert(n.on.into(), json!(false));
+            }
+            p
+        };
         let mut now = link.read()?;
         // A light that answers yet keeps to something else is left at that.
         for go in 0..3 {
             let differs = |now: &Points, k: &str| was.get(k).is_some_and(|v| now.get(k) != Some(v));
             if was.contains_key(n.colour) && (go == 0 || differs(&now, n.colour)) && mode != Some("colour") {
-                now = link.tell(&[(n.colour.to_string(), was[n.colour].clone())].into_iter().collect())?;
+                now = link.tell(&told([(n.colour.to_string(), was[n.colour].clone())].into_iter().collect()))?;
             }
             if go == 0 || keys.iter().any(|k| differs(&now, k)) || now.get(n.on) != Some(&json!(on)) {
                 let look: Points = keys.iter().filter_map(|k| Some((k.to_string(), was.get(*k)?.clone()))).collect();
-                now = link.tell(&look)?;
-                if !on {
-                    now = link.tell(&[(n.on.to_string(), json!(false))].into_iter().collect())?;
-                }
+                now = link.tell(&told(look))?;
             }
             // It says at times what it was a moment ago.
             sleep(Duration::from_millis(300));
@@ -984,6 +989,11 @@ mod tests {
         let after = m.stop(Duration::from_secs(5));
         assert_eq!(after.len(), 3);
         assert!(m.over());
+        // The one that was off never showed its white on the way.
+        let told = bulbs[2].told.lock().unwrap();
+        assert!(told.iter().any(|p| p.get("21") == Some(&json!("white"))));
+        assert!(told.iter().filter(|p| p.get("21") != Some(&json!("colour")) && p.contains_key("21")).all(|p| p.get("20") == Some(&json!(false))));
+        drop(told);
         for (b, was) in bulbs.iter().zip([&white, &blue, &off, &plain]) {
             let p = b.points.lock().unwrap();
             for k in ["20", "21", "22", "23", "24"] {

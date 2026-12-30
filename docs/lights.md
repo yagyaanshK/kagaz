@@ -247,7 +247,8 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
 - **Putting back.** How each light stood is read before the first order,
   written back at the end and read again to see that it took. If the light does
   not answer, as on a weak Wi-Fi, it is tried again for 40 seconds (8 when
-  Kagaz closes), and the page says so meanwhile. If Kagaz is killed, the lights stay as they were at
+  Kagaz closes), and the page says so meanwhile. A light that was off is told so
+  with every order, so it does not light up on the way. If Kagaz is killed, the lights stay as they were at
   that moment.
 - **Someone else.** Changing a light in Kagaz, or a schedule doing so, takes
   that light out of the music first. One switched off from its own app or by
@@ -256,18 +257,21 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
 ## What has been tried
 
 - Music on four real Wipro bulbs (version 3.5) with this computer's sound: they
-  move, and Relaxed and Party keep to their colours and brightness. On a weak
-  Wi-Fi (answers after 0.2 to 1.7 seconds) bulbs dropped out for some seconds,
-  and three were not put back; the repeated tries above were made for that and
-  are so far tested against a pretend light that loses its connection. A mood
-  for each room is tested the same way, not on real bulbs yet.
+  move, and Relaxed and Party keep to their colours and brightness. Two rooms in
+  different moods at once, one of them switched off while the other goes on, and
+  every bulb back as it was at the end. On a weak Wi-Fi (answers after 0.2 to
+  1.7 seconds) an earlier version left three bulbs in the music's colour; the
+  repeated tries made for that are tested against a pretend light only.
+- Daylight on the same four: bulbs that are off stay off, one switched on
+  takes the tone of the moment, one changed by hand is paused until Resume, and
+  at a made-up sunrise all come on at their dimmest amber and begin to turn.
+  A whole day has not been watched, nor the evening.
 - Real Tuya version 3.5 light broadcasts have been observed on a network.
 - Tuya accepts a real user code and gives a code to scan.
 - Signing and sealing the sign-in's requests: the same values as Tuya's own
   published library makes.
 - Everything else against stand-ins: a pretend light for each version, a
   pretend Tuya, and the page on the Ubuntu, Windows and Android layouts.
-- Daylight against pretend lights only so far, not on real bulbs.
 - Schedule maths (sun times, the day mask, the fire window) is tested; a
   schedule firing on a real light is not tried yet.
 - A real Wipro bulb was probed over Bluetooth: it connects, and it exposes the
