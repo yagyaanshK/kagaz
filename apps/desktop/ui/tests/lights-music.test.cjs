@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const page = fs.readFileSync(path.join(__dirname, '../lights.js'), 'utf8');
-const source = page.slice(page.indexOf('  // ---------- music ----------'), page.indexOf('  function drawMusic() {'));
+const source = page.slice(page.indexOf('  // ---------- music ----------'), page.indexOf('  function drawShows() {'));
 
 function music(kept, rooms = [], more) {
   const lights = ['a', 'b', 'c', 'd'].map((id) => ({ id, last_state: { colour: { hue: 0, strength: 100 } } }));
@@ -14,7 +14,7 @@ function music(kept, rooms = [], more) {
     rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]),
     localStorage: { getItem: () => kept, setItem() {} },
   };
-  return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { music = { can: true, now }; } });', context);
+  return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; } });', context);
 }
 const plain = (v) => JSON.parse(JSON.stringify(v));
 const now = (more) => ({ source: 'computer', quiet: false, rooms: [], lights: [['a', 'playing'], ['b', 'playing']], ...more });

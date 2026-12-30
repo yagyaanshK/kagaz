@@ -459,7 +459,7 @@ pub(super) fn announced(datagram: &[u8]) -> Option<super::Found> {
 }
 
 #[cfg(test)]
-pub(super) mod stand_in {
+pub(crate) mod stand_in {
     //! A pretend light, written from the light's side: it checks what it is
     //! sent as a real one must, so a mistake on Kagaz's side shows.
     use super::*;

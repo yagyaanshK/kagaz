@@ -1428,6 +1428,14 @@ dialog.light-music-sheet label.light-music-row, dialog.light-day-sheet label.lig
 .light-music-meter { height: 6px; margin: 12px 0 6px; border-radius: 3px; overflow: hidden; background: rgba(127, 127, 127, 0.25); }
 .light-music-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 0.2s linear; }
 
+/* Theatre: each light and the side of the picture it shows; what is seen now. */
+.light-side { display: flex; align-items: center; gap: 12px; padding: 8px 0; font-size: 15px; }
+.light-side > .light-words { flex: 1 1 0; min-width: 0; }
+.light-side > .light-tabs { flex: 0 1 240px; }
+.light-side + .light-side { border-top: 1px solid var(--line); }
+@media (max-width: 480px) { .light-side { flex-direction: column; align-items: stretch; } .light-side > .light-tabs { flex: none; } }
+.light-seen { margin: 12px 0 6px; }
+
 /* Its colours: what to choose from, and which sounds get which. */
 .light-picks.light-palettes { flex-wrap: wrap; gap: 6px; }
 .light-picks.light-palettes .light-pick-white { flex: 1 1 30%; min-height: 58px; }

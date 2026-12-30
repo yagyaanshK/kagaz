@@ -18,7 +18,7 @@ use dbus::blocking::Connection;
 use dbus::message::MatchRule;
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -68,8 +68,9 @@ pub enum Choice {
 pub struct Screen {
     latest: Arc<Mutex<Latest>>,
     stream: Option<pw::VideoStream>,
-    /// Kept so the portal session lives as long as the capture.
-    _portal: Option<Connection>,
+    /// Kept so the portal session lives as long as the capture, and whether
+    /// the owner has ended it from the desktop.
+    portal: Option<(Connection, Arc<AtomicBool>)>,
     last_seq: u64,
     last_gpu_seq: u64,
     scaled: Vec<u8>,
@@ -145,8 +146,21 @@ pub(crate) fn token() -> String {
     format!("kagaz{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Set once the desktop says that the portal's `session` is closed.
+fn told_closed(c: &Connection, session: dbus::Path<'static>) -> Arc<AtomicBool> {
+    let closed = Arc::new(AtomicBool::new(false));
+    let set = closed.clone();
+    let rule = MatchRule::new_signal("org.freedesktop.portal.Session", "Closed").with_path(session);
+    // Without the signal the capture works; it only is not known to end.
+    let _ = c.add_match(rule, move |_: (), _, _| {
+        set.store(true, Ordering::Relaxed);
+        true
+    });
+    closed
+}
+
 /// Asks the desktop for a screen or window, through its own dialog.
-fn from_portal(choice: Choice) -> Result<(Connection, OwnedFd, u32), String> {
+fn from_portal(choice: Choice) -> Result<(Connection, Arc<AtomicBool>, OwnedFd, u32), String> {
     let c = Connection::new_session().map_err(|e| format!("no desktop session bus: {e}"))?;
     let proxy = c.with_proxy(PORTAL, PORTAL_PATH, Duration::from_secs(10));
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
@@ -172,6 +186,7 @@ fn from_portal(choice: Choice) -> Result<(Connection, OwnedFd, u32), String> {
         .and_then(|x| x.0.as_str().map(str::to_string))
         .ok_or("the portal gave no session")?;
     let session = dbus::Path::from(session);
+    let closed = told_closed(&c, session.clone());
 
     // 1 monitors, 2 windows, 4 a new virtual monitor; the cursor drawn
     // into the picture (2) when the desktop can.
@@ -224,7 +239,7 @@ fn from_portal(choice: Choice) -> Result<(Connection, OwnedFd, u32), String> {
         .map_err(|e| format!("the portal gave no PipeWire connection: {e}"))?;
     // SAFETY: the descriptor was just received and is owned by nobody else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd.into_fd()) };
-    Ok((c, fd, node))
+    Ok((c, closed, fd, node))
 }
 
 impl Screen {
@@ -233,13 +248,13 @@ impl Screen {
     /// graphics memory where the desktop can (for the graphics chip's
     /// encoder; the processor's still gets them, through a mapping).
     pub fn ask(choice: Choice, gpu: bool) -> Result<Screen, String> {
-        let (portal, fd, node) = from_portal(choice)?;
+        let (portal, closed, fd, node) = from_portal(choice)?;
         let size = match choice {
             Choice::Extend { width, height } => Some((width, height)),
             _ => None,
         };
         let mut s = Screen::start(Some(fd), node, size, gpu)?;
-        s._portal = Some(portal);
+        s.portal = Some((portal, closed));
         Ok(s)
     }
 
@@ -259,13 +274,21 @@ impl Screen {
         Ok(Screen {
             latest,
             stream: Some(stream),
-            _portal: None,
+            portal: None,
             last_seq: 0,
             last_gpu_seq: 0,
             scaled: Vec::new(),
             taken: Latest::default(),
             reader: None,
             arrived,
+        })
+    }
+
+    /// Whether the owner has stopped the sharing from the desktop itself.
+    pub fn ended(&self) -> bool {
+        self.portal.as_ref().is_some_and(|(c, closed)| {
+            let _ = c.process(Duration::ZERO);
+            closed.load(Ordering::Relaxed)
         })
     }
 
@@ -639,6 +662,57 @@ mod tests {
         let (ok, answer): (bool, String) =
             shell.method_call("org.gnome.Shell", "Eval", (script,)).expect("the test shell takes a script");
         assert!(ok, "the animation did not start: {answer}");
+    }
+
+    /// Lights follow a real desktop's screen, a side each, until the desktop
+    /// says that the sharing was stopped.
+    #[test]
+    #[ignore]
+    fn headless_lights_follow_the_screen() {
+        use crate::lights::theatre::{Feel, Look, Now, Part, Side, Theatre};
+        use crate::lights::wire::{stand_in, Version};
+        use dbus::channel::Sender;
+        let Some((mut screen, session)) = headless_screen() else { return };
+        let path = dbus::Path::from("/org/freedesktop/portal/desktop/session/kagaz/test");
+        let bus = Connection::new_session().unwrap();
+        let closed = told_closed(&bus, path.clone());
+        screen.portal = Some((bus, closed));
+        let shell = session.with_proxy("org.gnome.Shell", "/org/gnome/Shell", Duration::from_secs(5));
+        let run = |script: &str| {
+            let (ok, says): (bool, String) = shell.method_call("org.gnome.Shell", "Eval", (script,)).expect("the test shell takes a script");
+            assert!(ok, "{says}");
+        };
+        run("const half = (x, c) => global.stage.add_child(new imports.gi.St.Widget({width: 640, height: 800, x, y: 0, style: 'background-color: ' + c})); \
+             half(0, '#d21914'); half(640, '#143cc8'); 'ok'");
+        const KEY: crate::lights::wire::Key = *b"0123456789abcdef";
+        let white = serde_json::json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" });
+        let bulbs = [Side::Left, Side::Right].map(|side| (side, stand_in::bulb(Version::V35, KEY, white.clone())));
+        let parts = bulbs.iter().enumerate().map(|(i, (side, b))| Part {
+            room: String::new(),
+            look: Look { feel: Feel::Vivid, bright: 0 },
+            side: *side,
+            light: crate::lights::Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key: KEY },
+        });
+        let theatre = Theatre::start(parts.collect(), Box::new(screen)).unwrap();
+        let hue = |i: usize| -> Option<i32> {
+            let p = bulbs[i].1.points.lock().unwrap();
+            (p["21"] == "colour").then(|| i32::from_str_radix(&p["24"].as_str().unwrap()[..4], 16).unwrap())
+        };
+        let soon = |what: &str, f: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(12);
+            while !f() {
+                assert!(Instant::now() < end, "{what}: {:?} {:?} {:?}", hue(0), hue(1), theatre.doing());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        soon("a side each", &|| hue(0).is_some_and(|h| !(12..=348).contains(&h)) && hue(1).is_some_and(|h| (214..238).contains(&h)));
+        eprintln!("followed: {:?} {:?}", hue(0), hue(1));
+        soon("a still picture", &|| theatre.doing().now == Now::Paused);
+        let gone = dbus::Message::new_signal(path.to_string(), "org.freedesktop.portal.Session", "Closed").unwrap().append1(PropMap::new());
+        session.send(gone).unwrap();
+        soon("the end", &|| theatre.over());
+        assert_eq!(theatre.why().as_deref(), Some("the screen is no longer shared with Kagaz"));
+        assert!(bulbs.iter().all(|(_, b)| serde_json::Value::Object(b.points.lock().unwrap().clone()) == white));
     }
 
     /// Pictures a second while the whole stage changes each frame (60 is

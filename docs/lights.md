@@ -270,8 +270,52 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   that light out of the music first. One switched off from its own app or by
   voice stays off and leaves.
 
+## Theatre
+
+Lights that take on the colours of a film (`lights/theatre.rs`), on Linux so
+far. Off until started from the Lights page; Music and Theatre take each
+other's place, and what is said above of sending, putting back and someone else
+changing a light holds for both (`lights/seat.rs`).
+
+- **Picture.** This computer's screen or a window, through the desktop's own
+  sharing dialog, which asks each time. It is looked at ten times a second, 96
+  by 54 pixels, and not kept or sent. Where pictures come from is a small
+  interface (`Pictures`), so that something else can give them: what a TV plays
+  in its own apps is not on this computer's screen, and **Kagaz cannot see that
+  yet**.
+- **Which colour.** The hue with the most vivid and light pixels, not the
+  average, which for most films is a brown; greys, skin and shadows count
+  little, and of two much the same it stays with the one before. Black bars are
+  left out once they have been there for three seconds. How light the whole
+  picture is makes the brightness.
+- **Which side.** A light shows the whole picture, or its left or right half.
+- **Feel**, for each room, with a Brightness slider as in Music:
+
+  | | Subtle | Vivid |
+  |---|---|---|
+  | Strength of colour, at most | 60% | 100% |
+  | Its own brightness, dark to bright | 8 to 45% | 5 to 80% |
+  | Follows a change within about | 2 to 3 seconds | 1 second |
+  | Brightness changes at most, a second | 25% | 80% |
+
+- **Between two colours** a light goes through paler ones, not round the colour
+  wheel, which would show colours that are not in the film.
+- **Bounds.** Films do flash. As in Music, a light brightens at most twice a
+  second and comes to a strong red at most twice, whatever the picture does;
+  tests hold it to that with cuts between the worst pictures at every pace.
+- **Paused** (nothing moves for six seconds) the lights come up to a soft warm
+  glow. **All black** for twelve seconds they do the same, and the page says that
+  the app may not let others see its films.
+- **Ended from the desktop** ("stop sharing"), the show is over and every light
+  is put back.
+
 ## What has been tried
 
+- Theatre on a hidden test desktop's real screen, one half red and one blue: two
+  pretend bulbs took a side each, went to the soft glow when nothing moved, and
+  were put back when the desktop said that the sharing had stopped
+  (`KAGAZ_ONLY=headless_lights crates/kagaz-core/tests/headless-screen.sh`). The
+  sharing dialog itself, real films and real bulbs have not been tried.
 - Music on four real Wipro bulbs (version 3.5) with this computer's sound: they
   move, and Relaxed and Party keep to their colours and brightness. Two rooms in
   different moods at once, one of them switched off while the other goes on, and

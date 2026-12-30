@@ -9,11 +9,12 @@ use super::blocking;
 use super::attempt::Attempt;
 use kagaz_core::lights::daylight::{Day, Daylight, Do, Follow, Tone};
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
-use kagaz_core::lights::music::{self, Doing, Look, Music, Part, Source};
+use kagaz_core::lights::music::{self, Look, Music, Source};
 use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
 use kagaz_core::lights::store::{Keys, StoreError};
+use kagaz_core::lights::theatre::{self, Side, Theatre};
 use kagaz_core::lights::wire::Trouble;
-use kagaz_core::lights::{self, Command, Found, Lights, State, Talk};
+use kagaz_core::lights::{self, Command, Found, Lights, Standing, State, Talk};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,8 +29,10 @@ static TALKS: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
 /// The sign-in whose code is on the page.
 static SIGN_IN: Mutex<Attempt<QrSignIn>> = Mutex::new(Attempt::new());
 const IDLE: Duration = Duration::from_secs(30);
-/// The lights moving with the sound, while the person has that on.
-static MUSIC: Mutex<Option<Arc<Music>>> = Mutex::new(None);
+/// The show the lights are in, while the person has one on: one at a time.
+static SHOW: Mutex<Option<Arc<Show>>> = Mutex::new(None);
+/// While the desktop asks the person which screen to share.
+static ASKING: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize)]
 pub struct View {
@@ -353,9 +356,9 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
         let light = list.find(id).cloned().ok_or_else(|| other(StoreError::Unknown.to_string()))?;
         (light, keys.get(id).ok_or(Trouble::WrongKey)?)
     };
-    // A light moving with the music has its one connection taken. Looking
-    // at it waits; changing it takes it out of the music first.
-    if let Some(m) = music_now().filter(|m| m.has(id)) {
+    // A light in a show has its one connection taken. Looking at it waits;
+    // changing it takes it out of the show first.
+    if let Some(m) = show_now().filter(|m| m.has(id)) {
         if let (Command::Read, Some(s)) = (command, &light.last_state) {
             return Ok(s.clone());
         }
@@ -377,32 +380,116 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
     Ok(state)
 }
 
-// ---------- music ----------
+// ---------- shows: music and theatre ----------
 
-fn music_now() -> Option<Arc<Music>> {
-    MUSIC.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// Lights that move with the sound, or with a film.
+enum Show {
+    Music(Music),
+    Theatre(Theatre),
 }
 
-/// Whether this device can do it, and what it is doing now, if anything.
-#[derive(Serialize)]
-pub struct Playing {
-    can: bool,
-    now: Option<Doing>,
+impl Show {
+    fn has(&self, id: &str) -> bool {
+        match self {
+            Show::Music(m) => m.has(id),
+            Show::Theatre(t) => t.has(id),
+        }
+    }
+    fn over(&self) -> bool {
+        match self {
+            Show::Music(m) => m.over(),
+            Show::Theatre(t) => t.over(),
+        }
+    }
+    fn ended(&self) -> bool {
+        match self {
+            Show::Music(m) => m.ended(),
+            Show::Theatre(t) => t.ended(),
+        }
+    }
+    fn release(&self, id: &str) {
+        match self {
+            Show::Music(m) => m.release(id),
+            Show::Theatre(t) => t.release(id),
+        }
+    }
+    fn stop(&self, wait: Duration) -> Vec<(String, State)> {
+        match self {
+            Show::Music(m) => m.stop(wait),
+            Show::Theatre(t) => t.stop(wait),
+        }
+    }
+    fn lights(&self) -> Vec<(String, Standing)> {
+        match self {
+            Show::Music(m) => m.doing().lights,
+            Show::Theatre(t) => t.doing().lights,
+        }
+    }
+}
+
+fn show_now() -> Option<Arc<Show>> {
+    SHOW.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Which shows this device can do, and what the one that is on does.
+#[derive(Default, Serialize)]
+pub struct Shows {
+    music_can: bool,
+    music: Option<music::Doing>,
+    theatre_can: bool,
+    theatre: Option<theatre::Doing>,
     /// It has ended, but these lights are not back as they were yet.
     returning: Vec<String>,
+    /// Why it ended by itself, told until it is over.
+    why: Option<String>,
 }
 
 #[tauri::command]
-pub fn lights_music() -> Playing {
-    let mut music = MUSIC.lock().unwrap_or_else(|e| e.into_inner());
-    if music.as_ref().is_some_and(|m| m.over()) {
-        *music = None;
+pub fn lights_shows() -> Shows {
+    let mut out = Shows { music_can: music::available(), theatre_can: theatre::available(), ..Shows::default() };
+    let mut show = SHOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = show.clone() {
+        if let Show::Theatre(t) = &*s {
+            out.why = t.why();
+        }
+        if s.over() {
+            *show = None;
+        } else if s.ended() {
+            out.returning = s.lights().into_iter().map(|l| l.0).filter(|id| s.has(id)).collect();
+        } else {
+            match &*s {
+                Show::Music(m) => out.music = Some(m.doing()),
+                Show::Theatre(t) => out.theatre = Some(t.doing()),
+            }
+        }
     }
-    let (now, returning) = match music.as_ref() {
-        Some(m) if m.ended() => (None, m.doing().lights.into_iter().map(|l| l.0).filter(|id| m.has(id)).collect()),
-        m => (m.map(|m| m.doing()), vec![]),
+    out
+}
+
+/// The listed lights Kagaz has the keys of, by where they are.
+fn places(ids: &[&String]) -> Result<HashMap<String, lights::Place>, String> {
+    let list = Lights::load(&Lights::default_path()).map_err(|e| e.to_string())?;
+    let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
+    let of = |id: &&String| {
+        let (l, key) = list.find(id).zip(keys.get(id))?;
+        Some((l.id.clone(), lights::Place { id: l.id.clone(), address: l.address.clone(), version: l.version.clone(), key }))
     };
-    Playing { can: music::available(), now, returning }
+    Ok(ids.iter().filter_map(of).collect())
+}
+
+/// Many lights take one connection only: the kept ones make way.
+fn make_way(places: &HashMap<String, lights::Place>) {
+    if let Some(talks) = TALKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        talks.retain(|id, _| !places.contains_key(id));
+    }
+}
+
+/// Takes the place of the show that is on, if one is.
+fn put_on(start: impl FnOnce() -> Result<Show, String>) -> Result<Shows, String> {
+    end_show(Duration::from_secs(8));
+    let show = start()?;
+    *SHOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(show));
+    Ok(lights_shows())
 }
 
 /// The hues and the brightness a look shows.
@@ -422,30 +509,64 @@ pub struct MusicRoom {
 /// Starts it, or changes who takes part and how while it goes on: the
 /// rooms that stay do so without a break.
 #[tauri::command]
-pub async fn lights_music_set(source: Source, rooms: Vec<MusicRoom>) -> Result<Playing, String> {
+pub async fn lights_music_set(source: Source, rooms: Vec<MusicRoom>) -> Result<Shows, String> {
     blocking(move || {
-        let list = Lights::load(&Lights::default_path()).map_err(|e| e.to_string())?;
-        let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
-        let parts = || -> Vec<Part> {
-            let of = |r: &MusicRoom, id: &String| {
-                let (l, key) = list.find(id).zip(keys.get(id))?;
-                Some(Part { room: r.room.clone(), look: r.look, id: l.id.clone(), address: l.address.clone(), version: l.version.clone(), key })
-            };
+        let places = places(&rooms.iter().flat_map(|r| &r.ids).collect::<Vec<_>>())?;
+        let parts = || -> Vec<music::Part> {
+            let of = |r: &MusicRoom, id: &String| Some(music::Part { room: r.room.clone(), look: r.look, light: places.get(id)?.clone() });
             rooms.iter().flat_map(|r| r.ids.iter().filter_map(move |id| of(r, id))).collect()
         };
-        // Many lights take one connection only: the kept ones make way.
-        if let Some(talks) = TALKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            talks.retain(|id, _| !rooms.iter().any(|r| r.ids.contains(id)));
-        }
-        if let Some(m) = music_now().filter(|m| !m.ended() && m.source() == source) {
-            if m.set(parts())? {
-                return Ok(lights_music());
+        make_way(&places);
+        if let Some(Show::Music(m)) = show_now().as_deref() {
+            if !m.ended() && m.source() == source && m.set(parts())? {
+                return Ok(lights_shows());
             }
         }
-        end_music(Duration::from_secs(8));
-        let m = Music::start(parts(), source)?;
-        *MUSIC.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(m));
-        Ok(lights_music())
+        put_on(|| Ok(Show::Music(Music::start(parts(), source)?)))
+    })
+    .await
+}
+
+/// The least and most brightness of a look, in percent.
+#[tauri::command]
+pub fn lights_theatre_range(look: theatre::Look) -> (u8, u8) {
+    look.range()
+}
+
+/// The lights of one room to take part, which side of the picture each
+/// shows, and how they look.
+#[derive(Deserialize)]
+pub struct TheatreRoom {
+    room: String,
+    lights: Vec<(String, Side)>,
+    look: theatre::Look,
+}
+
+/// As `lights_music_set`. To start it the desktop asks the person which
+/// screen or window to share; what is on goes on until they have chosen.
+#[tauri::command]
+pub async fn lights_theatre_set(rooms: Vec<TheatreRoom>) -> Result<Shows, String> {
+    blocking(move || {
+        let places = places(&rooms.iter().flat_map(|r| r.lights.iter().map(|l| &l.0)).collect::<Vec<_>>())?;
+        let parts = || -> Vec<theatre::Part> {
+            let of = |r: &TheatreRoom, (id, side): &(String, Side)| Some(theatre::Part { room: r.room.clone(), look: r.look, side: *side, light: places.get(id)?.clone() });
+            rooms.iter().flat_map(|r| r.lights.iter().filter_map(move |l| of(r, l))).collect()
+        };
+        if let Some(Show::Theatre(t)) = show_now().as_deref() {
+            if !t.ended() {
+                make_way(&places);
+                if t.set(parts())? {
+                    return Ok(lights_shows());
+                }
+            }
+        }
+        if places.is_empty() {
+            return Err("choose at least one light".into());
+        }
+        let _asking = ASKING.try_lock().map_err(|_| "your desktop is still asking which screen to share")?;
+        let pictures = theatre::screen()?;
+        make_way(&places);
+        put_on(|| Ok(Show::Theatre(Theatre::start(parts(), pictures)?)))
     })
     .await
 }
@@ -459,21 +580,21 @@ pub struct Stopped {
 }
 
 #[tauri::command]
-pub async fn lights_music_stop() -> Result<Stopped, String> {
+pub async fn lights_show_stop() -> Result<Stopped, String> {
     blocking(|| {
-        end_music(Duration::from_secs(6));
-        Ok(Stopped { view: lights_saved()?, returning: lights_music().returning })
+        end_show(Duration::from_secs(6));
+        Ok(Stopped { view: lights_saved()?, returning: lights_shows().returning })
     })
     .await
 }
 
 /// Every light is put back as it was. One that does not answer within
 /// `wait` goes on being tried for a while, unless Kagaz closes.
-pub fn end_music(wait: Duration) {
-    let Some(m) = music_now() else { return };
+pub fn end_show(wait: Duration) {
+    let Some(m) = show_now() else { return };
     let after = m.stop(wait);
     if m.over() {
-        MUSIC.lock().unwrap_or_else(|e| e.into_inner()).take_if(|now| Arc::ptr_eq(now, &m));
+        SHOW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|now| Arc::ptr_eq(now, &m));
     }
     let _list = LIST.lock();
     let _ = Lights::update(&Lights::default_path(), |l| {
@@ -526,7 +647,7 @@ pub fn light_set_room(id: String, room: String) -> Result<View, String> {
 /// Takes the light off the list, and its key with it.
 #[tauri::command]
 pub fn light_forget(id: String) -> Result<View, String> {
-    if let Some(m) = music_now() {
+    if let Some(m) = show_now() {
         m.release(&id);
     }
     daylight_change(|d| d.lights.retain(|l| l != &id))?;
@@ -823,8 +944,8 @@ fn tell_by_hand(id: &str, command: &Command) -> Result<State, Trouble> {
 fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
     let Some(follow) = followed(id) else { return false };
     let mut f = follow.lock().unwrap_or_else(|e| e.into_inner());
-    // The music puts it back as it was before, which may be hours ago.
-    if music_now().is_some_and(|m| m.has(id)) {
+    // A show puts it back as it was before, which may be hours ago.
+    if show_now().is_some_and(|m| m.has(id)) {
         f.lost();
         return false;
     }

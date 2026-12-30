@@ -67,6 +67,7 @@ const KagazLights = (() => {
   function standing(l) {
     if (!connected.has(l.id)) return "Not connected yet";
     if (inMusic(l)) return "Moving with the music";
+    if (inTheatre(l)) return "Following the screen";
     if (returning(l)) return "Going back to how it was\u2026";
     const w = away.get(l.id);
     if (w) return w.why === "key" ? "Connect it again" : w.why === "away" ? "Not reachable" : "Needs a look";
@@ -215,7 +216,7 @@ const KagazLights = (() => {
     sw.checked = ok && s.on;
     sw.disabled = !ok;
     const dim = c.querySelector(".light-dim");
-    dim.hidden = !ok || s.brightness == null || inMusic(l);
+    dim.hidden = !ok || s.brightness == null || inShow(l);
     dim.classList.toggle("off", ok && !s.on);
     if (!dim.hidden) setSlider(dim, s.brightness);
   }
@@ -278,7 +279,7 @@ const KagazLights = (() => {
     $("lights-rooms").replaceChildren(root);
 
     const n = drawConnect();
-    drawMusic();
+    drawShows();
     drawDaylight();
     $("lights-empty").classList.toggle("hidden", !!(lights.length || n || scanning));
     // Once there are lights, a quiet way to add more stays, so another
@@ -433,12 +434,17 @@ const KagazLights = (() => {
 
   // ---------- music ----------
 
-  // Lights that move with the sound. Off until started here; what was
-  // chosen last is offered again. The page asks how it goes while it shows.
-  let music = { can: false, now: null, returning: [] };
+  // Lights that move with the sound, or with the screen (theatre, below): one
+  // of the two at a time. Off until started here; what was chosen last is
+  // offered again. The page asks how it goes while it shows.
+  let shows = { music_can: false, music: null, theatre_can: false, theatre: null, returning: [], why: null };
   const MUSIC_KEPT = "kagaz.lights.music";
-  const inMusic = (l) => !!music.now && music.now.lights.some(([id, s]) => id === l.id && s !== "left" && s !== "leaving" && s !== "plain");
-  const returning = (l) => (music.returning || []).includes(l.id) || (!!music.now && music.now.lights.some(([id, s]) => id === l.id && s === "leaving"));
+  const showNow = () => shows.music || shows.theatre;
+  const takesPart = (now, l) => !!now && now.lights.some(([id, s]) => id === l.id && s !== "left" && s !== "leaving" && s !== "plain");
+  const inMusic = (l) => takesPart(shows.music, l);
+  const inTheatre = (l) => takesPart(shows.theatre, l);
+  const inShow = (l) => takesPart(showNow(), l);
+  const returning = (l) => (shows.returning || []).includes(l.id) || (!!showNow() && showNow().lights.some(([id, s]) => id === l.id && s === "leaving"));
 
   function musicKept() {
     let k = {};
@@ -522,53 +528,146 @@ const KagazLights = (() => {
     const quiet = now.source === "computer" ? "nothing is playing on this computer" : "the microphone hears nothing";
     return `${now.quiet ? `${n} waiting: ${quiet}` : `${n} moving with ${now.source === "computer" ? "this computer\u2019s sound" : "the microphone"}`}${moodName(now)}${gone ? ` \u00b7 ${gone} not reachable` : ""}`;
   }
-  function drawMusic() {
-    const box = $("lights-music");
-    const show = music.can && (!!music.now || musical().length > 0);
-    box.classList.toggle("hidden", !show);
-    if (!show) return;
-    box.classList.toggle("on", !!music.now);
+  function drawShows() {
     const back = lights.filter(returning).length;
-    const text = music.now ? musicWords(music.now) : back ? `${back} light${back === 1 ? " is" : "s are"} going back to how ${back === 1 ? "it was" : "they were"}` : "Lights that move with the sound";
-    const p = box.querySelector("p");
-    if (p.textContent !== text) p.textContent = text;
-    box.querySelector(".light-music-open").textContent = music.now ? "Change" : "Set up";
-    box.querySelector(".light-music-stop").hidden = !music.now;
+    const why = shows.why ? `${shows.why[0].toUpperCase()}${shows.why.slice(1)}` : ""; // it ended by itself
+    const going = [why, back ? `${back} light${back === 1 ? " is" : "s are"} going back to how ${back === 1 ? "it was" : "they were"}` : ""].filter(Boolean).join(" \u00b7 ");
+    for (const [id, can, now, words, idle] of [
+      ["lights-music", shows.music_can, shows.music, musicWords, "Lights that move with the sound"],
+      ["lights-theatre", shows.theatre_can, shows.theatre, theatreWords, "Lights that take on the colours of a film"],
+    ]) {
+      const box = $(id), show = can && (!!now || musical().length > 0);
+      box.classList.toggle("hidden", !show);
+      if (!show) continue;
+      box.classList.toggle("on", !!now);
+      const text = now ? words(now) : (id === lastShow && going) || idle;
+      const p = box.querySelector("p");
+      if (p.textContent !== text) p.textContent = text;
+      box.querySelector(".light-music-open").textContent = now ? "Change" : "Set up";
+      box.querySelector(".light-music-stop").hidden = !now;
+    }
   }
 
-  let musicTimer = null, musicPaint = null;
-  function setMusic(m) {
-    const how = () => JSON.stringify(lights.map((l) => [inMusic(l), returning(l)]));
+  let showTimer = null, showPaint = null, lastShow = "lights-music";
+  function setShows(m) {
+    const how = () => JSON.stringify(lights.map((l) => [inMusic(l), inTheatre(l), returning(l)]));
     const was = how();
-    music = m;
-    drawMusic();
+    shows = m;
+    if (showNow()) lastShow = shows.music ? "lights-music" : "lights-theatre";
+    drawShows();
     if (how() !== was) lights.forEach((l) => paint(l));
-    if (musicPaint) musicPaint();
-    clearTimeout(musicTimer);
-    if ((music.now || (music.returning || []).length) && visible()) musicTimer = setTimeout(askMusic, music.now && musicPaint ? 200 : 1000);
+    if (showPaint) showPaint();
+    clearTimeout(showTimer);
+    if ((showNow() || (shows.returning || []).length) && visible()) showTimer = setTimeout(askShows, showNow() && showPaint ? 200 : 1000);
   }
-  async function askMusic() {
-    clearTimeout(musicTimer);
-    const was = !!music.now || !!(music.returning || []).length;
-    try { setMusic(await invoke("lights_music")); } catch (_) { return; }
+  async function askShows() {
+    clearTimeout(showTimer);
+    const was = !!showNow() || !!(shows.returning || []).length;
+    try { setShows(await invoke("lights_shows")); } catch (_) { return; }
     // It ended by itself, or the last light is back as it was.
-    if (was && !music.now && !(music.returning || []).length) refresh();
+    if (was && !showNow() && !(shows.returning || []).length) refresh();
   }
-  async function stopMusic() {
-    const b = $("lights-music").querySelector(".light-music-stop");
-    b.disabled = true;
+  async function stopShow() {
+    const all = document.querySelectorAll("#lights .light-music-stop");
+    all.forEach((b) => { b.disabled = true; });
     try {
-      const v = await invoke("lights_music_stop");
-      for (const l of lights) if (inMusic(l)) l.last_state = null; // as saved, below
+      const v = await invoke("lights_show_stop");
+      for (const l of lights) if (inShow(l)) l.last_state = null; // as saved, below
       take(v);
-      music.returning = v.returning;
+      shows.returning = v.returning;
     } catch (e) {
       $("lights-note").dataset.trouble = String(e);
     }
-    b.disabled = false;
-    setMusic({ ...music, now: null });
+    all.forEach((b) => { b.disabled = false; });
+    setShows({ ...shows, music: null, theatre: null });
     render();
     refresh();
+  }
+
+  // What the sheets of the two have in common.
+  function sheetBlock(body, name, ...parts) {
+    const d = el("div", "light-block");
+    d.append(el("span", "light-label", name), ...parts);
+    body.appendChild(d);
+    return d;
+  }
+  // One of a few, `on[key]`.
+  function sheetTabs(label, options, on, key, changed) {
+    const t = el("div", "light-tabs");
+    t.setAttribute("role", "group");
+    t.setAttribute("aria-label", label);
+    for (const [id, name] of options) {
+      const b = el("button", "light-tab", name);
+      b.type = "button";
+      b._is = () => on[key] === id;
+      b.addEventListener("click", () => { on[key] = id; changed(); });
+      t.appendChild(b);
+    }
+    t._dress = () => { for (const b of t.children) b.setAttribute("aria-pressed", String(b._is())); };
+    return t;
+  }
+  function sheetBrightness(label, p, changed) {
+    const s = slider("light-shift", label, -100, 100, (v) => { p.bright = Math.abs(v) < 6 ? 0 : v; changed(); });
+    const note = el("p", "small muted light-music-note"), ends = el("p", "small muted light-curve-times"), box = el("div", "light-block");
+    ends.append(el("span", "", "Dimmer"), el("span", "", "Brighter"));
+    box.append(el("span", "light-label", "Brightness"), s, ends, note);
+    return { slider: s, note, box };
+  }
+  // The foot, which starts, changes and stops it. `live` shows what goes on;
+  // `now`, `words`, `any` (is a light chosen) and `send` say how it stands.
+  function sheetFoot(finish, live, { now, words, any, none, send, waiting, dress }) {
+    const note = el("p", "small");
+    note.setAttribute("role", "status");
+    const actions = el("div", "actions");
+    const close = el("button", "", "Close");
+    close.type = "button";
+    close.addEventListener("click", () => finish(null));
+    const go = el("button", "accent", "Start");
+    go.type = "button";
+    let busy = false, again = false;
+    async function apply() {
+      if (busy) { again = true; return; }
+      busy = true;
+      note.classList.remove("cap-warn");
+      dress();
+      try {
+        do {
+          again = false;
+          // The last room switched off: nothing is left to take part.
+          if (any()) setShows(await send());
+          else if (now()) await stopShow();
+        } while (again);
+      } catch (e) {
+        note.textContent = String(e);
+        note.classList.add("cap-warn");
+        await askShows();
+      }
+      busy = false;
+      dress();
+    }
+    go.addEventListener("click", async () => {
+      if (!now()) return apply();
+      go.disabled = true;
+      await stopShow();
+      dress();
+    });
+    actions.append(close, go);
+    const foot = el("div", "light-music-foot");
+    foot.append(live, note, actions);
+    foot._apply = apply;
+    foot._dress = () => {
+      go.textContent = now() ? "Stop" : "Start";
+      go.classList.toggle("accent", !now());
+      go.disabled = busy || (!now() && !any());
+      live.hidden = !now();
+      if (!note.classList.contains("cap-warn")) note.textContent = now() ? words(now()) : busy ? waiting : any() ? "" : none;
+    };
+    return foot;
+  }
+  function openSheet(dress) {
+    showPaint = dress;
+    askShows();
+    return () => { showPaint = null; held = false; if (redraw) render(); };
   }
 
   function musicSheet() {
@@ -576,34 +675,17 @@ const KagazLights = (() => {
       dlg.classList.add("sheet", "tv-sheet", "light-sheet", "light-music-sheet");
       const kept = musicKept(), groups = musicRooms(), several = groups.length > 1;
       const pick = { source: kept.source, style: kept.style, shift: kept.shift };
-      if (music.now) Object.assign(pick, { source: music.now.source, style: (music.now.rooms[0] || pick).style, shift: musicShift((music.now.rooms[0] || pick).shift) });
-      const picks = musicPicks(kept, groups, music.now);
+      if (shows.music) Object.assign(pick, { source: shows.music.source, style: (shows.music.rooms[0] || pick).style, shift: musicShift((shows.music.rooms[0] || pick).shift) });
+      const picks = musicPicks(kept, groups, shows.music);
       const order = () => musicOrder(groups, picks, pick);
 
       const body = el("div", "light-controls");
-      const block = (name, ...parts) => {
-        const d = el("div", "light-block");
-        d.append(el("span", "light-label", name), ...parts);
-        body.appendChild(d);
-        return d;
-      };
+      const block = (name, ...parts) => sheetBlock(body, name, ...parts);
       // Rooms not listed now keep what was chosen for them.
       const keep = () => keepMusic({ ...pick, rooms: { ...kept.rooms, ...Object.fromEntries(Object.entries(picks).map(([room, k]) => [room, { mood: k.mood, out: [...k.out], colours: k.colours, own: k.own, bright: k.bright }])) } });
       // While it goes on, a change shows at once; the other rooms go on.
-      const changed = () => { keep(); dress(); if (music.now) apply(); };
-      const tabs = (label, options, on, key) => {
-        const t = el("div", "light-tabs");
-        t.setAttribute("role", "group");
-        t.setAttribute("aria-label", label);
-        for (const [id, name] of options) {
-          const b = el("button", "light-tab", name);
-          b.type = "button";
-          b._is = () => on[key] === id;
-          b.addEventListener("click", () => { on[key] = id; changed(); });
-          t.appendChild(b);
-        }
-        return t;
-      };
+      const changed = () => { keep(); dress(); if (shows.music) foot._apply(); };
+      const tabs = (label, options, on, key) => sheetTabs(label, options, on, key, changed);
       const source = tabs("Listen to", [["computer", "This computer"], ["microphone", "Microphone"]], pick, "source");
       const sourceNote = el("p", "small muted light-music-note");
       block("Listen to", source, sourceNote);
@@ -654,21 +736,17 @@ const KagazLights = (() => {
             const l = await invoke("lights_music_scale", { look });
             if (mine !== asked) return;
             strip.style.background = pick.style === "bands" ? blocksOf(l.hues) : hues(l.hues);
-            brightNote.textContent = `Between ${l.bright[0]}% and ${l.bright[1]}%, with the loudness.`;
+            brightness.note.textContent = `Between ${l.bright[0]}% and ${l.bright[1]}%, with the loudness.`;
           } catch (_) { scaled = ""; }
         }
         const colours = el("div", "light-block light-music-colours");
         colours.append(el("span", "light-label", "Colours"), palettes, own, strip, ends);
         // How bright, around the mood's own.
-        const bright = slider("light-shift", several ? `Brightness in ${title}` : "Brightness", -100, 100, (v) => { p.bright = Math.abs(v) < 6 ? 0 : v; changed(); });
-        const brightNote = el("p", "small muted light-music-note"), brightEnds = el("p", "small muted light-curve-times");
-        brightEnds.append(el("span", "", "Dimmer"), el("span", "", "Brighter"));
-        const brightness = el("div", "light-block");
-        brightness.append(el("span", "light-label", "Brightness"), bright, brightEnds, brightNote);
-        block(several ? title : "Mood", mood, moodNote, brightness, colours, which);
+        const brightness = sheetBrightness(several ? `Brightness in ${title}` : "Brightness", p, changed);
+        block(several ? title : "Mood", mood, moodNote, brightness.box, colours, which);
         return () => {
-          colours.hidden = brightness.hidden = p.mood === "off";
-          setSlider(bright, p.bright);
+          colours.hidden = brightness.box.hidden = p.mood === "off";
+          setSlider(brightness.slider, p.bright);
           own.hidden = p.colours !== "own";
           for (const b of palettes.children) {
             b.setAttribute("aria-pressed", String(b._id === p.colours));
@@ -679,7 +757,7 @@ const KagazLights = (() => {
           ends.replaceChildren(...(pick.style === "bands" ? ["Bass", "Mids", "Treble"] : ["Low sounds", "High sounds"]).map((w) => el("span", "", w)));
           if (!colours.hidden) scale();
           const m = MOODS.find(([id]) => id === p.mood), n = inside.length - p.out.size;
-          for (const b of mood.children) b.setAttribute("aria-pressed", String(b._is()));
+          mood._dress();
           moodNote.textContent = m ? m[2] : "Its lights stay as they are.";
           moodNote.classList.toggle("cap-warn", p.mood === "rave");
           moodNote.classList.toggle("muted", p.mood !== "rave");
@@ -698,66 +776,158 @@ const KagazLights = (() => {
       const meter = el("div", "light-music-meter");
       meter.setAttribute("aria-hidden", "true");
       meter.appendChild(el("span"));
-      const note = el("p", "small");
-      note.setAttribute("role", "status");
-      const actions = el("div", "actions");
-      const close = el("button", "", "Close");
-      close.type = "button";
-      close.addEventListener("click", () => finish(null));
-      const go = el("button", "accent", "Start");
-      go.type = "button";
-      let busy = false, again = false;
-      async function apply() {
-        if (busy) { again = true; return; }
-        busy = true;
-        note.classList.remove("cap-warn");
-        dress();
-        try {
-          do {
-            again = false;
-            // The last room switched off: nothing is left to move.
-            if (order().length) setMusic(await invoke("lights_music_set", { source: pick.source, rooms: order() }));
-            else if (music.now) await stopMusic();
-          } while (again);
-        } catch (e) {
-          note.textContent = String(e);
-          note.classList.add("cap-warn");
-          await askMusic();
-        }
-        busy = false;
-        dress();
-      }
-      go.addEventListener("click", async () => {
-        if (!music.now) return apply();
-        go.disabled = true;
-        await stopMusic();
-        dress();
+      const foot = sheetFoot(finish, meter, {
+        now: () => shows.music, words: musicWords, any: () => order().length > 0, none: several ? "Choose a mood for a room to begin." : "Choose at least one light.",
+        send: () => invoke("lights_music_set", { source: pick.source, rooms: order() }), waiting: "", dress: () => dress(),
       });
-      actions.append(close, go);
-      const foot = el("div", "light-music-foot");
-      foot.append(meter, note, actions);
       dlg.append(el("h3", "ask-title", "Music"), el("p", "small muted light-music-intro", `Lights that move with the sound, which is only listened to, never kept or sent. ${several ? "Each room can have its own mood. " : ""}Stop puts each light back as it was.`), body, foot);
 
       function dress() {
         blocks.forEach((b) => b());
-        for (const b of [...source.children, ...style.children]) b.setAttribute("aria-pressed", String(b._is()));
+        source._dress();
+        style._dress();
         shiftBox.hidden = pick.style !== "pitch";
         setSlider(shift, pick.shift);
         sourceNote.textContent = pick.source === "computer" ? "Whatever plays here: music, films, a browser tab." : "What the room hears, from this computer\u2019s microphone.";
         styleNote.textContent = pick.style === "pitch" ? "All lights together: colour by how high the sound is for that music, brightness by how loud." : order().some((r) => r.ids.length > 1) ? "The lights of a room take turns, each its own colour: bass, mids, treble." : "A colour each for bass, mids and treble, whichever stands out.";
-        go.textContent = music.now ? "Stop" : "Start";
-        go.classList.toggle("accent", !music.now);
-        go.disabled = busy || (!music.now && !order().length);
-        meter.hidden = !music.now;
-        if (music.now) {
-          meter.firstChild.style.transform = `scaleX(${music.now.quiet ? 0 : Math.max(0.02, music.now.level)})`;
-          if (!note.classList.contains("cap-warn")) note.textContent = musicWords(music.now);
-        } else if (!note.classList.contains("cap-warn")) note.textContent = order().length ? "" : several ? "Choose a mood for a room to begin." : "Choose at least one light.";
+        if (shows.music) meter.firstChild.style.transform = `scaleX(${shows.music.quiet ? 0 : Math.max(0.02, shows.music.level)})`;
+        foot._dress();
       }
       dress();
-      musicPaint = dress;
-      askMusic();
-      dlg.addEventListener("close", () => { musicPaint = null; held = false; if (redraw) render(); });
+      dlg.addEventListener("close", openSheet(dress));
+    });
+  }
+
+  // ---------- theatre ----------
+
+  // Lights that take on the colours of what plays on this computer's screen.
+  const THEATRE_KEPT = "kagaz.lights.theatre";
+  const FEELS = [
+    ["subtle", "Subtle", "Pale and slow, at the edge of what you notice."],
+    ["vivid", "Vivid", "The film\u2019s colours in full, close behind it. Never flashing, but not for someone sensitive to changing light."],
+  ];
+  const SIDES = [["left", "Left"], ["whole", "Whole"], ["right", "Right"], ["off", "Off"]];
+  const sideOf = (v) => (SIDES.some(([id]) => id === v) ? v : "whole");
+
+  function theatreKept() {
+    let k = {};
+    try { k = JSON.parse(localStorage.getItem(THEATRE_KEPT)) || {}; } catch (_) {}
+    const picks = {};
+    for (const [room, r] of Object.entries(k.rooms && typeof k.rooms === "object" ? k.rooms : {})) {
+      if (!r) continue;
+      const sides = Object.entries(r.sides && typeof r.sides === "object" ? r.sides : {}).map(([id, v]) => [id, sideOf(v)]);
+      picks[room] = { feel: r.feel === "vivid" || r.feel === "off" ? r.feel : "subtle", bright: musicShift(r.bright), sides: Object.fromEntries(sides) };
+    }
+    return picks;
+  }
+  // As `musicPicks`; each light also has the side of the picture it shows.
+  function theatrePicks(kept, groups, now) {
+    const picks = {};
+    for (const [room, inside] of groups) {
+      const k = kept[room] || { feel: groups.length === 1 ? "subtle" : "off", bright: 0, sides: {} };
+      const p = { feel: k.feel === "off" && groups.length === 1 ? "subtle" : k.feel, bright: k.bright, sides: Object.fromEntries(inside.map((l) => [l.id, sideOf(k.sides[l.id])])) };
+      picks[room] = p;
+      if (!now) continue;
+      const on = now.rooms.find((r) => r.room === room);
+      if (!on) {
+        if (groups.length > 1) p.feel = "off";
+        continue;
+      }
+      Object.assign(p, { feel: on.feel, bright: musicShift(on.bright) });
+      for (const l of inside) p.sides[l.id] = takesPart(now, l) ? (now.sides.find(([id]) => id === l.id) || ["", "whole"])[1] : "off";
+    }
+    return picks;
+  }
+  const theatreOrder = (groups, picks) => groups
+    .map(([room, inside]) => {
+      const p = picks[room];
+      return { room, look: { feel: p.feel, bright: p.bright }, lights: p.feel === "off" ? [] : inside.filter((l) => p.sides[l.id] !== "off").map((l) => [l.id, p.sides[l.id]]) };
+    })
+    .filter((r) => r.lights.length);
+
+  function theatreWords(now) {
+    const playing = now.lights.filter(([, s]) => s === "playing").length;
+    const gone = now.lights.filter(([, s]) => s === "away").length;
+    if (!playing) return gone ? "The lights cannot be reached" : "Starting\u2026";
+    const n = `${playing} light${playing === 1 ? "" : "s"}`;
+    const text = {
+      waiting: `${n} waiting for the first picture`,
+      playing: `${n} following the screen`,
+      paused: `${n} glowing softly while the picture stands still`,
+      black: `${n} glowing softly: the picture is all black. Some streaming apps do not let others see their films.`,
+    }[now.now];
+    return `${text}${gone ? ` \u00b7 ${gone} not reachable` : ""}`;
+  }
+  const seen = (t) => `hsl(${Math.round(t.hue)} ${Math.round(t.strength * 100)}% ${Math.round(8 + t.light * 52)}%)`;
+
+  function theatreSheet() {
+    KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "light-sheet", "light-music-sheet");
+      const kept = theatreKept(), groups = musicRooms(), several = groups.length > 1;
+      const picks = theatrePicks(kept, groups, shows.theatre);
+      const order = () => theatreOrder(groups, picks);
+      const body = el("div", "light-controls");
+      const changed = () => {
+        try { localStorage.setItem(THEATRE_KEPT, JSON.stringify({ rooms: { ...kept, ...picks } })); } catch (_) {}
+        dress();
+        if (shows.theatre) foot._apply();
+      };
+      sheetBlock(body, "Picture", el("p", "small muted light-music-note", "What plays on this computer\u2019s screen. At Start your desktop asks which screen or window to share; share the one the film is on."));
+      const blocks = groups.map(([room, inside]) => {
+        const p = picks[room], title = roomTitle(room, !several);
+        const feel = sheetTabs(several ? `Feel in ${title}` : "Feel", [...(several ? [["off", "Off"]] : []), ...FEELS.map(([id, name]) => [id, name])], p, "feel", changed);
+        const feelNote = el("p", "small muted light-music-note");
+        feelNote.setAttribute("aria-live", "polite");
+        const brightness = sheetBrightness(several ? `Brightness in ${title}` : "Brightness", p, changed);
+        // Which side of the picture each light shows.
+        const which = el("details", "light-music-which"), summary = el("summary", ""), list = el("div", "light-music-lights");
+        const tabs = inside.map((l) => {
+          const t = sheetTabs(`What ${l.name} shows`, SIDES, p.sides, l.id, changed), line = el("div", "light-side");
+          line.append(el("span", "light-words", l.name), t);
+          list.appendChild(line);
+          return t;
+        });
+        which.append(summary, el("p", "small muted light-music-note", "A light to the left of the screen can show its left side, one to the right its right."), list);
+        sheetBlock(body, several ? title : "Feel", feel, feelNote, brightness.box, which);
+        let ranged = "";
+        async function range() {
+          const look = { feel: p.feel, bright: p.bright }, as = JSON.stringify(look);
+          if (as === ranged) return;
+          ranged = as;
+          try {
+            const [lo, hi] = await invoke("lights_theatre_range", { look });
+            if (as === ranged) brightness.note.textContent = `${lo}% in the dark, up to ${hi}% in bright scenes.`;
+          } catch (_) { ranged = ""; }
+        }
+        return () => {
+          const f = FEELS.find(([id]) => id === p.feel), n = inside.filter((l) => p.sides[l.id] !== "off").length;
+          brightness.box.hidden = which.hidden = !f;
+          feel._dress();
+          tabs.forEach((t) => t._dress());
+          setSlider(brightness.slider, p.bright);
+          feelNote.textContent = f ? f[2] : "Its lights stay as they are.";
+          summary.textContent = n !== inside.length ? `${n} of ${inside.length} lights` : n === 1 ? "Side of the picture" : n === 2 ? "Both lights" : `All ${n} lights`;
+          if (f) range();
+        };
+      });
+      const live = el("div", "light-scale light-seen");
+      live.setAttribute("aria-hidden", "true");
+      const foot = sheetFoot(finish, live, {
+        now: () => shows.theatre, words: theatreWords, any: () => order().length > 0, none: several ? "Choose a feel for a room to begin." : "Choose at least one light.",
+        send: () => invoke("lights_theatre_set", { rooms: order() }), waiting: "Choose the screen or window in your desktop\u2019s own dialog.", dress: () => dress(),
+      });
+      dlg.append(el("h3", "ask-title", "Theatre"), el("p", "small muted light-music-intro", "Lights that take on the colours of a film. The picture is only looked at, never kept or sent. Stop puts each light back as it was."), body, foot);
+
+      function dress() {
+        blocks.forEach((b) => b());
+        if (shows.theatre) {
+          const t = shows.theatre.tints;
+          live.style.background = `linear-gradient(to right, ${[t.left, t.whole, t.right].map(seen).join(", ")})`;
+        }
+        foot._dress();
+      }
+      dress();
+      dlg.addEventListener("close", openSheet(dress));
     });
   }
 
@@ -1624,7 +1794,7 @@ const KagazLights = (() => {
     later();
   }
   document.addEventListener("visibilitychange", () => {
-    if (visible()) { askMusic(); refresh(); accountLater(); }
+    if (visible()) { askShows(); refresh(); accountLater(); }
     else clearTimeout(accountTimer);
   });
 
@@ -1673,7 +1843,7 @@ const KagazLights = (() => {
     }
     await Promise.all([loadSchedules(), askDaylight()]);
     render();
-    askMusic();
+    askShows();
     refresh();
     syncAccount().finally(accountLater);
     if (Date.now() - lastScan > 2 * 60 * 1000) rescan();
@@ -1703,7 +1873,8 @@ const KagazLights = (() => {
 
   $("lights-rescan").addEventListener("click", rescan);
   $("lights-music").querySelector(".light-music-open").addEventListener("click", musicSheet);
-  $("lights-music").querySelector(".light-music-stop").addEventListener("click", stopMusic);
+  $("lights-theatre").querySelector(".light-music-open").addEventListener("click", theatreSheet);
+  document.querySelectorAll("#lights .light-music-stop").forEach((b) => b.addEventListener("click", stopShow));
   $("lights-connect").querySelector("button").addEventListener("click", () => connect());
   $("lights-empty-connect").addEventListener("click", () => connect());
   $("lights-more").addEventListener("click", () => connect());

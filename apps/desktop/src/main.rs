@@ -2225,10 +2225,12 @@ pub fn run() {
             lights::lights_daylight_look,
             lights::lights_daylight_set,
             lights::light_daylight_resume,
-            lights::lights_music,
+            lights::lights_shows,
             lights::lights_music_scale,
             lights::lights_music_set,
-            lights::lights_music_stop,
+            lights::lights_theatre_range,
+            lights::lights_theatre_set,
+            lights::lights_show_stop,
             fans::fans_saved,
             fans::fans_scan,
             fans::fans_bluetooth_ready,
@@ -2403,7 +2405,7 @@ pub fn run() {
             // go of the fans (a kept connection would block them).
             if let tauri::RunEvent::Exit = event {
                 fans::close_links();
-                lights::end_music(std::time::Duration::from_secs(8));
+                lights::end_show(std::time::Duration::from_secs(8));
                 #[cfg(not(mobile))]
                 share::shutdown(app);
                 if let Some(state) = app.try_state::<CameraState>() {

@@ -19,6 +19,10 @@ pub mod wipro_sidecar;
 pub mod wipro_android;
 /// Lights that move with the sound.
 pub mod music;
+/// Lights that take on the colours of a film.
+pub mod theatre;
+mod seat;
+pub use seat::{Place, Standing};
 /// Lights that follow the sun.
 pub mod daylight;
 pub mod store;
