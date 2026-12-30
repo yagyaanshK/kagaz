@@ -405,6 +405,12 @@ pub fn lights_music() -> Playing {
     Playing { can: music::available(), now, returning }
 }
 
+/// The hues a look shows, from the lowest sounds to the highest.
+#[tauri::command]
+pub fn lights_music_scale(look: Look) -> Vec<u16> {
+    look.scale()
+}
+
 /// The lights of one room to take part, and how they look.
 #[derive(Deserialize)]
 pub struct MusicRoom {

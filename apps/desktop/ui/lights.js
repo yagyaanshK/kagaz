@@ -447,13 +447,31 @@ const KagazLights = (() => {
     const picks = {};
     for (const [room, r] of Object.entries(of)) {
       // Rave is chosen anew each time, its warning in sight.
-      if (r) picks[room] = { mood: r.mood === "party" || r.mood === "off" ? r.mood : "relaxed", out: Array.isArray(r.out) ? r.out : [] };
+      if (r) picks[room] = { mood: r.mood === "party" || r.mood === "off" ? r.mood : "relaxed", out: Array.isArray(r.out) ? r.out : [], ...musicColours(r) };
     }
-    return { source: k.source === "microphone" ? "microphone" : "computer", style: k.style === "bands" ? "bands" : "pitch", rooms: picks };
+    return { source: k.source === "microphone" ? "microphone" : "computer", style: k.style === "bands" ? "bands" : "pitch", shift: musicShift(k.shift), rooms: picks };
   }
+  // What was kept or is going on, made whole.
+  const musicShift = (v) => (Number.isFinite(v) ? Math.max(-100, Math.min(100, Math.round(v))) : 0);
+  function musicColours(r) {
+    const own = Array.isArray(r.own) && r.own.length === 3 && r.own.every((h) => Number.isInteger(h) && h >= 0 && h < 360) ? r.own.slice() : [0, 35, 220];
+    return { colours: PALETTES.some(([id]) => id === r.colours) ? r.colours : "mood", own };
+  }
+  // The colours to choose from, whatever the mood; the hues only draw the choice.
+  const PALETTES = [
+    ["mood", "Mood\u2019s own", null],
+    ["sunset", "Sunset", [38, 8, 325]],
+    ["ocean", "Ocean", [170, 215, 270]],
+    ["rainbow", "Rainbow", [0, 60, 120, 200, 280]],
+    ["own", "My colours", null],
+  ];
+  const MOOD_HUES = { relaxed: [24, 35, 46], party: [170, 242, 315], rave: [120, 220, 320] };
+  const hues = (l) => `linear-gradient(to right, ${l.map((h) => colour({ hue: h, strength: 90 })).join(", ")})`;
+  // One each for bass, mids and treble, side by side.
+  const blocksOf = (l) => `linear-gradient(to right, ${l.flatMap((h, i) => [i, i + 1].map((n) => `${colour({ hue: h, strength: 90 })} ${((n / l.length) * 100).toFixed(1)}%`)).join(", ")})`;
   const MOODS = [
-    ["relaxed", "Relaxed", "Warm, soft colours that drift slowly."],
-    ["party", "Party", "Teal, violet and pink that follow the music at an easy pace."],
+    ["relaxed", "Relaxed", "Soft, and drifting slowly."],
+    ["party", "Party", "Livelier, following the music at an easy pace."],
     ["rave", "Rave", "Full colours, fast and strong. Fast coloured light can bring on seizures: only when it is fine for everyone here."],
   ];
   const keepMusic = (m) => { try { localStorage.setItem(MUSIC_KEPT, JSON.stringify(m)); } catch (_) {} };
@@ -471,19 +489,21 @@ const KagazLights = (() => {
   function musicPicks(kept, groups, now) {
     const picks = {};
     for (const [room, inside] of groups) {
-      const k = kept.rooms[room] || { mood: groups.length === 1 ? "relaxed" : "off", out: [] };
-      picks[room] = { mood: k.mood === "off" && groups.length === 1 ? "relaxed" : k.mood, out: new Set(k.out.filter((id) => inside.some((l) => l.id === id))) };
+      const k = kept.rooms[room] || { mood: groups.length === 1 ? "relaxed" : "off", out: [], ...musicColours({}) };
+      picks[room] = { mood: k.mood === "off" && groups.length === 1 ? "relaxed" : k.mood, out: new Set(k.out.filter((id) => inside.some((l) => l.id === id))), colours: k.colours, own: k.own.slice() };
       if (!now) continue;
       const on = now.rooms.find((r) => r.room === room);
       picks[room].mood = on ? on.mood : groups.length === 1 ? picks[room].mood : "off";
+      if (on) Object.assign(picks[room], musicColours({ ...on, own: on.colours === "own" ? on.own : k.own }));
       if (on) picks[room].out = new Set(inside.filter((l) => !inMusic(l)).map((l) => l.id));
       if (on && picks[room].out.size === inside.length) picks[room].out.clear();
     }
     return picks;
   }
   // The rooms as the app side takes them.
-  const musicOrder = (groups, picks, style) => groups
-    .map(([room, inside]) => ({ room, ids: picks[room].mood === "off" ? [] : inside.filter((l) => !picks[room].out.has(l.id)).map((l) => l.id), look: { style, mood: picks[room].mood } }))
+  const musicLook = (p, pick) => ({ style: pick.style, mood: p.mood, colours: p.colours, own: p.own, shift: pick.shift });
+  const musicOrder = (groups, picks, pick) => groups
+    .map(([room, inside]) => ({ room, ids: picks[room].mood === "off" ? [] : inside.filter((l) => !picks[room].out.has(l.id)).map((l) => l.id), look: musicLook(picks[room], pick) }))
     .filter((r) => r.ids.length);
 
   // The mood, or each room's when they differ.
@@ -555,10 +575,10 @@ const KagazLights = (() => {
     KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet", "light-sheet", "light-music-sheet");
       const kept = musicKept(), groups = musicRooms(), several = groups.length > 1;
-      const pick = { source: kept.source, style: kept.style };
-      if (music.now) Object.assign(pick, { source: music.now.source, style: (music.now.rooms[0] || pick).style });
+      const pick = { source: kept.source, style: kept.style, shift: kept.shift };
+      if (music.now) Object.assign(pick, { source: music.now.source, style: (music.now.rooms[0] || pick).style, shift: musicShift((music.now.rooms[0] || pick).shift) });
       const picks = musicPicks(kept, groups, music.now);
-      const order = () => musicOrder(groups, picks, pick.style);
+      const order = () => musicOrder(groups, picks, pick);
 
       const body = el("div", "light-controls");
       const block = (name, ...parts) => {
@@ -568,7 +588,7 @@ const KagazLights = (() => {
         return d;
       };
       // Rooms not listed now keep what was chosen for them.
-      const keep = () => keepMusic({ ...pick, rooms: { ...kept.rooms, ...Object.fromEntries(Object.entries(picks).map(([room, k]) => [room, { mood: k.mood, out: [...k.out] }])) } });
+      const keep = () => keepMusic({ ...pick, rooms: { ...kept.rooms, ...Object.fromEntries(Object.entries(picks).map(([room, k]) => [room, { mood: k.mood, out: [...k.out], colours: k.colours, own: k.own }])) } });
       // While it goes on, a change shows at once; the other rooms go on.
       const changed = () => { keep(); dress(); if (music.now) apply(); };
       const tabs = (label, options, on, key) => {
@@ -602,8 +622,53 @@ const KagazLights = (() => {
         const list = el("div", "light-music-lights");
         for (const l of inside) list.appendChild(row(l.name, !p.out.has(l.id), (v) => { if (v) p.out.delete(l.id); else p.out.add(l.id); changed(); }));
         which.append(summary, list);
-        block(several ? title : "Mood", mood, moodNote, which);
+        // Its colours, and below them which sounds get which.
+        const palettes = el("div", "light-picks light-palettes");
+        palettes.setAttribute("role", "group");
+        palettes.setAttribute("aria-label", several ? `Colours in ${title}` : "Colours");
+        for (const [id, name] of PALETTES) {
+          const b = el("button", "light-pick-white");
+          b.type = "button";
+          b.append(el("span", "light-palette"), el("span", "", name));
+          b._id = id;
+          b.addEventListener("click", () => { p.colours = id; changed(); });
+          palettes.appendChild(b);
+        }
+        const own = el("div", "light-own");
+        const each = ["Bass", "Mids", "Treble"].map((name, i) => {
+          const s = slider("light-hue", several ? `${name} colour in ${title}` : `${name} colour`, 0, 359, (v) => { p.own[i] = v; changed(); });
+          const line = el("div", "light-own-row");
+          line.append(el("span", "light-words", name), s);
+          own.appendChild(line);
+          return s;
+        });
+        const strip = el("div", "light-scale"), ends = el("p", "small muted light-curve-times");
+        strip.setAttribute("aria-hidden", "true");
+        let scaled = "", asked = 0;
+        async function scale() {
+          const look = musicLook(p, pick), as = JSON.stringify(look);
+          if (as === scaled) return;
+          scaled = as;
+          const mine = ++asked;
+          try {
+            const l = await invoke("lights_music_scale", { look });
+            if (mine === asked) strip.style.background = pick.style === "bands" ? blocksOf(l) : hues(l);
+          } catch (_) { scaled = ""; }
+        }
+        const colours = el("div", "light-block light-music-colours");
+        colours.append(el("span", "light-label", "Colours"), palettes, own, strip, ends);
+        block(several ? title : "Mood", mood, moodNote, colours, which);
         return () => {
+          colours.hidden = p.mood === "off";
+          own.hidden = p.colours !== "own";
+          for (const b of palettes.children) {
+            b.setAttribute("aria-pressed", String(b._id === p.colours));
+            const l = b._id === "mood" ? MOOD_HUES[p.mood] : b._id === "own" ? null : PALETTES.find(([id]) => id === b._id)[2];
+            b.firstChild.style.background = l ? hues(l) : blocksOf(p.own);
+          }
+          each.forEach((s, i) => setSlider(s, p.own[i]));
+          ends.replaceChildren(...(pick.style === "bands" ? ["Bass", "Mids", "Treble"] : ["Low sounds", "High sounds"]).map((w) => el("span", "", w)));
+          if (!colours.hidden) scale();
           const m = MOODS.find(([id]) => id === p.mood), n = inside.length - p.out.size;
           for (const b of mood.children) b.setAttribute("aria-pressed", String(b._is()));
           moodNote.textContent = m ? m[2] : "Its lights stay as they are.";
@@ -615,7 +680,12 @@ const KagazLights = (() => {
       });
       const style = tabs("Style", [["pitch", "Colour by pitch"], ["bands", "Bass, mids, treble"]], pick, "style");
       const styleNote = el("p", "small muted light-music-note");
-      block("Style", style, styleNote);
+      // By pitch, the colours can lean to those of the low or the high sounds.
+      const shift = slider("light-shift", "Shift the colours", -100, 100, (v) => { pick.shift = Math.abs(v) < 6 ? 0 : v; changed(); });
+      const shiftBox = el("div", "light-block"), shiftEnds = el("p", "small muted light-curve-times");
+      shiftEnds.append(el("span", "", "More low-sound colours"), el("span", "", "More high-sound colours"));
+      shiftBox.append(el("span", "light-label", "Shift"), shift, shiftEnds);
+      block("Style", style, styleNote, shiftBox);
       const meter = el("div", "light-music-meter");
       meter.setAttribute("aria-hidden", "true");
       meter.appendChild(el("span"));
@@ -662,8 +732,10 @@ const KagazLights = (() => {
       function dress() {
         blocks.forEach((b) => b());
         for (const b of [...source.children, ...style.children]) b.setAttribute("aria-pressed", String(b._is()));
+        shiftBox.hidden = pick.style !== "pitch";
+        setSlider(shift, pick.shift);
         sourceNote.textContent = pick.source === "computer" ? "Whatever plays here: music, films, a browser tab." : "What the room hears, from this computer\u2019s microphone.";
-        styleNote.textContent = pick.style === "pitch" ? "All lights together: colour by how high the sound is, brightness by how loud." : order().some((r) => r.ids.length > 1) ? "The lights of a room take turns, each its own colour: bass, mids, treble." : "A colour each for bass, mids and treble, whichever stands out.";
+        styleNote.textContent = pick.style === "pitch" ? "All lights together: colour by how high the sound is for that music, brightness by how loud." : order().some((r) => r.ids.length > 1) ? "The lights of a room take turns, each its own colour: bass, mids, treble." : "A colour each for bass, mids and treble, whichever stands out.";
         go.textContent = music.now ? "Stop" : "Start";
         go.classList.toggle("accent", !music.now);
         go.disabled = busy || (!music.now && !order().length);

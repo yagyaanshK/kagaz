@@ -9,7 +9,8 @@
 //! Three parts. [`Ear`] makes of the sound how loud it is, how its bass,
 //! middle and treble stand and how high it lies, each against the last
 //! few seconds, so quiet and loud music do the same.
-//! [`Lamp`] makes of that a colour and a brightness for each light. A
+//! [`Lamp`] makes of that a colour and a brightness for each light, from the
+//! [`Colours`] chosen. A
 //! thread for each light sends it the newest of them, without waiting for
 //! its answer as an ordinary change does.
 //!
@@ -18,9 +19,11 @@
 //! has bounds of its own that no sound can pass ([`Mood::bounds`]): how fast
 //! colour and brightness go, and how far. In every mood no light brightens
 //! more than twice a second (accessibility guidance, WCAG 2.3.1, sets the
-//! bound for flashing at three), nothing flashes on a beat, and none is red,
-//! the colour that harms most. They are applied in one place, last of all,
-//! in [`Lamp::step`].
+//! bound for flashing at three) and nothing flashes on a beat. Red harms most:
+//! it was left out at first, and is there since the owner chose so the same
+//! day, for every mood; a light comes and goes from it slowly enough that it
+//! cannot flash red either ([`RED_TURN`]). The bounds are applied in one place,
+//! last of all, in [`Lamp::step`].
 
 use super::wire::{Key, Link, Points, Trouble, Version, PORT};
 use super::{state, Numbers, State};
@@ -46,6 +49,10 @@ const EVERY: Duration = Duration::from_millis(200);
 const APART: f32 = 0.6;
 /// What counts as brightening or dimming, of 1000.
 const NOTABLE: f32 = 100.0;
+/// This near to red, in degrees, a hue turns no faster than this a second: to
+/// red and away again then takes over half a second.
+const RED_NEAR: f32 = 35.0;
+const RED_TURN: f32 = 90.0;
 
 /// How the lights feel, from the calmest to the strongest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,12 +66,48 @@ pub enum Mood {
     Rave,
 }
 
+/// Which colours, whatever the mood; how strong they are stays the mood's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Colours {
+    /// The mood's own.
+    #[default]
+    Mood,
+    /// Amber, red-orange, pink.
+    Sunset,
+    /// Teal, blue, violet.
+    Ocean,
+    /// From red for the lowest to violet for the highest.
+    Rainbow,
+    /// Those of [`Look::own`].
+    Own,
+}
+
+/// Hues in degrees. They may lie below 0 or above 360, so that going from one
+/// to the next is always a plain way up or down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hues {
+    /// For the lowest, the middle and the highest pitch; the others between.
+    path: [f32; 3],
+    /// For bass, middle and treble.
+    bands: [f32; 3],
+}
+
+impl Hues {
+    fn at(&self, pitch: f32) -> f32 {
+        let [a, b, c] = self.path;
+        if pitch < 0.5 { a + (b - a) * pitch * 2.0 } else { b + (c - b) * (pitch * 2.0 - 1.0) }
+    }
+    /// The least and the most.
+    fn ends(&self) -> (f32, f32) {
+        let all = || self.path.into_iter().chain(self.bands);
+        (all().fold(f32::MAX, f32::min), all().fold(f32::MIN, f32::max))
+    }
+}
+
 /// What a mood keeps to.
 struct Bounds {
-    /// Bass, middle and treble; a sound's pitch goes from the first of
-    /// `hues` to the last. All go up, so gliding never passes red.
-    bands: [f32; 3],
-    hues: (f32, f32),
+    hues: Hues,
     /// How strong its colours are, of 1000.
     colour: u16,
     /// Brightness, of 1000.
@@ -81,11 +124,11 @@ impl Mood {
     fn bounds(self) -> Bounds {
         match self {
             // Candle to gold.
-            Mood::Relaxed => Bounds { bands: [24.0, 35.0, 46.0], hues: (24.0, 46.0), colour: 600, bright: (350.0, 600.0), turn: 6.0, glide: 60.0, ease: 1.2 },
+            Mood::Relaxed => Bounds { hues: Hues { path: [24.0, 35.0, 46.0], bands: [24.0, 35.0, 46.0] }, colour: 600, bright: (350.0, 600.0), turn: 6.0, glide: 60.0, ease: 1.2 },
             // Teal, violet, pink.
-            Mood::Party => Bounds { bands: [315.0, 170.0, 265.0], hues: (170.0, 315.0), colour: 800, bright: (300.0, 800.0), turn: 60.0, glide: 300.0, ease: 0.5 },
+            Mood::Party => Bounds { hues: Hues { path: [170.0, 242.5, 315.0], bands: [315.0, 170.0, 265.0] }, colour: 800, bright: (300.0, 800.0), turn: 60.0, glide: 300.0, ease: 0.5 },
             // Green, blue, hot pink.
-            Mood::Rave => Bounds { bands: [320.0, 120.0, 230.0], hues: (120.0, 320.0), colour: 1000, bright: (150.0, 1000.0), turn: 200.0, glide: 1600.0, ease: 0.12 },
+            Mood::Rave => Bounds { hues: Hues { path: [120.0, 220.0, 320.0], bands: [320.0, 120.0, 230.0] }, colour: 1000, bright: (150.0, 1000.0), turn: 200.0, glide: 1600.0, ease: 0.12 },
         }
     }
 }
@@ -112,6 +155,55 @@ pub enum Style {
 pub struct Look {
     pub style: Style,
     pub mood: Mood,
+    #[serde(default)]
+    pub colours: Colours,
+    /// Hues of one's own for bass, middle and treble, in degrees.
+    #[serde(default)]
+    pub own: [u16; 3],
+    /// By pitch, more of the low sounds' colours (to -100) or of the high
+    /// ones' (to 100).
+    #[serde(default)]
+    pub shift: i8,
+}
+
+impl Look {
+    /// Its mood's bounds, with the colours chosen.
+    fn bounds(&self) -> Bounds {
+        let b = self.mood.bounds();
+        let path = match self.colours {
+            Colours::Mood => return b,
+            Colours::Sunset => [38.0, 8.0, -35.0],
+            Colours::Ocean => [170.0, 215.0, 270.0],
+            Colours::Rainbow => [0.0, 140.0, 280.0],
+            Colours::Own => {
+                // From each to the next the short way round.
+                let [a, m, t] = self.own.map(|h| (h % 360) as f32);
+                let way = |from: f32, to: f32| (to - from + 180.0).rem_euclid(360.0) - 180.0;
+                [a, a + way(a, m), a + way(a, m) + way(m, t)]
+            }
+        };
+        // Relaxed's own strength is for its candlelight; a red would be pink.
+        Bounds { hues: Hues { path, bands: path }, colour: b.colour.max(800), ..b }
+    }
+    /// Where a pitch from 0 to 1 stands once shifted; the ends stay.
+    fn shifted(&self, pitch: f32) -> f32 {
+        let half = 0.5 + 0.35 * f32::from(self.shift.clamp(-100, 100)) / 100.0;
+        pitch / ((1.0 / half - 2.0) * (1.0 - pitch) + 1.0)
+    }
+    /// The hues to show for its sounds, from the lowest to the highest: many
+    /// by pitch, else one each for bass, middle and treble.
+    pub fn scale(&self) -> Vec<u16> {
+        let hues = self.bounds().hues;
+        match self.style {
+            Style::Pitch => (0..=48).map(|i| wheel(hues.at(self.shifted(i as f32 / 48.0)))).collect(),
+            Style::Bands => hues.bands.map(wheel).to_vec(),
+        }
+    }
+}
+
+/// A hue as a light takes it, from 0 to 359.
+fn wheel(hue: f32) -> u16 {
+    hue.round().rem_euclid(360.0) as u16
 }
 
 /// What a light is told: its hue, and its strength and brightness of 1000.
@@ -124,7 +216,7 @@ struct Shade {
 
 // ---------- listening ----------
 
-/// What the sound is like now; all from 0 to 1.
+/// What the sound is like now; all but the pitch from 0 to 1.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Heard {
     /// Nothing to speak of is playing.
@@ -132,6 +224,7 @@ struct Heard {
     level: f32,
     /// Bass, middle, treble.
     bands: [f32; 3],
+    /// How high it lies, in octaves.
     pitch: f32,
 }
 
@@ -166,7 +259,6 @@ struct Ear {
     hush: f32,
     level: Range,
     bands: [Range; 3],
-    pitch: Range,
 }
 
 impl Ear {
@@ -177,10 +269,9 @@ impl Ear {
             hann: (0..WINDOW).map(|i| 0.5 - 0.5 * circle(i).cos()).collect(),
             turns: (0..WINDOW / 2).map(|i| (circle(i).cos(), -circle(i).sin())).collect(),
             hush: if source == Source::Computer { 0.0005 } else { 0.004 },
-            // In decibels, and in octaves.
+            // In decibels.
             level: Range::new(9.0),
             bands: [Range::new(9.0), Range::new(9.0), Range::new(9.0)],
-            pitch: Range::new(1.0),
         }
     }
 
@@ -217,7 +308,7 @@ impl Ear {
             quiet: false,
             level: self.level.place(db(loud * loud)),
             bands: [b.place(db(power[0])), m.place(db(power[1])), t.place(db(power[2]))],
-            pitch: self.pitch.place(high / all.max(1e-9)),
+            pitch: high / all.max(1e-9),
         }
     }
 }
@@ -284,7 +375,45 @@ impl Calm {
     }
 }
 
+/// Where a pitch stands among those of the last while: 0.5 with half of them
+/// below it. Music mostly stays near its own middle; taken so, each colour has
+/// its turn, about as long as the others.
+struct Standings {
+    now: Option<f32>,
+    /// One each [`Standings::EACH`] steps.
+    past: VecDeque<f32>,
+    step: usize,
+}
+
+impl Standings {
+    const EACH: usize = 5;
+
+    fn new() -> Standings {
+        Standings { now: None, past: VecDeque::new(), step: 0 }
+    }
+    /// The next step's pitch, smoothed over `over` seconds first: only what is
+    /// left after that can be seen, so that is what is compared.
+    fn place(&mut self, pitch: f32, over: f32) -> f32 {
+        let was = self.now.unwrap_or(pitch);
+        let v = was + (pitch - was) * (1.0 - (-STEP / over).exp());
+        self.now = Some(v);
+        if self.step.is_multiple_of(Self::EACH) {
+            self.past.push_back(v);
+        }
+        self.step += 1;
+        let keep = ((over * 8.0).clamp(10.0, 90.0) / STEP) as usize / Self::EACH;
+        self.past.drain(..self.past.len().saturating_sub(keep));
+        let n = self.past.len() as f32;
+        let mean = self.past.iter().sum::<f32>() / n;
+        let spread = (self.past.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n).sqrt();
+        // A steady sound does not have its smallest wavering blown up.
+        let near = (spread * 0.15).max(0.03);
+        self.past.iter().map(|x| 0.5 + 0.5 * ((v - x) / near).tanh()).sum::<f32>() / n
+    }
+}
+
 struct Lamp {
+    pitch: Standings,
     hue: f32,
     strength: f32,
     bright: f32,
@@ -295,42 +424,57 @@ struct Lamp {
 
 /// What the lights rest at while nothing plays: low, in the mood's middle.
 fn rest(b: &Bounds) -> (f32, f32) {
-    ((b.hues.0 + b.hues.1) / 2.0, 380.0)
+    (b.hues.path[1], 380.0)
 }
 
 impl Lamp {
     fn new(look: &Look) -> Lamp {
-        let b = look.mood.bounds();
+        let b = look.bounds();
         let (hue, bright) = rest(&b);
-        Lamp { hue, bright, strength: b.colour as f32, to: (hue, bright), calm: Calm { rising: false, end: bright, since: APART } }
+        Lamp { pitch: Standings::new(), hue, bright, strength: b.colour as f32, to: (hue, bright), calm: Calm { rising: false, end: bright, since: APART } }
     }
 
     /// The next [`STEP`] seconds, for the light `at` of the `of` in its room.
     fn step(&mut self, h: &Heard, look: &Look, at: usize, of: usize) -> Shade {
-        let b = look.mood.bounds();
-        let (hue, loud) = match look.style {
-            Style::Pitch => (b.hues.0 + h.pitch * (b.hues.1 - b.hues.0), h.level),
+        let b = look.bounds();
+        let ends = b.hues.ends();
+        // The same hue, counted from where the colours now are: from others
+        // it goes the short way round.
+        let middle = (ends.0 + ends.1) / 2.0;
+        let round = if (self.hue - middle).abs() > 181.0 { ((self.hue - middle) / 360.0).round() * 360.0 } else { 0.0 };
+        self.hue -= round;
+        self.to.0 -= round;
+        // Wide colours at a slow mood take a while to go through, so it is
+        // the sound over that while that counts.
+        let over = b.ease.max((ends.1 - ends.0) / b.turn / 4.0);
+        let (hue, loud, ease) = match look.style {
+            _ if h.quiet => (0.0, 0.0, b.ease),
+            // Smoothed already; the rest rounds the corners, and keeps a slow
+            // mood from being pushed on to one end and left there.
+            Style::Pitch => (b.hues.at(look.shifted(self.pitch.place(h.pitch, over))), h.level, over / 3.0),
             // One light alone shows whichever stands out.
             Style::Bands if of == 1 => {
                 let w = h.bands.map(|v| (v + 0.05).powi(4));
-                (w.iter().zip(b.bands).map(|(w, hue)| w * hue).sum::<f32>() / w.iter().sum::<f32>(), h.level)
+                (w.iter().zip(b.hues.bands).map(|(w, hue)| w * hue).sum::<f32>() / w.iter().sum::<f32>(), h.level, b.ease)
             }
-            Style::Bands => (b.bands[at % 3], h.bands[at % 3]),
+            Style::Bands => (b.hues.bands[at % 3], h.bands[at % 3], b.ease),
         };
         let (hue, bright) = if h.quiet { rest(&b) } else { (hue, b.bright.0 + (b.bright.1 - b.bright.0) * loud) };
-        let near = 1.0 - (-STEP / b.ease).exp();
-        self.to.0 += (hue - self.to.0) * near;
-        self.to.1 += (bright - self.to.1) * near;
-        // The bounds, whatever came before. Coming from another mood's
-        // colours a light glides over at Party's pace, never jumps.
+        let near = |ease: f32| 1.0 - (-STEP / ease).exp();
+        self.to.0 += (hue - self.to.0) * near(ease);
+        self.to.1 += (bright - self.to.1) * near(b.ease);
+        // The bounds, whatever came before. Coming from other colours a light
+        // glides over at Party's pace, never jumps.
         let outside = |v: f32, (lo, hi): (f32, f32)| v < lo - 0.5 || v > hi + 0.5;
-        let turn = if outside(self.hue, b.hues) { b.turn.max(60.0) } else { b.turn } * STEP;
+        let turn = if outside(self.hue, ends) { b.turn.max(60.0) } else { b.turn };
+        let from_red = (self.hue + 180.0).rem_euclid(360.0) - 180.0;
+        let turn = if from_red.abs() < RED_NEAR { turn.min(RED_TURN) } else { turn } * STEP;
         let glide = if outside(self.bright, b.bright) { b.glide.max(300.0) } else { b.glide } * STEP;
         self.hue += (self.to.0 - self.hue).clamp(-turn, turn);
         self.strength += (b.colour as f32 - self.strength).clamp(-300.0 * STEP, 300.0 * STEP);
         let bright = self.bright + (self.to.1 - self.bright).clamp(-glide, glide);
         self.bright = self.calm.let_through(bright);
-        Shade { hue: self.hue.round() as u16, strength: self.strength.round() as u16, bright: self.bright.round() as u16 }
+        Shade { hue: wheel(self.hue), strength: self.strength.round() as u16, bright: self.bright.round() as u16 }
     }
 }
 
@@ -802,7 +946,37 @@ mod tests {
     use super::super::wire::stand_in;
     use super::*;
 
-    const FULL: Look = Look { style: Style::Pitch, mood: Mood::Rave };
+    const FULL: Look = plain(Style::Pitch, Mood::Rave);
+    const fn plain(style: Style, mood: Mood) -> Look {
+        Look { style, mood, colours: Colours::Mood, own: [0; 3], shift: 0 }
+    }
+    /// Every set of colours, and some of one's own: red among others, one all
+    /// round the wheel, one there and back.
+    fn sets() -> Vec<Look> {
+        let own = [[0, 60, 0], [0, 180, 0], [350, 120, 240], [10, 200, 30], [359, 1, 359]];
+        let of = |colours, own| Look { colours, own, ..FULL };
+        [Colours::Mood, Colours::Sunset, Colours::Ocean, Colours::Rainbow].map(|c| of(c, [0; 3])).into_iter().chain(own.map(|o| of(Colours::Own, o))).collect()
+    }
+    /// The hues one after another as a way without breaks at 0 and 360.
+    fn way(l: &[Shade]) -> Vec<f32> {
+        let mut at = l[0].hue as f32;
+        l.iter().map(|s| { at += (s.hue as f32 - at + 180.0).rem_euclid(360.0) - 180.0; at }).collect()
+    }
+    fn from_red(hue: f32) -> f32 {
+        ((hue + 180.0).rem_euclid(360.0) - 180.0).abs()
+    }
+    /// The most times it comes to red from well away within any one second.
+    fn reddenings(l: &[Shade]) -> usize {
+        let (mut away, mut came) = (false, Vec::new());
+        for (i, s) in l.iter().enumerate() {
+            match from_red(s.hue as f32) {
+                r if r > RED_NEAR => away = true,
+                r if r < 10.0 && std::mem::take(&mut away) => came.push(i),
+                _ => {}
+            }
+        }
+        came.iter().map(|a| came.iter().filter(|b| *b >= a && **b < a + (1.0 / STEP) as usize).count()).max().unwrap_or(0)
+    }
     /// So many lights of one room.
     struct Show(Vec<Lamp>);
     impl Show {
@@ -845,8 +1019,7 @@ mod tests {
         let mut ear = Ear::new(Source::Computer);
         let mut pitch = |hz: f32| (0..50).map(|i| ear.hear(&tone(hz, 0.2, i * HOP))).last().unwrap().pitch;
         let (low, high) = (pitch(150.0), pitch(3000.0));
-        assert!(low < 0.6 && high > 0.9, "{low} {high}");
-        assert!(pitch(150.0) < 0.1);
+        assert!((low - 150f32.log2()).abs() < 0.5 && (high - 3000f32.log2()).abs() < 0.5, "{low} {high}");
         let h = (0..10).map(|_| ear.hear(&[0; HOP * 2])).last().unwrap();
         assert!(h.quiet);
         // The room's own murmur is quiet to a microphone, not to the computer.
@@ -855,8 +1028,8 @@ mod tests {
     }
 
     /// The most a light changes within any one second.
-    fn most(l: &[Shade], f: fn(&Shade) -> u16) -> u16 {
-        l.windows((1.0 / STEP) as usize + 1).map(|w| w.iter().map(f).max().unwrap() - w.iter().map(f).min().unwrap()).max().unwrap()
+    fn most(l: &[f32]) -> f32 {
+        l.windows((1.0 / STEP) as usize + 1).map(|w| w.iter().copied().fold(f32::MIN, f32::max) - w.iter().copied().fold(f32::MAX, f32::min)).fold(0.0, f32::max)
     }
     /// The most times it gets brighter by a tenth within any one second.
     fn brightenings(l: &[Shade]) -> usize {
@@ -882,7 +1055,7 @@ mod tests {
                 let mut seen: Vec<Vec<Shade>> = vec![Vec::new(); lamps];
                 for i in 0..3000 {
                     let v = if i / every % 2 == 0 { 1.0 } else { 0.0 };
-                    let h = Heard { quiet: i / every % 7 == 6, level: v, bands: [v, 1.0 - v, v], pitch: v };
+                    let h = Heard { quiet: i / every % 7 == 6, level: v, bands: [v, 1.0 - v, v], pitch: 7.0 + 5.0 * v };
                     for (l, s) in show.step(&h, &look(i)).into_iter().enumerate() {
                         seen[l].push(s);
                     }
@@ -894,27 +1067,107 @@ mod tests {
 
     #[test]
     fn every_mood_keeps_to_its_bounds_whatever_the_sound() {
-        for mood in MOODS {
-            let b = mood.bounds();
-            let style = |i: usize| if i / 400 % 2 == 0 { Style::Pitch } else { Style::Bands };
-            worst(|i| Look { style: style(i), mood }, |l| {
-                assert!(l.iter().all(|s| (b.hues.0 as u16..=b.hues.1 as u16).contains(&s.hue)), "{mood:?}");
-                assert!(l.iter().all(|s| (b.bright.0 as u16..=b.bright.1 as u16).contains(&s.bright)), "{mood:?}");
-                assert!(most(l, |s| s.hue) as f32 <= b.turn + 1.0 && most(l, |s| s.bright) as f32 <= b.glide + 1.0, "{mood:?}");
-                assert!(brightenings(l) <= 2, "{mood:?}: {}", brightenings(l));
+        std::thread::scope(|t| {
+            for mood in MOODS {
+                for set in sets() {
+                    t.spawn(move || {
+                        let of = |i: usize| Look { mood, style: if i / 400 % 2 == 0 { Style::Pitch } else { Style::Bands }, shift: [0, 100, -100][i / 700 % 3], ..set };
+                        let (b, told) = (of(0).bounds(), format!("{:?}", of(0)));
+                        let (lo, hi) = b.hues.ends();
+                        worst(of, |l| {
+                            assert!(l.iter().all(|s| (s.hue as f32 - lo + 0.5).rem_euclid(360.0) <= hi - lo + 1.0), "{told}");
+                            assert!(l.iter().all(|s| (b.bright.0 as u16..=b.bright.1 as u16).contains(&s.bright)), "{told}");
+                            assert!(most(&way(l)) <= b.turn + 1.0 && most(&l.iter().map(|s| s.bright as f32).collect::<Vec<_>>()) <= b.glide + 1.0, "{told}");
+                            assert!(brightenings(l) <= 2 && reddenings(l) <= 2, "{told}: {} {}", brightenings(l), reddenings(l));
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn changing_the_mood_or_the_colours_glides() {
+        let sets = sets();
+        for every in [30, 77, 200, 500] {
+            worst(|i| Look { mood: MOODS[i / every % 3], ..sets[i / every % sets.len()] }, |l| {
+                assert!(way(l).windows(2).all(|w| (w[0] - w[1]).abs() <= 5.0));
+                assert!(l.windows(2).all(|w| w[0].bright.abs_diff(w[1].bright) <= 33 && w[0].strength.abs_diff(w[1].strength) <= 7));
+                assert!(brightenings(l) <= 2 && reddenings(l) <= 2);
             });
         }
     }
 
+    /// A made-up tune: a drum on each beat, a cymbal between, a melody and a
+    /// chord, in parts of so many seconds by turns low and high.
+    fn tune(seconds: usize, part: f32) -> Vec<Heard> {
+        let mut ear = Ear::new(Source::Computer);
+        let notes = [220.0, 262.0, 330.0, 440.0, 392.0, 330.0, 294.0, 523.0f32];
+        let mut noise = 1u32;
+        (0..seconds * 50).map(|hop| {
+            let sound: Vec<i16> = (0..HOP).flat_map(|i| {
+                let t = (hop * HOP + i) as f32 / RATE as f32;
+                let (beat, off) = (t % 0.5, (t + 0.25) % 0.5);
+                let wave = |hz: f32| (t * hz * 2.0 * std::f32::consts::PI).sin();
+                noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                let hiss = (noise >> 16) as f32 / 32768.0 - 1.0;
+                let note = notes[(t / 0.5) as usize * 5 % 8] * if t % (2.0 * part) > part { 2.0 } else { 1.0 };
+                let v = 0.4 * wave(60.0) * (-beat * 12.0).exp() + 0.1 * hiss * (-off * 25.0).exp() + 0.12 * (wave(note) + 0.5 * wave(note * 2.0) + 0.3 * wave(note * 3.0)) + 0.05 * (wave(110.0) + wave(165.0));
+                [(v * 30000.0) as i16; 2]
+            }).collect();
+            ear.hear(&sound)
+        }).collect()
+    }
+
     #[test]
-    fn changing_the_mood_neither_jumps_nor_passes_red() {
-        for every in [30, 77, 200, 500] {
-            worst(|i| Look { style: Style::Pitch, mood: MOODS[i / every % 3] }, |l| {
-                assert!(l.iter().all(|s| (24..=320).contains(&s.hue)));
-                assert!(l.windows(2).all(|w| w[0].hue.abs_diff(w[1].hue) <= 5 && w[0].bright.abs_diff(w[1].bright) <= 33 && w[0].strength.abs_diff(w[1].strength) <= 7));
-                assert!(brightenings(l) <= 2);
-            });
+    fn a_tune_shows_all_the_colours() {
+        let (quick, slow) = (tune(150, 8.0), tune(200, 25.0));
+        for (mood, colours) in MOODS.into_iter().flat_map(|m| [(m, Colours::Mood), (m, Colours::Sunset), (m, Colours::Rainbow)]) {
+            let look = Look { mood, colours, ..FULL };
+            let of = |look: Look| {
+                let mut lamp = Lamp::new(&look);
+                let (lo, hi) = look.bounds().hues.ends();
+                let tune = if (mood, colours) == (Mood::Relaxed, Colours::Rainbow) { &slow } else { &quick };
+                let mut thirds = [0.0f32; 3];
+                // Once it knows the tune.
+                for (i, h) in tune.iter().enumerate() {
+                    lamp.step(h, &look, 0, 1);
+                    if i >= 2500 {
+                        thirds[(((lamp.hue - lo) / (hi - lo) * 3.0) as usize).min(2)] += 1.0 / (tune.len() - 2500) as f32;
+                    }
+                }
+                if look.bounds().hues.path[0] > look.bounds().hues.path[2] { thirds.reverse() }
+                thirds
+            };
+            let plain = of(look);
+            println!("{mood:?} {colours:?}: {plain:.2?}, low {:.2?}, high {:.2?}", of(Look { shift: -100, ..look }), of(Look { shift: 100, ..look }));
+            // At six degrees a second Relaxed gets about half round the wheel
+            // in one part of a tune: it is only not to stay in one place.
+            if (mood, colours) == (Mood::Relaxed, Colours::Rainbow) {
+                assert!(plain.iter().all(|t| *t < 0.7), "{look:?} {plain:?}");
+            } else {
+                assert!(plain.iter().all(|t| *t > 0.1), "{look:?} {plain:?}");
+            }
+            assert!(of(Look { shift: -100, ..look })[0] > plain[0] + 0.1 && of(Look { shift: 100, ..look })[2] > plain[2] + 0.1, "{look:?}");
         }
+    }
+
+    #[test]
+    fn the_scale_goes_from_low_to_high() {
+        let look = |colours, own, style| Look { colours, own, style, ..FULL };
+        let ends = |l: Look| { let s = l.scale(); (s[0], s[24], s[48]) };
+        assert_eq!(ends(look(Colours::Rainbow, [0; 3], Style::Pitch)), (0, 140, 280));
+        assert_eq!(ends(look(Colours::Sunset, [0; 3], Style::Pitch)), (38, 8, 325));
+        // From blue to red the short way, past violet.
+        let own = look(Colours::Own, [240, 0, 60], Style::Pitch);
+        assert_eq!((ends(own), own.scale()[12]), ((240, 0, 60), 300));
+        assert_eq!(look(Colours::Own, [240, 0, 60], Style::Bands).scale(), [240, 0, 60]);
+        let (low, high) = (Look { shift: -100, ..own }, Look { shift: 100, ..own });
+        assert_eq!((ends(low).0, ends(low).2, ends(high).0, ends(high).2), (240, 60, 240, 60));
+        assert!(ends(low).1 < 300 && ends(high).1 > 30 && ends(high).1 < 60);
+        // What was kept before there were colours to choose still does.
+        let old: Look = serde_json::from_str(r#"{"style":"pitch","mood":"rave"}"#).unwrap();
+        assert_eq!(old, FULL);
     }
 
     #[test]
@@ -924,19 +1177,19 @@ mod tests {
             assert!(w[0].turn < w[1].turn && w[0].glide < w[1].glide && w[0].colour < w[1].colour && w[0].ease > w[1].ease);
             assert!(w[0].bright.1 - w[0].bright.0 < w[1].bright.1 - w[1].bright.0);
         }
-        // Relaxed is warm all through.
-        assert!(b[0].hues.0 >= 20.0 && b[0].hues.1 <= 50.0);
+        // Relaxed's own are warm all through.
+        assert!(b[0].hues.ends().0 >= 20.0 && b[0].hues.ends().1 <= 50.0);
     }
 
     #[test]
     fn it_moves_with_the_sound_and_rests_without() {
         for mood in MOODS {
-            let (b, look) = (mood.bounds(), Look { style: Style::Bands, mood });
+            let (b, look) = (mood.bounds(), plain(Style::Bands, mood));
             let mut show = Show::new(3, &look);
             let bass = Heard { quiet: false, level: 1.0, bands: [1.0, 0.0, 0.0], pitch: 1.0 };
             let s = (0..1000).map(|_| show.step(&bass, &look)).last().unwrap();
             assert!(s[0].bright as f32 > b.bright.1 - 3.0 && (s[1].bright as f32) < b.bright.0 + 3.0, "{s:?}");
-            assert!(s.iter().zip(b.bands).all(|(s, h)| (s.hue as f32 - h).abs() <= 1.0), "{s:?}");
+            assert!(s.iter().zip(b.hues.bands).all(|(s, h)| (s.hue as f32 - h).abs() <= 1.0), "{s:?}");
             let s = (0..1500).map(|_| show.step(&Heard { quiet: true, ..Heard::default() }, &look)).last().unwrap();
             assert!(s.iter().all(|s| (s.hue as f32 - rest(&b).0).abs() <= 1.0 && s.bright.abs_diff(380) <= 1), "{s:?}");
         }
@@ -1010,7 +1263,7 @@ mod tests {
         let parts = |rooms: &[(&str, Mood)]| -> Vec<Part> {
             rooms.iter().flat_map(|(room, mood)| {
                 let of = if *room == "Hall" { 0..2 } else { 2..3 };
-                bulbs[of.clone()].iter().zip(of).map(|(b, i)| Part { room: room.to_string(), look: Look { style: Style::Pitch, mood: *mood }, ..part(&i.to_string(), b.at, "3.3") }).collect::<Vec<_>>()
+                bulbs[of.clone()].iter().zip(of).map(|(b, i)| Part { room: room.to_string(), look: plain(Style::Pitch, *mood), ..part(&i.to_string(), b.at, "3.3") }).collect::<Vec<_>>()
             }).collect()
         };
         let hue = |i: usize| {

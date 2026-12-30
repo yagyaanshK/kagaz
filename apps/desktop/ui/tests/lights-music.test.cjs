@@ -37,9 +37,9 @@ test('with several rooms each is off until chosen, and only those on are sent', 
   assert.deepEqual(plain(groups.map(([r, x]) => [r, x.map((l) => l.id)])), [['Hall', ['a']], ['Den', ['c']]]);
   const picks = m.musicPicks(m.musicKept(), groups, null);
   assert.deepEqual([picks.Hall.mood, picks.Den.mood], ['off', 'off']);
-  assert.equal(m.musicOrder(groups, picks, 'pitch').length, 0);
+  assert.equal(m.musicOrder(groups, picks, { style: 'pitch', shift: 0 }).length, 0);
   picks.Den.mood = 'party';
-  assert.deepEqual(plain(m.musicOrder(groups, picks, 'bands')), [{ room: 'Den', ids: ['c'], look: { style: 'bands', mood: 'party' } }]);
+  assert.deepEqual(plain(m.musicOrder(groups, picks, { style: 'bands', shift: 0 })), [{ room: 'Den', ids: ['c'], look: { style: 'bands', mood: 'party', colours: 'mood', own: [0, 35, 220], shift: 0 } }]);
 });
 
 test('opened while it goes on, it shows what each room does now', () => {
@@ -73,4 +73,17 @@ test('a light that left the music is not in it', () => {
   assert.deepEqual(['a', 'b', 'c', 'd'].map((id) => m.inMusic({ id })), [false, false, true, false]);
   m.set(now({ lights: [['a', 'leaving']] }));
   assert.equal(m.inMusic({ id: 'a' }), false);
+});
+
+test('each room has colours of its own, kept and shown as they are', () => {
+  const kept = '{"shift":-240.4,"rooms":{"Hall":{"mood":"party","colours":"own","own":[10,20,300]},"Den":{"mood":"party","colours":"plaid","own":[1,2]}}}';
+  const m = music(kept, ['Hall', 'Den'], homes), k = m.musicKept();
+  assert.equal(k.shift, -100);
+  assert.deepEqual(plain([k.rooms.Hall.colours, k.rooms.Hall.own, k.rooms.Den.colours, k.rooms.Den.own]), ['own', [10, 20, 300], 'mood', [0, 35, 220]]);
+  const groups = m.musicRooms(), look = (picks) => plain(m.musicOrder(groups, picks, { style: 'pitch', shift: 30 }).map((r) => [r.room, r.look.colours, r.look.own, r.look.shift]));
+  assert.deepEqual(look(m.musicPicks(k, groups, null)), [['Hall', 'own', [10, 20, 300], 30], ['Den', 'mood', [0, 35, 220], 30]]);
+  // What goes on now counts; one's own colours are not lost by choosing others.
+  const going = now({ rooms: [{ room: 'Hall', mood: 'rave', style: 'pitch', colours: 'rainbow', own: [0, 0, 0], shift: 0 }], lights: [['a', 'playing']] });
+  m.set(going);
+  assert.deepEqual(look(m.musicPicks(k, groups, going)), [['Hall', 'rainbow', [10, 20, 300], 30]]);
 });

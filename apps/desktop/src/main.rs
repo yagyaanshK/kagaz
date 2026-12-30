@@ -2226,6 +2226,7 @@ pub fn run() {
             lights::lights_daylight_set,
             lights::light_daylight_resume,
             lights::lights_music,
+            lights::lights_music_scale,
             lights::lights_music_set,
             lights::lights_music_stop,
             fans::fans_saved,

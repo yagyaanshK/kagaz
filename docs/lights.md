@@ -218,10 +218,17 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   default changes. Nothing is kept or sent.
 - **Listening.** Every 20 ms, a 43 ms window: loudness, bass (30 to 250 Hz),
   mids (to 2 kHz), treble (to 10 kHz) and the middle of the spectrum for
-  pitch. Each is placed between the least and the
-  most of the last seconds, so soft and loud music do the same.
+  pitch. Loudness and the three are placed between the least and the
+  most of the last seconds, so soft and loud music do the same. The pitch is
+  placed by how much of the last while lay below it: music mostly stays near
+  its own middle, and so each colour still has its turn.
 - **Showing.** Colour by pitch, or a colour each for bass, mids and treble, the
   lights of a room taking turns however many there are; in one of three moods.
+- **Colours.** Each room's are the mood's own, Sunset, Ocean, Rainbow, or one's
+  own for bass, mids and treble; between two of these a light goes the short
+  way round the colour wheel. By pitch, Shift leans them to those of the low or
+  the high sounds. A strip shows which sounds get which. Chosen colours are at
+  least 80% strong, as a red at Relaxed's 60% would be pink.
 - **Rooms.** Each room has its own mood, or Off, in which its lights are not
   touched; within a room single lights can be left out. Rooms can be switched
   on, off or to another mood while the others go on without a break. With
@@ -232,15 +239,18 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
 
   | | Relaxed | Party | Rave |
   |---|---|---|---|
-  | Colours | candle to gold | teal, violet, pink | green, blue, hot pink |
+  | Its own colours | candle to gold | teal, violet, pink | green, blue, hot pink |
   | Strength of colour | 60% | 80% | 100% |
   | Brightness | 35 to 60% | 30 to 80% | 15 to 100% |
   | Hue turns at most, a second | 6 degrees | 60 | 200 |
   | Brightness changes at most, a second | 6% | 30% | 160% |
 
   In all of them a light brightens (by a tenth or more) at most twice a second,
-  under the three of WCAG 2.3.1; nothing flashes on a beat; no light is red;
-  and changing the mood glides over. Relaxed is the default. Rave shows its
+  under the three of WCAG 2.3.1; nothing flashes on a beat; and changing the
+  mood or the colours glides over. Red, the riskiest colour, can be chosen in
+  every mood (the owner's choice, 2026-12-30); within 35 degrees of it the hue
+  turns at most 90 degrees a second, so a light comes to red at most twice a
+  second. Relaxed is the default. Rave shows its
   warning and is never remembered: it is chosen anew each time. The bounds are
   for each light and lower the risk; they do not make Rave safe for someone
   sensitive to light.

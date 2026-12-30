@@ -1428,6 +1428,17 @@ dialog.light-music-sheet label.light-music-row, dialog.light-day-sheet label.lig
 .light-music-meter { height: 6px; margin: 12px 0 6px; border-radius: 3px; overflow: hidden; background: rgba(127, 127, 127, 0.25); }
 .light-music-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 0.2s linear; }
 
+/* Its colours: what to choose from, and which sounds get which. */
+.light-picks.light-palettes { flex-wrap: wrap; gap: 6px; }
+.light-picks.light-palettes .light-pick-white { flex: 1 1 30%; min-height: 58px; }
+.light-palette { width: 100%; max-width: 72px; height: 16px; border-radius: 8px; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15); }
+.light-scale { height: 16px; border-radius: 8px; background: rgba(127, 127, 127, 0.16); }
+.light-own { display: flex; flex-direction: column; gap: 8px; }
+.light-own-row { display: flex; align-items: center; gap: 12px; font-size: 14px; }
+.light-own-row .light-words { flex: 0 0 52px; }
+.light-own-row .light-slider { flex: 1 1 0; min-width: 0; height: 32px; }
+.light-shift { background: linear-gradient(to right, rgba(127, 127, 127, 0.4), rgba(127, 127, 127, 0.16) 50%, rgba(127, 127, 127, 0.4)); }
+
 /* Daylight: the day from midnight to midnight as the lights will show it. */
 .light-curve { position: relative; flex: none; height: 72px; border-radius: 12px; overflow: hidden; background: rgba(127, 127, 127, 0.16); }
 .light-curve svg { display: block; width: 100%; height: 100%; }
