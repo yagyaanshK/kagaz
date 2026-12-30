@@ -25,6 +25,8 @@ pub mod store;
 /// Folding an account's current lights into the saved stores (the shared
 /// reconcile behind the one-off sign-in and the app's background sync).
 pub mod sync;
+/// Onboarding a new bulb into the signed-in account (the pairing flow).
+pub mod pair;
 pub mod schedule;
 pub mod wire;
 /// The same lights over Bluetooth, from this computer's own adapter. Not on
