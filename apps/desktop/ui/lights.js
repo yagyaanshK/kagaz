@@ -695,7 +695,7 @@ const KagazLights = (() => {
   }
   function daylightWords() {
     const on = lights.filter(follows);
-    if (!on.length) return "Lights that follow the sun, from sunrise to bedtime";
+    if (!on.length) return daylight.curve.length ? "Lights that follow the sun, from sunrise to bedtime" : "Lights that follow the sun. Set where you are to see your day.";
     const n = on.filter(pausedUntil).length;
     const t = daylight.now;
     return `${on.length} light${on.length === 1 ? " follows" : "s follow"} the sun${t ? ` \u00b7 now ${toneName(t).toLowerCase()}, ${t.brightness}%` : ""}${n ? ` \u00b7 ${n} paused` : ""}`;
@@ -709,6 +709,7 @@ const KagazLights = (() => {
     box.classList.toggle("on", on);
     box.querySelector("p").textContent = daylightWords();
     box.querySelector("button").textContent = on ? "Change" : "Set up";
+    showDay(box.querySelector(".light-curve"), daylight);
   }
   async function askDaylight() {
     try { daylight = await invoke("lights_daylight"); } catch (_) { return; }
@@ -722,6 +723,18 @@ const KagazLights = (() => {
     const svg = make("svg", { viewBox: "0 0 96 100", preserveAspectRatio: "none" });
     curve.forEach((t, i) => svg.appendChild(make("rect", { x: i, y: 100 - Math.max(6, t.brightness * 0.94), width: 1.2, height: 100, fill: t.amber ? colour(t.amber) : white(t.cool) })));
     return svg;
+  }
+  // Fills a box with the day and a line where it is now, or hides it when
+  // Kagaz can't know the sun's times yet. Gives those times in words.
+  function showDay(box, v) {
+    box.hidden = !v.curve.length;
+    if (box.hidden) return [];
+    const now = new Date(), mark = el("span", "light-curve-now");
+    mark.style.left = `${((now.getHours() * 60 + now.getMinutes()) / 14.4).toFixed(2)}%`;
+    box.replaceChildren(dayPicture(v.curve), mark);
+    const words = [`Sunrise ${minuteText(v.sunrise)}`, `Sunset ${minuteText(v.sunset)}`, `Bedtime ${minuteText(v.set.bedtime)}`];
+    box.setAttribute("aria-label", `Your day: ${words.join(", ")}`);
+    return words;
   }
 
   function daylightSheet() {
@@ -746,15 +759,19 @@ const KagazLights = (() => {
       const picture = el("div", "light-curve");
       picture.setAttribute("role", "img");
       const times = el("p", "small muted light-curve-times");
-      block("Your day", picture, times);
+      // Without a place there is no sunrise to draw, so that is asked first.
+      const spot = placeForm("Save");
+      const spotNote = el("p", "small muted light-music-note", PLACE_WORDS);
+      const move = el("button", "link light-place-move", "Change where you are");
+      move.type = "button";
+      const askSpot = (open) => { spot.form.hidden = spotNote.hidden = !open; move.hidden = open; };
+      move.addEventListener("click", () => { askSpot(true); spot.focus(); });
+      spot.saved = () => { askSpot(false); look(); askDaylight(); };
+      block("Your day", picture, times, spotNote, spot.form, move);
+      askSpot(!place);
       function paintDay(v) {
-        picture.hidden = times.hidden = !v.curve.length;
-        if (!v.curve.length) return;
-        const now = new Date(), mark = el("span", "light-curve-now");
-        mark.style.left = `${((now.getHours() * 60 + now.getMinutes()) / 14.4).toFixed(2)}%`;
-        picture.replaceChildren(dayPicture(v.curve), mark);
-        const words = [`Sunrise ${minuteText(v.sunrise)}`, `Sunset ${minuteText(v.sunset)}`, `Bedtime ${minuteText(pick.bedtime)}`];
-        picture.setAttribute("aria-label", words.join(", "));
+        const words = showDay(picture, v);
+        times.hidden = !words.length;
         times.replaceChildren(...words.map((w) => el("span", "", w)));
       }
       let asked = 0;
@@ -823,7 +840,7 @@ const KagazLights = (() => {
         note.textContent = "";
         note.classList.remove("cap-warn");
         try {
-          if (d.on && !place && !(await askPlace())) { b.disabled = false; return; }
+          if (d.on && !spot.form.hidden && !(await spot.save())) { b.disabled = false; spot.focus(); return; }
           daylight = await invoke("lights_daylight_set", { daylight: d });
           finish(null);
           render();
@@ -1119,39 +1136,53 @@ const KagazLights = (() => {
     });
   }
 
-  // Ask for the home's latitude and longitude, for sunrise and sunset.
-  // Resolves true once a place is saved. The longitude is prefilled from the
-  // time zone (no network, no location permission).
+  // The home's latitude and longitude, for sunrise and sunset. The longitude is
+  // prefilled from the time zone (no network, no location permission).
+  const PLACE_WORDS = "Sunrise and sunset depend on where you are. Type your latitude and longitude \u2014 search your city's name with \u201clat long\u201d to find them. Kagaz keeps these only on this device.";
+  function placeForm(name, ...others) {
+    const lat = Object.assign(el("input"), { type: "number", step: "any", placeholder: "e.g. 28.6" });
+    const lon = Object.assign(el("input"), { type: "number", step: "any", placeholder: "e.g. 77.2" });
+    if (place) { lat.value = place.lat; lon.value = place.lon; }
+    else lon.value = (-new Date().getTimezoneOffset() / 4).toFixed(1); // rough east longitude from the time zone
+    const note = el("p", "small cap-warn"); note.hidden = true;
+    note.setAttribute("role", "status");
+    const field = (words, input) => { const l = el("label", "light-field", words); l.appendChild(input); return l; };
+    const save = el("button", "accent", name); save.type = "submit";
+    const actions = el("div", "actions"); actions.append(...others, save);
+    const form = el("form", "light-place-form");
+    form.noValidate = true;
+    form.append(field("Latitude", lat), field("Longitude", lon), note, actions);
+    const it = {
+      form,
+      saved: () => {},
+      focus: () => { lat.focus(); lat.scrollIntoView({ block: "center" }); },
+      // True once the place is kept; otherwise the form says why not.
+      async save() {
+        const la = parseFloat(lat.value), lo = parseFloat(lon.value);
+        note.hidden = true;
+        try {
+          if (!Number.isFinite(la) || !Number.isFinite(lo)) throw "Type both numbers.";
+          await invoke("lights_location_set", { lat: la, lon: lo });
+        } catch (e) { note.textContent = String(e); note.hidden = false; return false; }
+        place = { lat: la, lon: lo };
+        it.saved();
+        return true;
+      },
+    };
+    form.addEventListener("submit", (ev) => { ev.preventDefault(); it.save(); });
+    return it;
+  }
+
+  // Asks for the place in a window of its own. Resolves true once it is saved.
   function askPlace() {
     return new Promise((resolve) => {
       KagazAsk.ask((dlg, finish) => {
         dlg.classList.add("light-place");
-        const title = el("h3", "ask-title", "Where are you?");
-        const p = el("p", "small muted", "Sunrise and sunset depend on where you are. Type your latitude and longitude — search your city's name with “lat long” to find them. Kagaz keeps these only on this device.");
-        const lat = Object.assign(el("input"), { type: "number", step: "0.0001", placeholder: "Latitude, e.g. 28.6" });
-        const lon = Object.assign(el("input"), { type: "number", step: "0.0001", placeholder: "Longitude, e.g. 77.2" });
-        if (place) { lat.value = place.lat; lon.value = place.lon; }
-        else lon.value = (-new Date().getTimezoneOffset() / 4).toFixed(1); // rough east longitude from the time zone
-        const note = el("p", "small cap-warn"); note.hidden = true;
-        const form = el("form", "light-place-form");
-        form.append(el("label", "light-field", "Latitude"), lat, el("label", "light-field", "Longitude"), lon);
-        const save = el("button", "accent", "Save"); save.type = "submit";
         const cancel = el("button", "", "Cancel"); cancel.type = "button";
         cancel.addEventListener("click", () => { finish(null); resolve(false); });
-        const actions = el("div", "actions"); actions.append(cancel, save);
-        form.addEventListener("submit", async (ev) => {
-          ev.preventDefault();
-          const la = parseFloat(lat.value), lo = parseFloat(lon.value);
-          if (!Number.isFinite(la) || !Number.isFinite(lo)) { note.textContent = "Type both numbers."; note.hidden = false; return; }
-          try {
-            await invoke("lights_location_set", { lat: la, lon: lo });
-            place = { lat: la, lon: lo };
-            finish(null);
-            resolve(true);
-          } catch (e) { note.textContent = String(e); note.hidden = false; }
-        });
-        dlg.append(title, p, form, note, actions);
-        setTimeout(() => lat.focus(), 0);
+        const it = placeForm("Save", cancel);
+        it.saved = () => { finish(null); resolve(true); };
+        dlg.append(el("h3", "ask-title", "Where are you?"), el("p", "small muted", PLACE_WORDS), it.form);
       });
     });
   }
@@ -1586,6 +1617,8 @@ const KagazLights = (() => {
     });
   } catch (_) {}
   $("lights-daylight").querySelector("button").addEventListener("click", daylightSheet);
+  // The line on the day moves on while the page is looked at.
+  setInterval(() => { if (visible() && !held && daylight && daylight.can) askDaylight(); }, 60 * 1000);
 
   $("lights-rescan").addEventListener("click", rescan);
   $("lights-music").querySelector(".light-music-open").addEventListener("click", musicSheet);

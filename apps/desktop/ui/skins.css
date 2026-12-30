@@ -1432,6 +1432,12 @@ dialog.light-music-sheet label.light-music-row, dialog.light-day-sheet label.lig
 .light-curve { position: relative; flex: none; height: 72px; border-radius: 12px; overflow: hidden; background: rgba(127, 127, 127, 0.16); }
 .light-curve svg { display: block; width: 100%; height: 100%; }
 .light-curve-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--text); }
+/* On its card the day is a thin strip under the words. */
+#lights-daylight { flex-wrap: wrap; }
+#lights-daylight > .light-curve { flex: 1 1 100%; height: 36px; border-radius: 10px; }
+#lights-daylight > .light-curve svg { stroke: none; } /* not one of the card's icons */
+@media (min-width: 600px) { #lights-daylight > div:not(.light-curve) { flex-basis: 0; } }
+@media (max-width: 599px) { #lights-daylight > button { order: 1; } }
 .light-curve-times { display: flex; justify-content: space-between; gap: 12px; margin: 0; }
 dialog .light-music-row input[type="time"] { flex: none; width: auto; min-height: 40px; margin: 0; padding: 6px 10px; font-size: 15px; }
 .light-music-row.light-day-room { font-weight: 600; }
@@ -1464,6 +1470,15 @@ dialog.light-day-sheet label.light-music-row.light-day-inside { padding-left: 16
 .light-edit-room .tv-switch { align-self: flex-start; }
 .light-place-form { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
 .light-place-form input { font: inherit; padding: 8px 12px; }
+.light-place-form[hidden] { display: none; }
+.light-day-sheet .light-place-form { margin: 0; }
+.light-place-move { align-self: flex-start; margin-left: -6px; }
+@media (min-width: 420px) {
+  .light-day-sheet .light-place-form { flex-direction: row; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+  .light-day-sheet .light-place-form .light-field { flex: 1 1 0; min-width: 0; margin: 0; }
+  .light-day-sheet .light-place-form > p { order: 1; flex: 1 1 100%; margin: 0; }
+  .light-day-sheet .light-place-form .actions { flex: none; margin: 0; }
+}
 
 /* hidden must win over the flex displays above (the attribute loses to a
    class's display otherwise). */

@@ -163,7 +163,7 @@ at a trigger, on chosen weekdays:
 - **sunrise or sunset**, shifted by an offset (e.g. 15 minutes before sunset).
 
 Sunrise and sunset need the home's latitude and longitude, asked for once when
-the first sun schedule is saved and kept in `settings.toml` on this device
+the first sun schedule is saved, or in the Daylight window, and kept in `settings.toml` on this device
 only (the longitude is prefilled from the time zone; no location permission,
 no network lookup). The sun maths is the standard sunrise equation, in
 `lights/schedule.rs`, checked against an almanac in its tests.
@@ -179,6 +179,9 @@ over. Away-from-home firing needs the cloud and is not done yet.
 
 Lights that follow the sun (`lights/daylight.rs`), set up from the Lights page:
 which lights, bedtime, and how bright at noon and at night. Off until turned on.
+The day is drawn in that window and, smaller, on the Daylight card, with a line
+where it is now. Without a place there is no sunrise to draw: the window asks
+for it first, and the card says so.
 
 - **The curve.** At sunrise the dimmest amber; over the first twenty minutes the
   warmest white; then cooler and brighter with the sun's height to the coolest
