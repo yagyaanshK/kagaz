@@ -60,6 +60,8 @@ from the Lights screen.
 film playing on this computer's screen.
 **1.15.0** keeps several Wipro accounts signed in at once, with the lights
 grouped under each; signing out of one folds its lights away.
+**1.16.0** controls lights that are not on this network through their Wipro
+account, while it is signed in.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
