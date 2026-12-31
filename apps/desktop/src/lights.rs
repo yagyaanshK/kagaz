@@ -152,7 +152,14 @@ fn available(mut haul: Haul) -> Result<(Haul, usize), String> {
 /// Keeps the keys, and lists the lights not listed yet by the names and
 /// rooms they have in their app. The person's own names here stay.
 /// `account` is the account's id, empty for lights brought in without one.
-fn take(haul: Haul, account: &str) -> Result<Connected, String> {
+/// An account's lights the person removed stay off the list; one brought in
+/// by itself (a code, a key) is asked for, so it comes back.
+fn take(mut haul: Haul, account: &str) -> Result<Connected, String> {
+    if !account.is_empty() {
+        let _list = LIST.lock().map_err(|e| e.to_string())?;
+        let list = Lights::load(&Lights::default_path()).map_err(|e| e.to_string())?;
+        haul.lights.retain(|l| !list.is_removed(&l.id));
+    }
     let (haul, keys_missing) = available(haul)?;
     let good: Vec<_> = {
         let _list = LIST.lock().map_err(|e| e.to_string())?;
@@ -606,7 +613,11 @@ fn set_up(signer: &dyn wipro::Signer, a: &Account, home: &str, wifi: &pair::Wifi
         }
         haul.others = 0;
         haul.lights.iter_mut().for_each(|l| l.room = a.room.clone());
-        let ids = haul.lights.iter().map(|l| l.id.clone()).collect();
+        let ids: Vec<String> = haul.lights.iter().map(|l| l.id.clone()).collect();
+        // Setting it up asks for it, also when it was removed once.
+        update(|list| {
+            ids.iter().filter(|id| list.is_removed(id)).cloned().collect::<Vec<_>>().iter().try_for_each(|id| list.bring_back(id))
+        })?;
         take(haul, &a.id())?;
         return Ok(Some(ids));
     }
@@ -1077,6 +1088,13 @@ pub fn light_forget(id: String) -> Result<View, String> {
         keys.save(&at).map_err(|e| e.to_string())?;
     }
     update(|l| l.forget(&id))
+}
+
+/// Puts a light the person removed back on the list; the sync the page asks
+/// for next brings its key.
+#[tauri::command]
+pub fn light_bring_back(id: String) -> Result<View, String> {
+    update(|l| l.bring_back(&id))
 }
 
 #[tauri::command]

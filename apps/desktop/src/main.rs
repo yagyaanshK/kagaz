@@ -2210,6 +2210,7 @@ pub fn run() {
             lights::light_rename,
             lights::light_set_room,
             lights::light_forget,
+            lights::light_bring_back,
             lights::light_room_rename,
             lights::light_room_remove,
             lights::lights_wipro_signin,

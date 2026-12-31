@@ -26,6 +26,7 @@ const KagazLights = (() => {
   let scanning = false;
   let accounts = []; // the accounts lights came from: { id, login, label, room, folded }
   let trouble = new Map(); // account id -> why its last sync failed
+  let removed = []; // lights the person took off the list, still in their account: { id, name, room, account }
   const turned = new Map(); // account id -> whether the person opened or closed its group
   let accountTimer = null; // the periodic account sync, while the page is up
   let lastScan = 0;
@@ -1562,7 +1563,8 @@ const KagazLights = (() => {
     await change(() => invoke("light_set_room", { id: l.id, room: name }));
   }
   async function forget(l) {
-    if (await KagazAsk.confirm(`Remove ${l.name}?`, "Remove", "The light itself stays as it is, in its own app and Alexa too. To have it here again it has to be connected again.")) {
+    const again = accounts.some((a) => a.id === l.account) ? "To have it here again, open its account under Accounts and more lights." : "To have it here again it has to be connected again.";
+    if (await KagazAsk.confirm(`Remove ${l.name}?`, "Remove", `The light itself stays as it is, in its own app and Alexa too. ${again}`)) {
       away.delete(l.id);
       await change(() => invoke("light_forget", { id: l.id }));
       if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
@@ -1857,6 +1859,11 @@ const KagazLights = (() => {
         if (a.folded || wrong) row("enter", "Sign in again", "With its password", () => wiproSignIn(a));
         if (!a.folded) row("leave", "Sign out", "Keeps its lights, folded away", () => signOut(a));
         parts.push(list);
+        const gone = a.folded ? [] : removed.filter((l) => l.account === a.id);
+        if (gone.length) {
+          list.appendChild(el("div", "tv-way-section", "Removed from Kagaz"));
+          for (const l of gone) row("plus", l.name, l.room ? `Add it back to ${l.room}` : "Add it back", () => bringBack(a, l));
+        }
         page(accountName(a), parts, [press("", "Back", () => chooseConnect()), press("accent", "Done", () => finish(null))]);
       }
 
@@ -1868,6 +1875,23 @@ const KagazLights = (() => {
           render();
           if (mine === step) accountPage(a.id);
         }, (e) => { if (mine === step) tellNote(String(e), true); });
+      }
+
+      // A removed light, back with its name and room. Its key was forgotten
+      // with it, so the account is asked for that again.
+      async function bringBack(a, l) {
+        const mine = step;
+        tellNote(`Adding ${l.name} back…`, false, true);
+        let bad = "";
+        try {
+          take(await invoke("light_bring_back", { id: l.id }));
+          render();
+          await syncAccounts();
+          bad = trouble.get(a.id) || "";
+        } catch (e) { bad = String(e); }
+        if (mine !== step) return;
+        accountPage(a.id);
+        if (bad) tellNote(bad, true);
       }
 
       function nameAccount(a) {
@@ -2024,6 +2048,7 @@ const KagazLights = (() => {
     const old = new Map(lights.map((l) => [l.id, l]));
     rooms = v.rooms;
     accounts = v.accounts || [];
+    removed = v.removed || [];
     connected = new Set(v.connected);
     lights = v.lights.map((l) => {
       const o = old.get(l.id);

@@ -5,8 +5,8 @@
 //! list up to date: new lights are added, and every light's key and Bluetooth
 //! uuid are refreshed (a re-paired bulb's key changes). A light the user has
 //! already named or placed in a room keeps that name and room — the account
-//! does not overwrite the user's own labels. Nothing is ever taken off the
-//! list, so several accounts can be folded in one after another; each light
+//! does not overwrite the user's own labels. A light the user took off the
+//! list stays off. Nothing is ever taken off the list here, so several accounts can be folded in one after another; each light
 //! is marked with the account that last had it.
 //!
 //! This is the shared heart of both the one-off command-line sign-in and the
@@ -32,9 +32,10 @@ impl Report {
 /// New lights land in `default_room`; existing ones keep their name and room.
 /// `account` is the account's id (`accounts::id`), or empty for none.
 pub fn absorb(haul: &Haul, default_room: &str, account: &str) -> Result<Report, StoreError> {
+    let list = Lights::load(&Lights::default_path())?;
     let keys_path = Keys::default_path();
     let mut keys = Keys::load(&keys_path)?;
-    for k in &haul.lights {
+    for k in haul.lights.iter().filter(|k| !list.is_removed(&k.id)) {
         keys.set(&k.id, &k.key);
     }
     keys.save(&keys_path)?;
@@ -51,6 +52,9 @@ pub fn absorb(haul: &Haul, default_room: &str, account: &str) -> Result<Report, 
 fn merge(list: &mut Lights, haul: &Haul, default_room: &str, account: &str) -> Report {
     let mut report = Report::default();
     for k in &haul.lights {
+        if list.is_removed(&k.id) {
+            continue;
+        }
         if list.find(&k.id).is_none() {
             list.add(&k.id, &k.name, default_room);
             report.added.push(k.name.clone());
@@ -107,6 +111,20 @@ mod tests {
         assert_eq!(fresh.room, "Lights");
         assert_eq!(fresh.uuid, "2222222222222222");
         assert!(list.lights.iter().all(|l| l.account == "wipro:home@example.test"));
+    }
+
+    #[test]
+    fn a_light_the_user_removed_stays_off_the_list_until_brought_back() {
+        let home = "wipro:home@example.test";
+        let haul = Haul { lights: vec![known("a", "One", ""), known("b", "Two", "")], others: 0 };
+        let mut list = Lights::default();
+        merge(&mut list, &haul, "", home);
+        list.forget("a").unwrap();
+        let report = merge(&mut list, &haul, "", home);
+        assert_eq!((report.added.len(), report.updated, list.lights.len()), (0, vec!["Two".to_string()], 1));
+        list.bring_back("a").unwrap();
+        merge(&mut list, &haul, "", home);
+        assert_eq!(list.lights.len(), 2);
     }
 
     #[test]

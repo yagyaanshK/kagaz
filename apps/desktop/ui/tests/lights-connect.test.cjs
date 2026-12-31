@@ -23,13 +23,13 @@ class Element {
   focus() {}
 }
 
-function fixture({ accounts = [], lights = [], trouble = [], answers = {}, open } = {}) {
+function fixture({ accounts = [], lights = [], trouble = [], answers = {}, removed = [], open } = {}) {
   const calls = [], imports = [], dialogs = [], timers = new Map(); let timer = 0;
   const el = (tag, cls, text) => Object.assign(new Element(tag, text), { className: cls });
   const context = {
-    el, icon: () => el('span'), OS: 'linux', found: [], lights, accounts, trouble: new Map(trouble), turned: new Map(), connected: new Set(), away: new Map(),
+    el, icon: () => el('span'), OS: 'linux', found: [], lights, accounts, removed, trouble: new Map(trouble), turned: new Map(), connected: new Set(), away: new Map(),
     render() {}, rescan() {}, accountLater() {}, settle: value => imports.push(value),
-    take: value => { context.accounts = value.accounts; context.lights = value.lights || context.lights; },
+    take: value => { context.accounts = value.accounts; context.lights = value.lights || context.lights; context.removed = value.removed || []; },
     syncAccounts: () => answers.sync(context),
     setTimeout: (run, delay) => { const id = ++timer; timers.set(id, { run, delay }); return id; },
     clearTimeout: id => timers.delete(id),
@@ -147,6 +147,30 @@ test('a folded account signs in again as itself, with the room it had', () => {
   f.row('Sign in again');
   const [email, , room] = f.inputs();
   assert.deepEqual([email.value, email.readOnly, room.value], [home.login, true, 'Hall']);
+});
+
+test('a light removed from Kagaz is added back from its account, and its key is asked for', async () => {
+  let synced = 0;
+  const gone = [{ id: 'z', name: 'Porch', room: 'Hall', account: home.id }, { id: 'y', name: 'Other', room: '', account: office.id }];
+  const f = fixture({ accounts: [home, office], lights: three, removed: gone, open: home.id, answers: {
+    light_bring_back: () => ({ accounts: [home, office], lights: [...three, light('z', home.id)], removed: [gone[1]] }),
+    sync: async () => { synced++; },
+  } });
+  assert.match(f.text(), /Removed from Kagaz.*Porch.*Add it back to Hall/s);
+  assert.doesNotMatch(f.text(), /Other/);
+  f.row('Porch'); await tick(); await tick();
+  assert.equal(f.last('light_bring_back').args.id, 'z');
+  assert.equal(synced, 1);
+  assert.match(f.text(), /Signed in · 3 lights/);
+  assert.doesNotMatch(f.text(), /Removed from Kagaz/);
+});
+
+test('when the account cannot be asked, the light added back says why', async () => {
+  const f = fixture({ accounts: [home], lights: three, removed: [{ id: 'z', name: 'Porch', room: '', account: home.id }], open: home.id, answers: {
+    light_bring_back: () => ({ accounts: [home], lights: three }), sync: async () => { throw 'no network'; },
+  } });
+  f.row('Porch'); await tick(); await tick();
+  assert.match(f.text(), /no network/);
 });
 
 test('a refresh that one account fails names it and why', async () => {

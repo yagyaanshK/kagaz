@@ -90,6 +90,13 @@ The light then says "via Wipro".
 
 The code is `lights/afar.rs`, over `lights/wipro.rs`.
 
+## Taking a light off the list
+
+**Remove from Kagaz** forgets the light's key and leaves the light as it is.
+One from an account stays off: syncs skip it. To have it back with its name
+and room, open its account under **Accounts and lights**; removed lights are
+listed there. Setting the light up again brings it back too.
+
 ## Setting up a new light
 
 **Accounts and lights**, then **Set up a new light**, puts a Wipro light

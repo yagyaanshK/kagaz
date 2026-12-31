@@ -39,6 +39,17 @@ pub struct Light {
     pub last_seen: u64,
 }
 
+/// A light the person took off the list while its account still has it: a
+/// sync leaves it off until they bring it back, by its old name and room.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removed {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub room: String,
+    pub account: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lights {
     /// Rooms in the order they are shown.
@@ -46,6 +57,8 @@ pub struct Lights {
     pub rooms: Vec<String>,
     #[serde(default)]
     pub lights: Vec<Light>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Removed>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -130,6 +143,7 @@ impl Lights {
     /// Adds a light, or brings its name and room up to date.
     pub fn add(&mut self, id: &str, name: &str, room: &str) {
         let room = room.trim();
+        self.removed.retain(|r| r.id != id);
         self.room_add(room);
         let i = self.lights.iter().position(|l| l.id == id).unwrap_or_else(|| {
             self.lights.push(Light { id: id.to_string(), ..Light::default() });
@@ -160,9 +174,30 @@ impl Lights {
         }
     }
 
+    /// Takes a light off the list. One from an account is remembered, or
+    /// the account's next sync would put it straight back.
     pub fn forget(&mut self, id: &str) -> Result<(), StoreError> {
-        self.get(id)?;
+        let l = self.get(id)?;
+        let was = Removed { id: l.id.clone(), name: l.name.clone(), room: l.room.clone(), account: l.account.clone() };
         self.lights.retain(|l| l.id != id);
+        if !was.account.is_empty() {
+            self.removed.retain(|r| r.id != id);
+            self.removed.push(was);
+        }
+        Ok(())
+    }
+
+    /// Whether the person took this light off the list.
+    pub fn is_removed(&self, id: &str) -> bool {
+        self.removed.iter().any(|r| r.id == id)
+    }
+
+    /// Puts a removed light back as it was. Its key comes with the next sync
+    /// of its account.
+    pub fn bring_back(&mut self, id: &str) -> Result<(), StoreError> {
+        let was = self.removed.iter().find(|r| r.id == id).cloned().ok_or(StoreError::Unknown)?;
+        self.add(id, &was.name, &was.room);
+        self.set_account(id, &was.account);
         Ok(())
     }
 
@@ -296,6 +331,25 @@ mod tests {
     fn a_list_from_before_accounts_still_loads() {
         let l: Lights = toml::from_str("[[lights]]\nid = \"a\"\nname = \"One\"\n").unwrap();
         assert_eq!(l.lights[0].account, "");
+    }
+
+    #[test]
+    fn a_removed_light_of_an_account_is_remembered_and_comes_back_as_it_was() {
+        let mut l = Lights::default();
+        l.add("a", "Reading lamp", "Study");
+        l.set_account("a", "wipro:home@example.test");
+        l.add("b", "By its key", "");
+        l.forget("a").unwrap();
+        l.forget("b").unwrap();
+        // One added without an account has nothing that would put it back.
+        assert!(l.is_removed("a") && !l.is_removed("b") && l.lights.is_empty());
+        let l2: Lights = toml::from_str(&toml::to_string_pretty(&l).unwrap()).unwrap();
+        assert_eq!(l2, l);
+        l.bring_back("a").unwrap();
+        let back = l.find("a").unwrap();
+        assert_eq!((back.name.as_str(), back.room.as_str(), back.account.as_str()), ("Reading lamp", "Study", "wipro:home@example.test"));
+        assert!(l.removed.is_empty() && l.bring_back("a").is_err());
+        assert!(!toml::to_string_pretty(&l).unwrap().contains("removed"));
     }
 
     #[test]
