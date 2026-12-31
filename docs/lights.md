@@ -38,6 +38,26 @@ and are never given to the app's own page. Names and rooms are in
 A light gets a new key when it is set up anew in its app. Kagaz then says
 "Connect it again".
 
+## Several accounts at once
+
+A Wipro account can also stay signed in, with its email and password, and
+there can be several. Kagaz brings each one's lights up to date when the
+Lights page opens, every 15 minutes while it is open, and on Refresh now. An
+account that fails is marked, and holds up neither the others nor its own
+lights: they are controlled on the home network with the keys Kagaz has.
+
+- **Where things are.** Passwords are only in the system's own password
+  store, one entry for each account. `light-accounts.toml` has each account's
+  email, the name given to it, and whether it is signed out. `lights.toml`
+  has which account each light came from.
+- **On the page** the lights are grouped by account once there is more than
+  one, by room inside each. Lights brought in by a code or their own key are
+  under "Added directly".
+- **Signing out** forgets that account's password and folds its lights away
+  at the end of the page. They still work there. Signing in again brings
+  them back.
+- **A light in two accounts** is listed once, under the one synced last.
+
 **The sign-in uses Home Assistant's client id**, as Kagaz has none of its
 own yet. Tuya could stop that at any time: new sign-ins would fail, lights
 already connected would go on, as they need only their keys. A client id of
