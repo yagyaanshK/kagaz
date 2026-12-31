@@ -50,7 +50,7 @@ function fixture({ accounts = [], lights = [], trouble = [], answers = {}, open 
   const text = node => [node.textContent || '', ...node.children.map(n => n instanceof Element ? text(n) : n)].join(' ');
   api.connect(open); const dlg = dialogs[0];
   return {
-    calls, imports, dlg, text: () => text(dlg),
+    calls, imports, dlg, timers, text: () => text(dlg),
     find: predicate => all(dlg).find(predicate),
     click: label => all(dlg).find(n => n.tag === 'button' && n.textContent === label).events.click(),
     inputs: () => all(dlg).filter(n => n.tag === 'input'),
@@ -123,9 +123,10 @@ const three = [light('a', home.id), light('b', home.id), light('c', office.id)];
 
 test('every account is listed with its own state, beside a way to add another', () => {
   const f = fixture({ accounts: [home, { ...office, folded: true }], lights: three });
-  const [first, second, another] = f.labels();
+  const [first, second, fresh, another] = f.labels();
   assert.match(first, /Home.*Signed in · 2 lights/);
   assert.match(second, /office@example\.test.*Signed out · 1 light/);
+  assert.match(fresh, /Set up a new light/);
   assert.match(another, /Another Wipro account/);
 });
 
@@ -175,4 +176,99 @@ test('two calls to sync share one, and being signed out is no failure', async ()
   answer('not-signed-in'); await Promise.all(both);
   const next = sync(); answer('no signer');
   await assert.rejects(next, e => e === 'no signer');
+});
+
+// ---------- a new light ----------
+
+const sentTo = (f, wifi, password) => { [f.inputs()[0].value, f.inputs()[1].value] = [wifi, password]; f.click('Set up'); };
+const soon = async f => { const [id, next] = [...f.timers].find(([, t]) => t.delay === 1000); f.timers.delete(id); next.run(); await tick(); };
+const one = [{ id: '42', name: 'Example home' }];
+
+test('a new light can be set up only in an account that is signed in', () => {
+  assert.doesNotMatch(fixture().labels().join(), /Set up a new light/);
+  assert.doesNotMatch(fixture({ accounts: [{ ...home, folded: true }] }).labels().join(), /Set up a new light/);
+});
+
+test('with several accounts it is asked which one, folded ones left out', async () => {
+  const third = { ...office, id: 'wipro:gone@example.test', login: 'gone@example.test', folded: true };
+  const f = fixture({ accounts: [home, office, third], lights: three, answers: { lights_setup_homes: () => one } });
+  f.row('Set up a new light');
+  assert.deepEqual(f.labels().length, 2);
+  f.row('office@example.test');
+  sentTo(f, 'Example Net', ' spaces kept '); await tick(); await tick();
+  assert.deepEqual({ ...f.last('lights_setup_start').args }, { account: office.id, home: '42', wifi: 'Example Net', password: ' spaces kept ' });
+});
+
+test('a light that joins is named and given a room', async () => {
+  let now = { stage: 'asking' };
+  const fresh = { id: 'new', name: 'Wipro bulb', room: 'Hall', account: home.id };
+  const f = fixture({ accounts: [home], lights: three, answers: {
+    lights_setup_homes: () => one, lights_setup_check: () => now,
+    lights_saved: () => ({ accounts: [home], lights: [...three, fresh] }),
+    light_rename: () => ({ accounts: [home], lights: [...three, fresh] }),
+  } });
+  f.row('Set up a new light');
+  sentTo(f, 'Example Net', 'correct horse'); await tick(); await tick();
+  assert.match(f.text(), /Asking Wipro/);
+  now = { stage: 'calling' }; await soon(f);
+  assert.match(f.text(), /Telling the light your Wi-Fi/);
+  now = { stage: 'added', ids: ['new'] }; await soon(f); await tick();
+  assert.match(f.text(), /Your new light is ready/);
+  const [name, room] = f.inputs();
+  assert.deepEqual([name.value, room.value], ['Wipro bulb', 'Hall']);
+  name.value = 'Porch';
+  f.click('Done'); await tick();
+  assert.deepEqual({ ...f.last('light_rename').args }, { id: 'new', name: 'Porch' });
+  assert.equal(f.last('light_set_room'), undefined, 'the room was left as it was');
+});
+
+test('when no light comes, trying again keeps what was typed', async () => {
+  const f = fixture({ accounts: [home], answers: { lights_setup_homes: () => one, lights_setup_check: () => ({ stage: 'failed', why: 'nobody' }) } });
+  f.row('Set up a new light');
+  sentTo(f, 'Example Net', 'correct horse'); await tick(); await tick(); await tick();
+  assert.match(f.text(), /No light joined.*2\.4 GHz/s);
+  f.click('Try again');
+  assert.deepEqual(f.inputs().map(i => i.value), ['Example Net', 'correct horse']);
+});
+
+test('Wipro turning the light away is said in its words', async () => {
+  const f = fixture({ accounts: [home], answers: { lights_setup_homes: () => one, lights_setup_check: () => ({ stage: 'failed', why: 'This light is in another account.' }) } });
+  f.row('Set up a new light');
+  sentTo(f, 'Example Net', 'correct horse'); await tick(); await tick(); await tick();
+  assert.match(f.text(), /was not added.*in another account/s);
+});
+
+test('several homes are asked about, one is not', async () => {
+  const f = fixture({ accounts: [home], answers: { lights_setup_homes: () => [...one, { id: '43', name: 'Second home' }] } });
+  f.row('Set up a new light');
+  sentTo(f, 'Example Net', 'correct horse'); await tick(); await tick();
+  assert.equal(f.last('lights_setup_start'), undefined);
+  assert.match(f.text(), /Choose the home/);
+  f.find(n => n.tag === 'select').value = '43';
+  f.click('Set up'); await tick(); await tick();
+  assert.equal(f.last('lights_setup_start').args.home, '43');
+  assert.equal(f.calls.filter(c => c.command === 'lights_setup_homes').length, 1);
+});
+
+test('stopping, or closing the window, stops calling the light', async () => {
+  const f = fixture({ accounts: [home], answers: { lights_setup_homes: () => one, lights_setup_check: () => ({ stage: 'calling' }) } });
+  f.row('Set up a new light');
+  sentTo(f, 'Example Net', 'correct horse'); await tick(); await tick(); await tick();
+  f.click('Stop');
+  assert.ok(f.last('lights_setup_stop'));
+  assert.equal(f.inputs()[0].value, 'Example Net');
+  const g = fixture({ accounts: [home] });
+  g.dlg.events.close();
+  assert.ok(g.last('lights_setup_stop'));
+});
+
+test('the Wi-Fi this device is on is filled in, unless something was typed', async () => {
+  const answers = { lights_wifi_now: () => ({ name: 'Example Net', fast: true }) };
+  const f = fixture({ accounts: [home], answers });
+  f.row('Set up a new light'); await tick();
+  assert.equal(f.inputs()[0].value, 'Example Net');
+  assert.match(f.text(), /5 GHz band of Example Net/);
+  const g = fixture({ accounts: [home], answers });
+  g.row('Set up a new light'); g.inputs()[0].value = 'Mine'; await tick();
+  assert.equal(g.inputs()[0].value, 'Mine');
 });

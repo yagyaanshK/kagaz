@@ -1,224 +1,210 @@
-//! Onboarding a brand‑new Wipro/Tuya bulb into the account the user is already
-//! signed into. This file is the *orchestration* only — the shape of the flow,
-//! which is the same whichever way the bulb is reached:
+//! Setting up a new light (or one that was reset) in an account the person
+//! is signed in to, as the lights' own app does:
 //!
-//!   1. ask the cloud for a short‑lived pairing token, tied to the account
-//!      (and a home) — [`Token`];
-//!   2. hand the bulb the Wi‑Fi credentials and that token over the LAN, by
-//!      [`Method::Ap`] (its own Wi‑Fi) and/or [`Method::Ez`] (a broadcast);
-//!   3. wait while the bulb joins Wi‑Fi and activates against the cloud;
-//!   4. poll the cloud until the bulb (or bulbs) shows up with its `localKey`.
+//! 1. the account's server gives a setup code, good for some minutes;
+//! 2. the blinking light is told the Wi-Fi and that code (`air`);
+//! 3. it joins the Wi-Fi, shows the server the code, and is then the
+//!    account's;
+//! 4. meanwhile the server is asked every two seconds who came.
 //!
-//! The pieces that talk to the cloud (steps 1 and 4) and to the bulb (step 2)
-//! are passed in as closures, the way the rest of `lights` injects its I/O
-//! (see `wipro::Session`'s `send` and `connect`'s `Fetch`). That keeps this
-//! flow testable on its own, and lets the real cloud calls — whose exact API
-//! names still have to be captured — and the real LAN provisioning land in
-//! their own files (`token`, `active`, `ap`, `ez`) without touching this one.
-//!
-//! The result is a [`Haul`], so a successful run feeds straight into
-//! [`sync::absorb`](super::sync::absorb): the new bulb is added to the store,
-//! its key saved, any name/room the user already set left alone — the same
-//! reconcile the account sync uses.
+//! From there it is like any light of the account: its key comes with the
+//! account's list (`Session::lights`).
 
-use super::connect::{Haul, Known};
+pub mod air;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// How the bulb is told the Wi‑Fi and the token.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Method {
-    /// The bulb offers its own open Wi‑Fi (`SmartLife‑XXXX`, slow blink); we
-    /// join it and POST the config to its on‑board server.
-    Ap,
-    /// SmartConfig (fast blink): the config is encoded into the lengths of
-    /// broadcast packets the bulb reads off the air.
-    Ez,
-    /// Try AP then EZ with the same credentials — Tuya's "match the app".
-    Both,
+/// The Wi-Fi a new light is to join.
+pub struct Wifi {
+    pub name: String,
+    pub password: String,
 }
 
-/// A pairing token from the cloud. `region + token + secret` is what the bulb
-/// needs during provisioning; the whole thing is tied to the signed‑in account
-/// and lives about ten minutes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
+impl Wifi {
+    /// What a light could not be told, before anything is asked for.
+    pub fn check(&self) -> Result<(), &'static str> {
+        match (self.name.len(), self.password.len()) {
+            (0, _) => Err("Type the name of your Wi-Fi."),
+            (33.., _) => Err("That Wi-Fi name is too long: a name has at most 32 letters."),
+            (_, 1..=7) => Err("A Wi-Fi password has at least 8 characters."),
+            (_, 65..) => Err("That Wi-Fi password is too long for a light."),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A setup code from the account's server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Code {
+    /// Where the account lives, two letters.
+    pub region: String,
     pub token: String,
     pub secret: String,
-    pub region: String,
 }
 
-/// What a pairing run needs from the user.
-pub struct Plan {
-    pub ssid: String,
-    pub password: String,
-    pub method: Method,
-    /// How long to keep waiting for the bulb to come online.
-    pub wait: Duration,
-    /// How often to ask the cloud whether it has, while waiting.
-    pub poll_every: Duration,
-}
-
-impl Plan {
-    /// Sensible defaults: wait two minutes, ask every two seconds (the token
-    /// itself is good for about ten).
-    pub fn new(ssid: impl Into<String>, password: impl Into<String>, method: Method) -> Plan {
-        Plan { ssid: ssid.into(), password: password.into(), method, wait: Duration::from_secs(120), poll_every: Duration::from_secs(2) }
+impl Code {
+    fn says(&self) -> String {
+        format!("{}{}{}", self.region, self.token, self.secret)
     }
 }
 
-/// A step a caller can show while a run is in progress.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// The cloud gave us a pairing token.
-    GotToken,
-    /// Telling the bulb, this way.
-    Provisioning(Method),
-    /// Provisioned; waiting for the bulb to activate.
-    Waiting,
-    /// This many new bulbs have come online.
-    Found(usize),
-    /// The wait ran out with nothing new.
-    TimedOut,
+/// Who came with a setup code, as the server has it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Arrived {
+    /// The ids of lights now in the account.
+    pub joined: Vec<String>,
+    /// Why others were turned away.
+    pub refused: Vec<String>,
 }
 
-/// Run a pairing, start to finish.
-///
-/// - `get_token` asks the cloud for the pairing token (the real one goes
-///   through `Session`; unknown API name — a capture target).
-/// - `provision` hands one method's config to the bulb over the LAN.
-/// - `poll` asks the cloud which bulbs have activated against the token so far
-///   (empty while none have); a non‑empty answer ends the wait.
-/// - `report` is called at each [`Step`]; pass `|_| {}` to ignore it.
-/// - `sleep` waits between polls (real time in the app, a no‑op in tests).
-///
-/// Returns the new bulbs as a [`Haul`] ready for [`sync::absorb`](super::sync::absorb).
+/// How a setup came out, when nothing broke.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Joined(Vec<String>),
+    /// A light came, and the server did not take it: why.
+    Refused(String),
+    /// None came in time.
+    Nobody,
+    /// The person stopped it.
+    Stopped,
+}
+
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// As long as the lights' own app waits, and a little.
+const LOOKS: usize = 60;
+/// Looks that may fail in a row: the internet can drop for a moment.
+const MISSES: usize = 5;
+
+/// Calls the light with `send` (until told it is done) while asking
+/// `arrived` who came. `pause` waits between looks.
 pub fn run(
-    plan: &Plan,
-    get_token: impl FnOnce() -> Result<Token, String>,
-    provision: impl Fn(Method, &Token) -> Result<(), String>,
-    poll: impl Fn(&Token) -> Result<Vec<Known>, String>,
-    mut report: impl FnMut(Step),
-    sleep: impl Fn(Duration),
-) -> Result<Haul, String> {
-    if plan.ssid.trim().is_empty() {
-        return Err("a Wi‑Fi name is needed to set up a bulb".into());
-    }
-    if plan.poll_every.is_zero() {
-        return Err("the poll interval must be more than zero".into());
-    }
-
-    let token = get_token()?;
-    report(Step::GotToken);
-
-    provision_all(plan.method, &token, &provision)?;
-    report(Step::Waiting);
-
-    // Count attempts rather than watch the clock, so the loop is the same in
-    // the app and in a test with a no‑op sleep.
-    let attempts = (plan.wait.as_millis() / plan.poll_every.as_millis()).max(1);
-    for i in 0..attempts {
-        let found = poll(&token)?;
-        if !found.is_empty() {
-            report(Step::Found(found.len()));
-            return Ok(Haul { lights: found, others: 0 });
+    wifi: &Wifi,
+    code: &Code,
+    send: &(dyn Fn(&air::Message, &dyn Fn() -> bool) -> Result<(), String> + Sync),
+    arrived: &dyn Fn() -> Result<Arrived, String>,
+    stop: &AtomicBool,
+    pause: &dyn Fn(Duration),
+) -> Result<Outcome, String> {
+    wifi.check()?;
+    let message = air::message(&wifi.name, &wifi.password, &code.says());
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let calling = s.spawn(|| send(&message, &|| over.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed)));
+        let out = watch(arrived, stop, pause, &|| calling.is_finished());
+        over.store(true, Ordering::Relaxed);
+        // If the calling itself failed, that is the reason nobody came.
+        let called = calling.join().map_err(|_| "Calling the light broke off.".to_string())?;
+        match out {
+            Ok(Outcome::Nobody) => called.map(|_| Outcome::Nobody),
+            out => out,
         }
-        if i + 1 < attempts {
-            sleep(plan.poll_every);
-        }
-    }
-    report(Step::TimedOut);
-    Err("the bulb did not come online in time — check it is in pairing mode and the Wi‑Fi password is right".into())
+    })
 }
 
-/// Provision by the chosen method(s). `Both` tries AP then EZ and only fails
-/// if neither could be delivered.
-fn provision_all(method: Method, token: &Token, provision: &impl Fn(Method, &Token) -> Result<(), String>) -> Result<(), String> {
-    match method {
-        Method::Ap => provision(Method::Ap, token),
-        Method::Ez => provision(Method::Ez, token),
-        Method::Both => {
-            let ap = provision(Method::Ap, token);
-            let ez = provision(Method::Ez, token);
-            match (ap, ez) {
-                (Err(a), Err(e)) => Err(format!("neither way of reaching the bulb worked (over its own Wi‑Fi: {a}; over the air: {e})")),
-                _ => Ok(()),
+fn watch(arrived: &dyn Fn() -> Result<Arrived, String>, stop: &AtomicBool, pause: &dyn Fn(Duration), quiet: &dyn Fn() -> bool) -> Result<Outcome, String> {
+    let mut misses = 0;
+    for _ in 0..LOOKS {
+        pause(LOOK_EVERY);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Outcome::Stopped);
+        }
+        match arrived() {
+            Ok(a) if !a.joined.is_empty() => return Ok(Outcome::Joined(a.joined)),
+            Ok(a) if !a.refused.is_empty() => return Ok(Outcome::Refused(a.refused.join(" "))),
+            Ok(_) => misses = 0,
+            Err(e) => {
+                misses += 1;
+                if misses == MISSES {
+                    return Err(e);
+                }
             }
         }
+        if quiet() {
+            break;
+        }
     }
+    Ok(Outcome::Nobody)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::RefCell;
+    use std::sync::Mutex;
 
-    fn token() -> Token {
-        Token { token: "0123abcd".into(), secret: "0101".into(), region: "AY".into() }
+    fn wifi() -> Wifi {
+        Wifi { name: "Example Net".into(), password: "correct horse".into() }
     }
-    fn a_bulb(id: &str) -> Known {
-        Known { id: id.into(), name: "New bulb".into(), room: String::new(), key: "0123456789abcdef".into(), uuid: String::new() }
+    fn code() -> Code {
+        Code { region: "EU".into(), token: "AbCd1234".into(), secret: "wXyZ".into() }
     }
-
-    #[test]
-    fn comes_online_after_a_few_polls() {
-        let plan = Plan { poll_every: Duration::from_millis(10), wait: Duration::from_millis(1000), ..Plan::new("MyWifi", "pw", Method::Ap) };
-        let tries = Cell::new(0);
-        let steps = std::cell::RefCell::new(vec![]);
-        let haul = run(
-            &plan,
-            || Ok(token()),
-            |_m, _t| Ok(()),
-            |_t| {
-                let n = tries.get();
-                tries.set(n + 1);
-                Ok(if n >= 3 { vec![a_bulb("dev1")] } else { vec![] })
-            },
-            |s| steps.borrow_mut().push(s),
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(haul.lights.len(), 1);
-        assert_eq!(haul.lights[0].id, "dev1");
-        assert_eq!(tries.get(), 4); // empty, empty, empty, then found
-        assert_eq!(*steps.borrow(), vec![Step::GotToken, Step::Waiting, Step::Found(1)]);
+    /// Sends nothing, until it is over.
+    fn hum(_: &air::Message, done: &dyn Fn() -> bool) -> Result<(), String> {
+        while !done() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+    fn answers(list: Vec<Result<Arrived, String>>) -> impl Fn() -> Result<Arrived, String> {
+        let list = RefCell::new(list.into_iter());
+        move || list.borrow_mut().next().unwrap_or(Ok(Arrived::default()))
+    }
+    fn came(id: &str) -> Result<Arrived, String> {
+        Ok(Arrived { joined: vec![id.into()], ..Default::default() })
     }
 
     #[test]
-    fn times_out_when_nothing_activates() {
-        let plan = Plan { poll_every: Duration::from_millis(10), wait: Duration::from_millis(50), ..Plan::new("MyWifi", "pw", Method::Ez) };
-        let Err(err) = run(&plan, || Ok(token()), |_m, _t| Ok(()), |_t| Ok(vec![]), |_| {}, |_| {}) else { panic!("should have timed out") };
-        assert!(err.contains("did not come online"), "got: {err}");
+    fn a_light_that_hears_the_wifi_and_the_code_comes() {
+        let told = Mutex::new(None);
+        // The light: it needs the message whole, then shows up.
+        let send = |m: &air::Message, done: &dyn Fn() -> bool| {
+            *told.lock().unwrap() = air::tests::heard_lengths(&m.body);
+            hum(m, done)
+        };
+        let arrived = || match &*told.lock().unwrap() {
+            Some((_, _, code)) if code == "EUAbCd1234wXyZ" => came("light-1"),
+            _ => Ok(Arrived::default()),
+        };
+        let out = run(&wifi(), &code(), &send, &arrived, &AtomicBool::new(false), &|_| std::thread::sleep(Duration::from_millis(2)));
+        assert_eq!(out, Ok(Outcome::Joined(vec!["light-1".into()])));
+        assert_eq!(*told.lock().unwrap(), Some(("Example Net".into(), "correct horse".into(), "EUAbCd1234wXyZ".into())));
     }
 
     #[test]
-    fn both_needs_only_one_way_to_deliver() {
-        let plan = Plan { poll_every: Duration::from_millis(10), wait: Duration::from_millis(30), ..Plan::new("MyWifi", "pw", Method::Both) };
-        // AP delivery fails, EZ succeeds — the run should still proceed to poll.
-        let out = run(
-            &plan,
-            || Ok(token()),
-            |m, _t| if m == Method::Ap { Err("no SoftAP".into()) } else { Ok(()) },
-            |_t| Ok(vec![a_bulb("dev2")]),
-            |_| {},
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(out.lights[0].id, "dev2");
+    fn a_moment_without_internet_does_not_end_it() {
+        let go = |list| run(&wifi(), &code(), &hum, &answers(list), &AtomicBool::new(false), &|_| {});
+        let miss = || Err("no internet".to_string());
+        assert_eq!(go(vec![miss(), miss(), Ok(Arrived::default()), miss(), came("a")]), Ok(Outcome::Joined(vec!["a".into()])));
+        assert_eq!(go((0..5).map(|_| miss()).collect()), Err("no internet".into()));
     }
 
     #[test]
-    fn both_fails_only_when_neither_delivers() {
-        let plan = Plan::new("MyWifi", "pw", Method::Both);
-        let Err(err) = run(&plan, || Ok(token()), |_m, _t| Err("down".into()), |_t| Ok(vec![]), |_| {}, |_| {}) else { panic!("should fail when neither delivers") };
-        assert!(err.contains("neither way"), "got: {err}");
+    fn it_says_why_no_light_came() {
+        let never = AtomicBool::new(false);
+        assert_eq!(run(&wifi(), &code(), &hum, &answers(vec![]), &never, &|_| {}), Ok(Outcome::Nobody));
+        let refused = vec![Ok(Arrived { refused: vec!["It is in another account.".into()], ..Default::default() })];
+        assert_eq!(run(&wifi(), &code(), &hum, &answers(refused), &never, &|_| {}), Ok(Outcome::Refused("It is in another account.".into())));
+        // Calling did not work at all: that, at once, and not two minutes on.
+        let broken = |_: &air::Message, _: &dyn Fn() -> bool| Err("no network".to_string());
+        let looks = RefCell::new(0);
+        let none = || {
+            *looks.borrow_mut() += 1;
+            Ok(Arrived::default())
+        };
+        assert_eq!(run(&wifi(), &code(), &broken, &none, &never, &|_| std::thread::sleep(Duration::from_millis(5))), Err("no network".into()));
+        assert!(*looks.borrow() < LOOKS);
+        assert_eq!(run(&wifi(), &code(), &hum, &answers(vec![]), &AtomicBool::new(true), &|_| {}), Ok(Outcome::Stopped));
     }
 
     #[test]
-    fn a_missing_wifi_name_is_refused_before_any_cloud_call() {
-        let plan = Plan::new("  ", "pw", Method::Ap);
-        let called = Cell::new(false);
-        let Err(err) = run(&plan, || { called.set(true); Ok(token()) }, |_m, _t| Ok(()), |_t| Ok(vec![]), |_| {}, |_| {}) else { panic!("should refuse an empty Wi‑Fi name") };
-        assert!(err.contains("Wi‑Fi name"));
-        assert!(!called.get(), "must not ask the cloud for a token without a network");
+    fn a_wifi_a_light_cannot_be_told_is_turned_down_first() {
+        let check = |n: &str, p: &str| Wifi { name: n.into(), password: p.into() }.check();
+        assert!(check("", "correct horse").is_err());
+        assert!(check(&"n".repeat(33), "correct horse").is_err());
+        assert!(check("Example Net", "short").is_err());
+        assert!(check("Example Net", &"p".repeat(65)).is_err());
+        assert!(check("Example Net", "").is_ok(), "an open Wi-Fi");
+        assert!(check("Example Net", &"p".repeat(64)).is_ok());
     }
 }

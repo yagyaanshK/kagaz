@@ -17,6 +17,7 @@ use kagaz_core::lights::afar::{Afar, Door};
 use kagaz_core::lights::daylight::{Day, Daylight, Do, Follow, Tone};
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
 use kagaz_core::lights::music::{self, Look, Music, Source};
+use kagaz_core::lights::pair;
 use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
 use kagaz_core::lights::store::{Keys, StoreError};
 use kagaz_core::lights::theatre::{self, Side, Theatre};
@@ -25,6 +26,7 @@ use kagaz_core::lights::wire::Trouble;
 use kagaz_core::lights::{self, Command, Found, Lights, Standing, State, Talk};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -486,6 +488,193 @@ pub async fn lights_account_fold(id: String) -> Result<View, String> {
 pub fn lights_account_rename(id: String, label: String) -> Result<View, String> {
     change_accounts(|a| a.rename(&id, &label))?;
     update(|_| Ok(()))
+}
+
+// ---------- a new light ----------
+
+/// The setup under way, if any. A newer one takes its place; the older one
+/// sees that and ends.
+static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+/// The sign-in that brought the account's homes, for the setup after it.
+static SETUP_LOGIN: Mutex<Option<(String, wipro::Login)>> = Mutex::new(None);
+
+struct Setup {
+    stop: Arc<AtomicBool>,
+    now: SetupNow,
+}
+
+/// How far a setup is.
+#[derive(Clone, Serialize)]
+#[serde(tag = "stage", rename_all = "lowercase")]
+pub enum SetupNow {
+    /// Signing in and getting the light's setup code.
+    Asking,
+    /// Calling the light until it comes.
+    Calling,
+    /// It came: the lights now in Kagaz, by id.
+    Added { ids: Vec<String> },
+    /// `why` is "nobody" when no light came in time, else words to show.
+    Failed { why: String },
+}
+
+fn signed_in_account(id: &str) -> Result<Account, String> {
+    let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
+    let found = all.signed_in().find(|a| a.id() == id).cloned();
+    found.ok_or_else(|| "Sign in to that account first.".into())
+}
+
+/// The homes of an account, for a new light to go in one.
+#[tauri::command]
+pub async fn lights_setup_homes(account: String) -> Result<Vec<wipro::Home>, String> {
+    blocking(move || {
+        let a = signed_in_account(&account)?;
+        let password = kept_password(&a)?;
+        with_signer(|signer| {
+            let mut session = Session::start(signer, &wipro::send, AppIdentity::load()?)?;
+            session.login_email(&a.country, &a.login, &password)?;
+            let homes = session.homes()?;
+            *SETUP_LOGIN.lock().map_err(|e| e.to_string())? = session.login().map(|l| (account.clone(), l));
+            Ok(homes)
+        })?
+    })
+    .await
+}
+
+/// Starts setting up the light that is blinking: it joins this Wi-Fi and
+/// this home of the account. The password goes to the light and is not kept.
+#[tauri::command]
+pub async fn lights_setup_start(account: String, home: String, wifi: String, password: String) -> Result<(), String> {
+    let wifi = pair::Wifi { name: wifi, password };
+    wifi.check()?;
+    let a = signed_in_account(&account)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(old) = SETUP.lock().map_err(|e| e.to_string())?.replace(Setup { stop: stop.clone(), now: SetupNow::Asking }) {
+        old.stop.store(true, Ordering::Relaxed);
+    }
+    std::thread::spawn(move || {
+        let end = match with_signer(|signer| set_up(signer, &a, &home, &wifi, &stop)).and_then(|r| r) {
+            Ok(Some(ids)) => SetupNow::Added { ids },
+            Ok(None) => return, // stopped: nobody looks any more
+            Err(why) => SetupNow::Failed { why },
+        };
+        setup_is(&stop, end);
+    });
+    Ok(())
+}
+
+/// Notes how far this setup is, unless another has taken its place.
+fn setup_is(mine: &Arc<AtomicBool>, now: SetupNow) {
+    if let Some(s) = SETUP.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|s| Arc::ptr_eq(&s.stop, mine)) {
+        s.now = now;
+    }
+}
+
+fn set_up(signer: &dyn wipro::Signer, a: &Account, home: &str, wifi: &pair::Wifi, stop: &Arc<AtomicBool>) -> Result<Option<Vec<String>>, String> {
+    let kept = SETUP_LOGIN.lock().map_err(|e| e.to_string())?.clone().filter(|(id, _)| *id == a.id());
+    let identity = AppIdentity::load()?;
+    let ahead = kagaz_core::localtime::utc_offset_secs();
+    let resumed = match kept {
+        Some((_, login)) => {
+            let s = Session::resume(signer, &wipro::send, identity.clone(), &login)?;
+            s.setup_code(home, ahead).ok().map(|code| (s, code))
+        }
+        None => None,
+    };
+    let (session, code) = match resumed {
+        Some(both) => both,
+        None => {
+            let mut s = Session::start(signer, &wipro::send, identity)?;
+            s.login_email(&a.country, &a.login, &kept_password(a)?)?;
+            let code = s.setup_code(home, ahead)?;
+            (s, code)
+        }
+    };
+    setup_is(stop, SetupNow::Calling);
+    let came = match pair::run(wifi, &code, &pair::air::send, &|| session.arrived(&code), stop, &std::thread::sleep)? {
+        pair::Outcome::Joined(ids) => ids,
+        pair::Outcome::Refused(why) => return Err(why),
+        pair::Outcome::Nobody => return Err("nobody".into()),
+        pair::Outcome::Stopped => return Ok(None),
+    };
+    // The account's list can be a moment behind.
+    for wait in [0, 2, 3, 5] {
+        std::thread::sleep(Duration::from_secs(wait));
+        let mut haul = session.lights()?;
+        haul.lights.retain(|l| came.contains(&l.id));
+        if haul.lights.is_empty() {
+            continue;
+        }
+        haul.others = 0;
+        haul.lights.iter_mut().for_each(|l| l.room = a.room.clone());
+        let ids = haul.lights.iter().map(|l| l.id.clone()).collect();
+        take(haul, &a.id())?;
+        return Ok(Some(ids));
+    }
+    Err("The light is in your Wipro account now, but Wipro did not give its key yet. Press Refresh now in a minute.".into())
+}
+
+/// How far the setup is; None when there is none.
+#[tauri::command]
+pub fn lights_setup_check() -> Option<SetupNow> {
+    SETUP.lock().ok()?.as_ref().map(|s| s.now.clone())
+}
+
+#[tauri::command]
+pub fn lights_setup_stop() {
+    if let Some(s) = SETUP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        s.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The Wi-Fi this computer is on.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct WifiNow {
+    name: String,
+    /// On the 5 or 6 GHz band, which lights do not hear.
+    fast: bool,
+}
+
+/// Which Wi-Fi this computer is on, where the system tells.
+#[tauri::command]
+pub async fn lights_wifi_now() -> Option<WifiNow> {
+    tauri::async_runtime::spawn_blocking(wifi_now).await.ok()?
+}
+
+#[cfg(target_os = "linux")]
+fn wifi_now() -> Option<WifiNow> {
+    let out = std::process::Command::new("nmcli").args(["-t", "-f", "ACTIVE,FREQ,SSID", "device", "wifi", "list", "--rescan", "no"]).env("LC_ALL", "C").output().ok()?;
+    wifi_in_nmcli(&String::from_utf8_lossy(&out.stdout))
+}
+#[cfg(windows)]
+fn wifi_now() -> Option<WifiNow> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("netsh").args(["wlan", "show", "interfaces"]).creation_flags(0x0800_0000).output().ok()?;
+    wifi_in_netsh(&String::from_utf8_lossy(&out.stdout))
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+fn wifi_now() -> Option<WifiNow> {
+    None
+}
+
+/// `yes:5180 MHz:Name`, with `\:` for a colon in the name.
+#[cfg(any(target_os = "linux", test))]
+fn wifi_in_nmcli(text: &str) -> Option<WifiNow> {
+    let (mhz, name) = text.lines().find_map(|l| l.strip_prefix("yes:"))?.split_once(':')?;
+    let (mut plain, mut letters) = (String::new(), name.chars());
+    while let Some(c) = letters.next() {
+        plain.extend(if c == '\\' { letters.next() } else { Some(c) });
+    }
+    let mhz: u32 = mhz.split(' ').next()?.parse().ok()?;
+    (!plain.is_empty()).then_some(WifiNow { name: plain, fast: mhz >= 5000 })
+}
+
+/// `SSID : Name` and `Channel : 36`. Windows translates most of the words,
+/// not SSID; without a channel it is taken for one lights hear.
+#[cfg(any(windows, test))]
+fn wifi_in_netsh(text: &str) -> Option<WifiNow> {
+    let value = |k: &str| text.lines().filter_map(|l| l.split_once(':')).find(|(n, _)| n.trim() == k).map(|(_, v)| v.trim().to_string());
+    let name = value("SSID").filter(|n| !n.is_empty())?;
+    Some(WifiNow { name, fast: value("Channel").and_then(|c| c.parse::<u32>().ok()).is_some_and(|c| c > 14) })
 }
 
 fn slot(id: &str) -> Slot {
@@ -1314,6 +1503,18 @@ pub async fn light_daylight_resume(app: AppHandle, id: String) -> Result<Dayligh
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+
+    #[test]
+    fn the_wifi_this_computer_is_on_is_read() {
+        let now = |name: &str, fast| Some(super::WifiNow { name: name.into(), fast });
+        assert_eq!(super::wifi_in_nmcli("no:2412 MHz:Next Door\nyes:5180 MHz:Example\\: Net\n"), now("Example: Net", true));
+        assert_eq!(super::wifi_in_nmcli("yes:2437 MHz:Example Net\n"), now("Example Net", false));
+        assert_eq!(super::wifi_in_nmcli("no:2412 MHz:Next Door\n"), None);
+        assert_eq!(super::wifi_in_nmcli("yes:2437 MHz:\n"), None, "a hidden one has no name to fill in");
+        let windows = "    Name                   : Wi-Fi\r\n    SSID                   : Example: Net\r\n    BSSID                  : 00:00:5e:00:53:01\r\n    Channel                : 36\r\n";
+        assert_eq!(super::wifi_in_netsh(windows), now("Example: Net", true));
+        assert_eq!(super::wifi_in_netsh("    State : disconnected\r\n"), None);
+    }
 
     fn known(key: &str) -> super::connect::Known {
         super::connect::Known {

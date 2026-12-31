@@ -79,11 +79,42 @@ The light then says "via Wipro".
 - **On the home network only:** Music, Theatre, schedules and Daylight.
 - **The sign-in** stays in memory while Kagaz is open. If Wipro refuses it,
   Kagaz waits a minute before trying again, then longer each time.
-- **Not tried on a real light yet** (tests use a pretend server). The calls:
-  state from the account's device list (`cloudOnline`, `dataPointInfo.dps`),
-  changes with `thing.m.device.dp.publish`.
+- **Tried on real Wipro lights** from another network (2026-12-31): they
+  showed "via Wipro" and the server took the changes. The calls: state from
+  the account's device list (`cloudOnline`, `dataPointInfo.dps`), changes
+  with `thing.m.device.dp.publish`.
 
 The code is `lights/afar.rs`, over `lights/wipro.rs`.
+
+## Setting up a new light
+
+**Accounts and lights**, then **Set up a new light**, puts a Wipro light
+that is new or was reset on your Wi-Fi and in an account that is signed in,
+without the Wipro app. With several accounts Kagaz asks which one.
+
+1. Switch the light off and on three times, until it blinks fast.
+2. Type the Wi-Fi it is to use. Kagaz fills in the name of the one the
+   computer is on (Linux and Windows).
+3. Wait, for two minutes at most. Then give it a name and a room.
+
+- **2.4 GHz only.** The lights do not hear 5 GHz. The computer may be on
+  5 GHz or on a cable, as long as it is the same home network and the router
+  passes broadcasts on to its 2.4 GHz side. A guest Wi-Fi often does not.
+- **The Wi-Fi password** goes to the light over the air, and anyone near who
+  listens in those seconds can read it. That is how these lights are made;
+  their own app does the same. Kagaz does not keep the password.
+- **A light of another account** has to be removed there first. Wipro then
+  says so, and Kagaz shows it.
+- **Only this way in.** A light that blinks slowly offers its own Wi-Fi
+  instead; Kagaz does not do that way, nor over Bluetooth, yet.
+- **Computers only** for now, as the Wipro sign-in is.
+- **Not tried on a real light yet.** Tested with a pretend light that reads
+  the message back, and a pretend server.
+
+The code is `lights/pair`: `air.rs` writes the message as packet lengths and
+multicast addresses, `mod.rs` calls the light while it asks the server who
+came (`s.m.gw.token.create`, then `thing.m.device.list.token` every two
+seconds).
 
 **The sign-in uses Home Assistant's client id**, as Kagaz has none of its
 own yet. Tuya could stop that at any time: new sign-ins would fail, lights

@@ -556,8 +556,9 @@ from then on talks to the lights on your own Wi-Fi. Your own Tuya developer
 project or a light's own key work as well. **Connect** is on the page whether
 or not a light is found, so you can sign in from any network. To switch a
 light you are on its Wi-Fi, or its Wipro account stays signed in: then Kagaz
-goes through Wipro when you are away, and the light says so (not yet tried on
-a real light). The lights stay in their app and in Alexa.
+goes through Wipro when you are away, and the light says so. A new Wipro light
+can be put on your Wi-Fi from Kagaz too, on a computer (not yet tried on a real
+light). The lights stay in their app and in Alexa.
 
 A light's sheet also has **Schedules**: turn it, or its whole room, on or off
 and set its shade at a time of day, or at sunrise or sunset with an offset, on

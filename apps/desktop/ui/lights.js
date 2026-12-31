@@ -1790,7 +1790,8 @@ const KagazLights = (() => {
           }
           list.appendChild(el("div", "tv-way-section", "Add lights"));
         }
-        row(accounts.length ? "plus" : "bulb", accounts.length ? "Another Wipro account" : "Your Wipro account", "Email and password — Kagaz stays signed in and syncs", () => wiproSignIn());
+        if (accounts.some((a) => !a.folded)) row("plus", "Set up a new light", "Out of its box, or reset: put it on your Wi-Fi", () => newLight());
+        row(accounts.length ? "enter" : "bulb", accounts.length ? "Another Wipro account" : "Your Wipro account", "Email and password — Kagaz stays signed in and syncs", () => wiproSignIn());
         row("qr", "Smart Life or Tuya Smart app", "Scan a code from the app that has your lights", () => first());
         row("tools", "Other ways", "A light's own key, or a Tuya developer project", others);
         const buttons = [cancel()];
@@ -1886,8 +1887,133 @@ const KagazLights = (() => {
         }));
       }
 
+      // A light that is on no Wi-Fi yet, into one of the accounts: asked
+      // each time when there are several.
+      function newLight() {
+        const mine = accounts.filter((a) => !a.folded);
+        if (mine.length === 1) { setUp(mine[0], () => chooseConnect()); return; }
+        const { list, row } = rows();
+        for (const a of mine) row("bulb", accountName(a), some(lightsOf(a)), () => setUp(a, () => newLight()));
+        page("Which account is it for?", [list], [press("", "Back", () => chooseConnect())]);
+      }
+
+      // `typed` is what was filled in before, when it is tried again.
+      function setUp(a, back, typed) {
+        const wifi = field("Wi-Fi name"), pass = field("Wi-Fi password", true);
+        const home = el("label", "light-field", "Home in the Wipro app");
+        const sel = el("select");
+        home.hidden = true;
+        home.appendChild(sel);
+        const band = el("p", "small muted light-hint");
+        band.hidden = true;
+        if (typed) [wifi.input.value, pass.input.value] = [typed.wifi, typed.password];
+        const ok = press("accent", "Set up", () => go());
+        let homes = null;
+        const go = async () => {
+          const was = { wifi: wifi.input.value, password: pass.input.value };
+          if (!was.wifi) { tellNote("Type the name of your Wi-Fi.", true); wifi.input.focus(); return; }
+          ok.disabled = true;
+          const here = step;
+          try {
+            if (!homes) {
+              tellNote("Signing in to your account…", false, true);
+              homes = await invoke("lights_setup_homes", { account: a.id });
+              if (here !== step) return;
+              if (!homes.length) throw "This account has no home yet. Make one in the Wipro app first.";
+              // Only with several is there something to choose.
+              for (const h of homes) sel.appendChild(Object.assign(el("option", "", h.name || "Home"), { value: h.id }));
+              if (homes.length > 1) {
+                home.hidden = false;
+                ok.disabled = false;
+                tellNote("Choose the home it is for, then press Set up.");
+                sel.focus();
+                return;
+              }
+              sel.value = homes[0].id;
+            }
+            await invoke("lights_setup_start", { account: a.id, home: sel.value, ...was });
+            if (here === step) calling(a, back, was); else invoke("lights_setup_stop");
+          } catch (e) {
+            if (here !== step) return;
+            ok.disabled = false;
+            tellNote(String(e), true);
+          }
+        };
+        const here = page("Set up a new light", [
+          steps("Switch the light on, close to your Wi-Fi.", "Switch it off and on *three times*, about a second each, until it *blinks fast*.", "Type the Wi-Fi it is to use. Lights need the *2.4 GHz* band."),
+          form([wifi.label, band, pass.label, home, hiddenSubmit()], go),
+          el("p", "small muted", `The light goes into the account ${accountName(a)}, so the Wipro app shows it too. Kagaz tells it the Wi-Fi password and does not keep that.`),
+        ], [press("", "Back", back), ok]);
+        if (!typed) {
+          invoke("lights_wifi_now").then((now) => {
+            if (here !== step || !now) return;
+            if (!wifi.input.value) { wifi.input.value = now.name; if (!pass.input.value) pass.input.focus(); }
+            band.hidden = !now.fast;
+            band.textContent = `This device is on the 5 GHz band of ${now.name}. If your 2.4 GHz Wi-Fi has another name, type that one.`;
+          }, () => {});
+        }
+        setTimeout(() => (wifi.input.value ? pass : wifi).input.focus(), 0);
+      }
+
+      function calling(a, back, was) {
+        const here = page("Looking for the light", [
+          el("p", "", "Keep the light on and this window open. It stops blinking once it has joined, usually within a minute."),
+        ], [press("", "Stop", () => { invoke("lights_setup_stop"); setUp(a, back, was); })]);
+        const look = async () => {
+          let now;
+          try { now = await invoke("lights_setup_check"); } catch (e) { now = { stage: "failed", why: String(e) }; }
+          if (here !== step) return;
+          if (now && now.stage === "added") { added(now.ids); return; }
+          if (!now || now.stage === "failed") { notAdded(a, back, was, now ? now.why : "nobody"); return; }
+          tellNote(now.stage === "asking" ? "Asking Wipro for a setup code…" : "Telling the light your Wi-Fi…", false, true);
+          poll = setTimeout(look, 1000);
+        };
+        look();
+      }
+
+      function notAdded(a, back, was, why) {
+        const parts = why === "nobody" ? [
+          el("p", "", "No light joined in two minutes. Check these, then try again:"),
+          steps("The light still *blinks fast*. If not, switch it off and on three times again.", "The Wi-Fi *name and password* are right: big and small letters count.", "The Wi-Fi has a *2.4 GHz* band, and this device is on the same network."),
+        ] : [el("p", "cap-warn", why)];
+        page("The light was not added", parts, [press("", "Close", () => finish(null)), press("accent", "Try again", () => setUp(a, back, was))]);
+      }
+
+      async function added(ids) {
+        const here = step;
+        try { take(await invoke("lights_saved")); } catch (e) { if (here === step) tellNote(String(e), true); return; }
+        render();
+        rescan();
+        if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
+        if (here !== step) return;
+        const fresh = lights.filter((l) => ids.includes(l.id));
+        const each = fresh.map((l) => {
+          const name = field(fresh.length > 1 ? `Name of ${l.name}` : "Name"), room = field("Room (optional)");
+          [name.input.value, room.input.value] = [l.name, l.room || ""];
+          return { l, name, room };
+        });
+        const ok = press("accent", "Done", () => go());
+        const go = async () => {
+          ok.disabled = true;
+          try {
+            let v = null;
+            for (const { l, name, room } of each) {
+              const [n, r] = [name.input.value.trim(), room.input.value.trim()];
+              if (n && n !== l.name) v = await invoke("light_rename", { id: l.id, name: n });
+              if (r !== (l.room || "")) v = await invoke("light_set_room", { id: l.id, room: r });
+            }
+            if (v) { take(v); render(); }
+            finish(null);
+          } catch (e) {
+            ok.disabled = false;
+            tellNote(String(e), true);
+          }
+        };
+        page(fresh.length === 1 ? "Your new light is ready" : `${some(fresh.length)} ready`, [form([...each.flatMap((x) => [x.name.label, x.room.label]), hiddenSubmit()], go)], [ok]);
+      }
+
       if (open) accountPage(open); else chooseConnect();
-      dlg.addEventListener("close", () => { step++; clearTimeout(poll); invoke("lights_qr_stop"); });
+      dlg.addEventListener("close", () => { step++; clearTimeout(poll); invoke("lights_qr_stop"); invoke("lights_setup_stop"); });
     });
   }
 

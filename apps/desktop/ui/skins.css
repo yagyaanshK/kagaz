@@ -1408,6 +1408,9 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; line-height: 1.4; }
 .light-form { display: flex; flex-direction: column; gap: 14px; margin: 0; }
 .light-field { display: flex; flex-direction: column; gap: 6px; font-size: 14px; font-weight: 500; }
+.light-field[hidden] { display: none; }
+.light-form .light-hint { margin: -6px 0 0; }
+.light-hint[hidden] { display: none; }
 .light-field input, .light-field select { width: 100%; font-weight: 400; }
 .light-qr { align-self: center; width: min(260px, 70vw); aspect-ratio: 1; border-radius: 8px; background: #fff; }
 .light-help summary { cursor: pointer; font-size: 14px; }

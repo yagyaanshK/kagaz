@@ -17,6 +17,7 @@
 //! one loads the real library through JNI.
 
 use super::connect::{Haul, Known};
+use super::pair::{Arrived, Code};
 use super::wire::Points;
 use aes_gcm::aead::{Aead, Nonce};
 use aes_gcm::{Aes128Gcm, KeyInit as _};
@@ -276,6 +277,15 @@ pub struct Login {
     device_id: String,
     sid: String,
     ecode: Option<String>,
+    region: String,
+}
+
+/// A home of the account; its devices are each in one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Home {
+    /// As text: the page's numbers would round it.
+    pub id: String,
+    pub name: String,
 }
 
 /// A device of the account as Wipro's server last heard from it.
@@ -300,12 +310,14 @@ pub struct Session<'a> {
     /// The account's own code, from the login answer; it goes into the
     /// key every logged-in request is sealed with.
     ecode: Option<String>,
+    /// Where the account lives, two letters: part of a setup code.
+    region: String,
 }
 
 impl<'a> Session<'a> {
     pub fn start(signer: &'a dyn Signer, send: Send<'a>, identity: AppIdentity) -> Result<Session<'a>, String> {
         let ch_key = signer.ch_key()?;
-        Ok(Session { signer, send, identity, device_id: new_device_id(), ch_key, sid: None, ecode: None })
+        Ok(Session { signer, send, identity, device_id: new_device_id(), ch_key, sid: None, ecode: None, region: String::new() })
     }
 
     /// Goes on with an earlier sign-in.
@@ -314,17 +326,23 @@ impl<'a> Session<'a> {
         s.device_id = login.device_id.clone();
         s.sid = Some(login.sid.clone());
         s.ecode = login.ecode.clone();
+        s.region = login.region.clone();
         Ok(s)
     }
 
     /// What to go on with later; None before it is signed in.
     pub fn login(&self) -> Option<Login> {
-        Some(Login { device_id: self.device_id.clone(), sid: self.sid.clone()?, ecode: self.ecode.clone() })
+        Some(Login { device_id: self.device_id.clone(), sid: self.sid.clone()?, ecode: self.ecode.clone(), region: self.region.clone() })
     }
 
     /// One classic call: build the parameters, seal the body, sign, send,
     /// and open the answer. `post` is the body before sealing.
     fn call(&self, api: &str, version: &str, post: Option<Value>) -> Result<Value, String> {
+        self.call_in(None, api, version, post)
+    }
+
+    /// The same, about one home where the call takes that beside its body.
+    fn call_in(&self, home: Option<&str>, api: &str, version: &str, post: Option<Value>) -> Result<Value, String> {
         let request_id = uuid::Uuid::new_v4().to_string();
         let enc_key = self.signer.enc_key(&request_id, self.ecode.as_deref())?;
         let body = post.map(|p| seal_body(&enc_key, p.to_string().as_bytes()));
@@ -347,6 +365,10 @@ impl<'a> Session<'a> {
         }
         if let Some(body) = &body {
             params.insert("postData", body.clone());
+        }
+        // Not among the signed ones.
+        if let Some(home) = home {
+            params.insert("gid", home.into());
         }
 
         let sign = self.signer.sign(&sign_string(&params))?;
@@ -419,28 +441,60 @@ impl<'a> Session<'a> {
         self.sid = Some(sid);
         let ecode = text(&session["ecode"]);
         self.ecode = (!ecode.is_empty()).then_some(ecode);
+        self.region = text(&session["domain"]["regionCode"]);
         Ok(())
     }
 
-    /// Every device in every home of the signed-in account, as the server
-    /// lists it.
-    fn devices(&self) -> Result<Vec<Value>, String> {
+    /// The homes of the signed-in account.
+    pub fn homes(&self) -> Result<Vec<Home>, String> {
         if self.sid.is_none() {
             return Err("not signed in".into());
         }
         let homes = self.call("m.life.home.space.list", "1.0", None)?;
         let homes = homes.as_array().cloned().unwrap_or_else(|| vec![homes]);
+        // Homes name their id in one of a few ways across versions.
+        let id = |h: &Value| ["gid", "homeId", "ownerId", "id"].iter().map(|k| text(&h[*k])).find(|s| !s.is_empty());
+        Ok(homes.iter().filter_map(|h| Some(Home { id: id(h)?, name: text(&h["name"]) })).collect())
+    }
+
+    /// Every device in every home of the signed-in account, as the server
+    /// lists it.
+    fn devices(&self) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
-        for home in &homes {
-            // Homes name their id in one of a few ways across versions.
-            let gid = ["gid", "homeId", "ownerId", "id"].iter().map(|k| text(&home[*k])).find(|s| !s.is_empty());
-            let Some(gid) = gid else { continue };
-            let devices = self.call("m.life.my.group.device.list", "2.2", Some(json!({ "gid": gid.parse::<i64>().unwrap_or(0) })))?;
+        for home in self.homes()? {
+            let devices = self.call("m.life.my.group.device.list", "2.2", Some(json!({ "gid": home.id.parse::<i64>().unwrap_or(0) })))?;
             if let Value::Array(list) = devices {
                 out.extend(list);
             }
         }
         Ok(out)
+    }
+
+    /// A code with which new lights join this home for the next minutes.
+    /// `ahead` is how far local time is ahead of UTC, in seconds.
+    pub fn setup_code(&self, home: &str, ahead: i64) -> Result<Code, String> {
+        if self.region.is_empty() {
+            return Err("Wipro did not say where this account lives, so a light cannot be told.".into());
+        }
+        let minutes = ahead.abs() / 60;
+        let zone = format!("{}{:02}:{:02}", if ahead < 0 { '-' } else { '+' }, minutes / 60, minutes % 60);
+        let got = self.call_in(Some(home), "s.m.gw.token.create", "1.0", Some(json!({ "timeZone": zone })))?;
+        let code = Code { region: self.region.clone(), token: text(&got["token"]), secret: text(&got["secret"]) };
+        if code.token.is_empty() || code.secret.is_empty() {
+            return Err("Wipro gave no code to set up a light with.".into());
+        }
+        Ok(code)
+    }
+
+    /// Which lights have come with a setup code so far.
+    pub fn arrived(&self, code: &Code) -> Result<Arrived, String> {
+        let got = self.call("thing.m.device.list.token", "5.0", Some(json!({ "token": code.token })))?;
+        let each = |k: &str| got[k].as_array().cloned().unwrap_or_default();
+        let why = |d: &Value| {
+            let said = text(&d["errorMsg"]);
+            if said.is_empty() { format!("Wipro turned the light away ({}).", text(&d["errorCode"])) } else { said }
+        };
+        Ok(Arrived { joined: each("successDevices").iter().map(|d| text(&d["id"])).filter(|id| !id.is_empty()).collect(), refused: each("errorDevices").iter().map(why).collect() })
     }
 
     /// Every light in every home of the signed-in account, with its key.
@@ -637,7 +691,7 @@ mod tests {
                     let body = open(param(c, "postData"));
                     assert_eq!((body["email"].as_str(), body["token"].as_str(), body["ifencrypt"].as_i64()), (Some("a@b.com"), Some("tok"), Some(1)));
                     assert!(!body["passwd"].as_str().unwrap().is_empty());
-                    Ok(sealed(json!({ "sid": "sid-1", "ecode": "63n6377333663n7n" })))
+                    Ok(sealed(json!({ "sid": "sid-1", "ecode": "63n6377333663n7n", "domain": { "regionCode": "EU" } })))
                 }
                 "m.life.home.space.list" => {
                     assert_eq!(param(c, "sid"), "sid-1", "signed in now");
@@ -652,6 +706,15 @@ mod tests {
                         { "devId": "nolocal", "name": "No key", "localKey": "", "uuid": "uuid3" },
                     ])))
                 }
+                "s.m.gw.token.create" => {
+                    assert_eq!(param(c, "gid"), "42", "the home goes beside the body");
+                    assert_eq!(open(param(c, "postData")), json!({ "timeZone": "-03:30" }));
+                    Ok(sealed(json!({ "token": "AbCd1234", "secret": "wXyZ", "key": "" })))
+                }
+                "thing.m.device.list.token" => {
+                    assert_eq!(open(param(c, "postData")), json!({ "token": "AbCd1234" }));
+                    Ok(sealed(json!({ "successDevices": [{ "id": "bulb2" }], "errorDevices": [{ "id": "x", "errorCode": "SOME_CODE", "errorMsg": "" }] })))
+                }
                 other => panic!("unexpected call {other}"),
             }
         };
@@ -662,6 +725,14 @@ mod tests {
         assert_eq!((haul.lights.len(), haul.others), (1, 2));
         let l = &haul.lights[0];
         assert_eq!((l.id.as_str(), l.name.as_str(), l.key.as_str(), l.uuid.as_str()), ("bulb1", "Bulb 1", "key-one-16-chars", "uuid1"));
+
+        // Setting up another, later, with the sign-in that was kept.
+        let s = Session::resume(&signer, &server, test_identity(), &s.login().unwrap()).unwrap();
+        assert_eq!(s.homes().unwrap(), [Home { id: "42".into(), name: "Home".into() }]);
+        let code = s.setup_code("42", -(3 * 3600 + 1800)).unwrap();
+        assert_eq!((code.region.as_str(), code.token.as_str(), code.secret.as_str()), ("EU", "AbCd1234", "wXyZ"));
+        let came = s.arrived(&code).unwrap();
+        assert_eq!((came.joined, came.refused), (vec!["bulb2".to_string()], vec!["Wipro turned the light away (SOME_CODE).".to_string()]));
     }
 
     #[test]
