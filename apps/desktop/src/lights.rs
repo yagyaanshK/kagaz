@@ -88,6 +88,11 @@ pub struct Told {
     through: Option<&'static str>,
 }
 
+/// Held by places.rs too, while it changes the rooms all devices share.
+pub(crate) fn list_lock() -> &'static Mutex<()> {
+    &LIST
+}
+
 fn view(list: Lights) -> Result<View, String> {
     let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
     let connected = list.lights.iter().filter(|l| keys.get(&l.id).is_some()).map(|l| l.id.clone()).collect();
@@ -119,7 +124,10 @@ pub async fn lights_scan(seconds: f32) -> Result<Around, String> {
             Ok(())
         })?;
         let (known, found): (Vec<Found>, Vec<Found>) = heard.into_iter().partition(|f| view.list.find(&f.id).is_some());
-        Ok(Around { view, here: known.into_iter().map(|f| f.id).collect(), found })
+        let here: Vec<String> = known.into_iter().map(|f| f.id).collect();
+        // Lights are heard only on their own network: which place this is.
+        super::places::answered(&here.iter().map(|id| format!("lights:{id}")).collect::<Vec<_>>());
+        Ok(Around { view, here, found })
     })
     .await
 }
@@ -1097,19 +1105,6 @@ pub fn light_bring_back(id: String) -> Result<View, String> {
     update(|l| l.bring_back(&id))
 }
 
-#[tauri::command]
-pub fn light_room_rename(old: String, new: String) -> Result<View, String> {
-    update(|l| l.room_rename(&old, &new))
-}
-
-#[tauri::command]
-pub fn light_room_remove(name: String) -> Result<View, String> {
-    update(|l| {
-        l.room_remove(&name);
-        Ok(())
-    })
-}
-
 // ---------- schedules ----------
 
 /// The fire second each schedule last ran, so a schedule runs once even
@@ -1200,10 +1195,10 @@ pub fn light_schedule_remove(id: String) -> Result<Vec<Schedule>, String> {
 }
 
 /// The light ids a schedule acts on, by its target.
-fn targets(list: &Lights, target: &Target) -> Vec<String> {
-    match target {
+fn targets(list: &Lights, schedule: &Schedule) -> Vec<String> {
+    match &schedule.target {
         Target::Light(id) => list.find(id).map(|l| l.id.clone()).into_iter().collect(),
-        Target::Room(room) => list.lights.iter().filter(|l| &l.room == room).map(|l| l.id.clone()).collect(),
+        Target::Room(room) => super::places::at_place(list, &schedule.place, room),
     }
 }
 
@@ -1213,7 +1208,7 @@ fn apply(schedule: &Schedule) {
     let Ok(list) = Lights::load(&Lights::default_path()) else { return };
     let commands = schedule.scene.commands();
     std::thread::scope(|s| {
-        for id in targets(&list, &schedule.target) {
+        for id in targets(&list, schedule) {
             let commands = &commands;
             s.spawn(move || apply_one(&id, commands));
         }

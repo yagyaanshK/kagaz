@@ -161,7 +161,15 @@ pub fn neighbours() -> HashMap<Ipv4Addr, String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        if let Ok(output) = std::process::Command::new("arp").arg("-a").output() {
+        let mut arp = std::process::Command::new("arp");
+        arp.arg("-a");
+        #[cfg(windows)]
+        {
+            // No console window flashing up beside the app.
+            use std::os::windows::process::CommandExt;
+            arp.creation_flags(0x0800_0000);
+        }
+        if let Ok(output) = arp.output() {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let ip = line

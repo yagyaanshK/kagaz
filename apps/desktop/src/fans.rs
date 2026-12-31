@@ -50,6 +50,11 @@ pub fn close_links() {
 }
 static LIST: Mutex<()> = Mutex::new(());
 
+/// Held by places.rs too, while it changes the rooms all devices share.
+pub(crate) fn list_lock() -> &'static Mutex<()> {
+    &LIST
+}
+
 fn load() -> Result<Fans, String> {
     let _list = LIST.lock().map_err(|e| e.to_string())?;
     Fans::load(&Fans::default_path()).map_err(|e| e.to_string())
@@ -175,32 +180,6 @@ pub fn fan_rename(id: String, name: String) -> Result<Fans, String> {
 #[tauri::command]
 pub fn fan_set_room(id: String, room: String) -> Result<Fans, String> {
     update(|f| f.set_room(&id, &room))
-}
-
-#[tauri::command]
-pub fn room_add(name: String) -> Result<Fans, String> {
-    update(|f| f.room_add(&name))
-}
-
-#[tauri::command]
-pub fn room_rename(old: String, new: String) -> Result<Fans, String> {
-    update(|f| f.room_rename(&old, &new))
-}
-
-#[tauri::command]
-pub fn room_remove(name: String) -> Result<Fans, String> {
-    update(|f| {
-        f.room_remove(&name);
-        Ok(())
-    })
-}
-
-#[tauri::command]
-pub fn room_order(order: Vec<String>) -> Result<Fans, String> {
-    update(|f| {
-        f.room_order(&order);
-        Ok(())
-    })
 }
 
 /// Tell a remembered fan something (or ask, with `read`) and bring its

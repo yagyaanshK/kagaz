@@ -25,6 +25,7 @@ mod onetouch;
 mod otqr;
 #[cfg(mobile)]
 mod mobile;
+mod places;
 mod printers;
 mod printing;
 mod purifiers;
@@ -2211,8 +2212,9 @@ pub fn run() {
             lights::light_set_room,
             lights::light_forget,
             lights::light_bring_back,
-            lights::light_room_rename,
-            lights::light_room_remove,
+            places::places_settle,
+            places::places_here,
+            places::place_change,
             lights::lights_wipro_signin,
             lights::lights_accounts_sync,
             lights::lights_account_fold,
@@ -2305,10 +2307,6 @@ pub fn run() {
             remote::remote_pair_finish,
             remote_view::remote_startup_files,
             remote_view::remote_disconnect,
-            fans::room_add,
-            fans::room_rename,
-            fans::room_remove,
-            fans::room_order,
             fans::fan_send,
             printing::print_queues,
             printing::choose_print_file,

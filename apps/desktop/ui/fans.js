@@ -308,32 +308,12 @@ const KagazFans = (() => {
     return c;
   }
 
+  // Its room, from the rooms all devices share (places.js).
   function roomSelect(f) {
-    const label = el("label", "fan-room-pick", "Room ");
-    const sel = el("select");
-    sel.setAttribute("aria-label", `Room of ${f.name}`);
-    const none = el("option", "", "No room");
-    none.value = "";
-    sel.appendChild(none);
-    for (const r of data.rooms) {
-      const o = el("option", "", r);
-      o.value = r;
-      sel.appendChild(o);
-    }
-    const add = el("option", "", "New room…");
-    add.value = "\u0000new";
-    sel.appendChild(add);
-    sel.value = f.room || "";
-    sel.addEventListener("change", async () => {
-      let room = sel.value;
-      if (room === "\u0000new") {
-        room = await KagazAsk.name("Name the room", "", "Add room");
-        if (!room) { sel.value = f.room || ""; return; }
-      }
-      await apply(() => invoke("fan_set_room", { id: f.id, room }));
-    });
-    label.appendChild(sel);
-    return label;
+    const b = button("fan-room-pick", f.room ? `Room: ${f.room}` : "Choose a room", async () => {
+      if (await KagazPlaces.chooseSpot(`fans:${f.id}`, f.name)) await apply(() => invoke("fans_saved"));
+    }, f.room ? `Room of ${f.name}: ${f.room}` : `Choose a room for ${f.name}`);
+    return b;
   }
 
   async function rename(f) {
@@ -378,8 +358,11 @@ const KagazFans = (() => {
 
   // ---------- rooms ----------
 
-  function roomBox(name, fansIn) {
-    const title = name || "No room";
+  // `r` is a shared room; null for the fans in none. With several places
+  // the title says which one it is at.
+  function roomBox(r, fansIn, where) {
+    const name = r ? r.name : "";
+    const title = [name || "No room", where].filter(Boolean).join(" \u00b7 ");
     const box = el("section", "home-group fan-room" + (collapsed.has(title) ? "" : " open"));
     const head = el("div", "home-group-head");
     const toggle = el("button", "home-group-toggle");
@@ -404,16 +387,10 @@ const KagazFans = (() => {
       render();
     });
     head.appendChild(toggle);
-    if (arranging && name) {
-      head.appendChild(button("link", "Rename", async () => {
-        const n = await KagazAsk.name("Name the room", name, "Rename");
-        if (n && n !== name) await apply(() => invoke("room_rename", { old: name, new: n }));
-      }, `Rename room ${name}`));
-      head.appendChild(button("link", "Remove", async () => {
-        if (await KagazAsk.confirm(`Remove the room ${name}?`, "Remove room", "Its fans stay, in no room.")) {
-          await apply(() => invoke("room_remove", { name }));
-        }
-      }, `Remove room ${name}`));
+    if (arranging && r && !where) {
+      head.appendChild(button("link", "Edit", async () => {
+        if (await KagazPlaces.roomSheet(r.id)) await apply(() => invoke("fans_saved"));
+      }, `Edit the room ${name}`));
     }
     box.appendChild(head);
     for (const f of fansIn) tiles.appendChild(card(f));
@@ -426,16 +403,21 @@ const KagazFans = (() => {
     const root = $("fan-rooms");
     const fresh = document.createDocumentFragment();
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-    for (const r of data.rooms) {
-      const fansIn = data.fans.filter((f) => f.room === r).sort(byName);
-      if (fansIn.length || arranging) fresh.appendChild(roomBox(r, fansIn));
+    const left = new Set(data.fans);
+    const box = (r, of, where) => {
+      of.forEach((f) => left.delete(f));
+      if (of.length || (arranging && r && !where)) fresh.appendChild(roomBox(r, of.sort(byName), where));
+    };
+    const several = KagazPlaces.several();
+    for (const p of several ? KagazPlaces.all() : [KagazPlaces.place()]) {
+      const where = p.id === KagazPlaces.place().id ? "" : p.name;
+      for (const r of p.rooms) box(r, [...left].filter((f) => { const s = KagazPlaces.spot(`fans:${f.id}`); return s.place === p.id && s.room === r.id; }), where);
+      if (several) box(null, [...left].filter((f) => KagazPlaces.spot(`fans:${f.id}`).place === p.id), where);
     }
-    const loose = data.fans.filter((f) => !f.room || !data.rooms.includes(f.room)).sort(byName);
-    if (loose.length) fresh.appendChild(roomBox("", loose));
+    if (left.size) box(null, [...left]);
     if (arranging) {
       fresh.appendChild(button("fan-add-room", "+ Add room", async () => {
-        const n = await KagazAsk.name("Name the room", "", "Add room");
-        if (n) await apply(() => invoke("room_add", { name: n }));
+        if (await KagazPlaces.addRoom()) await apply(() => invoke("fans_saved"));
       }));
     }
     root.replaceChildren(fresh);
@@ -568,6 +550,7 @@ const KagazFans = (() => {
   }
 
   async function show() {
+    await KagazPlaces.settle([]);
     try {
       data = await invoke("fans_saved");
     } catch (e) {
@@ -593,12 +576,53 @@ const KagazFans = (() => {
     render();
   });
 
-  // Home's Found on your network: this fan's Add, with its name ready.
+  // The nearby list: this fan's Add, with its name ready.
   function addFound(x, suggested) {
     if (!found.some((y) => y.id === x.id)) found.push(x);
     render();
     add(x, suggested);
   }
 
-  return { show, rescan, homeWords, words, addFound };
+  // ---------- for Home ----------
+
+  // Home's tile and switch for a fan. It is never asked anything until its
+  // switch is tapped: a fan takes only so many connections.
+  const problems = new Map(); // id -> why the last order did not reach it
+  const home = {
+    tile(f) {
+      const now = data.fans.find((x) => x.id === f.id) || f, s = now.last_state;
+      const bad = problems.get(f.id);
+      const left = timerLeft(now);
+      const timer = left !== null && left > 0 ? ` \u00b7 off in ${now.timer_estimated ? "about " : ""}${Math.ceil(left / 60)} min` : "";
+      const old = s && now.last_seen && Date.now() / 1000 - now.last_seen > 15 * 60;
+      return {
+        on: !!(s && s.power), busy: busy.has(f.id), why: bad ? "away" : "",
+        words: busy.has(f.id) ? "Sending\u2026" : bad ? "Out of reach" : s ? words(s, profile(now).color) + timer + (old ? ` \u00b7 ${ago(now.last_seen)}` : "") : "Not reached yet",
+      };
+    },
+    take(v) { if (!busy.size) data = v; },
+    async power(f, on) {
+      if (busy.has(f.id)) return;
+      busy.add(f.id);
+      KagazHome.changed(`fans:${f.id}`);
+      try {
+        const out = await invoke("fan_send", { id: f.id, command: { kind: "power", value: on } });
+        data = out.fans;
+        reachable.add(f.id);
+        problems.delete(f.id);
+      } catch (e) {
+        reachable.delete(f.id);
+        problems.set(f.id, String(e));
+      } finally {
+        busy.delete(f.id);
+        KagazHome.changed(`fans:${f.id}`);
+      }
+    },
+  };
+  function ago(seconds) {
+    const m = Math.round((Date.now() / 1000 - seconds) / 60);
+    return m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+  }
+
+  return { show, rescan, homeWords, words, addFound, home };
 })();

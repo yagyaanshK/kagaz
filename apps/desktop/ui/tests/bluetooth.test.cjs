@@ -13,7 +13,7 @@ function load() {
     appendChild(node) { this.children.push(node); return node; },
   });
   const source = fs.readFileSync(path.join(__dirname, '../bluetooth.js'), 'utf8')
-    .replace('return { homeShown, search, render };', 'return { deviceName, deviceLine, bars, kindWord, openDetails };');
+    .replace(/return \{\s*homeShown, search, render, allow[\s\S]*?\n  \};/, 'return { deviceName, deviceLine, bars, kindWord, openDetails };');
   return vm.runInNewContext(source + '\nKagazBluetooth;', {
     document: { documentElement: { dataset: {} }, createElement: element },
     window: { addEventListener() {} },

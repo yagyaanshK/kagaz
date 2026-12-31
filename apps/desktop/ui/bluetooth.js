@@ -1,17 +1,13 @@
-// Found over Bluetooth (bluetooth.js): Home's card of the Bluetooth LE
-// devices in range — the Bluetooth counterpart of "Found on your network".
-// The ones Kagaz can use (a Tuya light, an Atomberg fan) come first with a
-// way in; then the named devices by signal strength, strongest first; then
-// the anonymous beacons (phones, watches, trackers) folded into one row the
-// person can open. Tapping a device Kagaz doesn't control shows a small
-// sheet of what it is.
+// The Bluetooth LE devices in range (bluetooth.js), for the one list of
+// devices nearby that nearby.js draws: the look itself, what each device is
+// called, its row and its sheet.
 //
 // It only listens to advertisements (kagaz-core bluetooth::sweep) — it never
 // connects, so it touches nothing. One look when Home first shows and again
-// on the bar's refresh; nothing runs in the background. Like the network
-// card, the look never asks by itself: on desktop it uses Bluetooth when the
-// adapter is on; on Android a row asks once for the Nearby-devices
-// permission, and only then does it look.
+// on a refresh; nothing runs in the background. The look never asks by
+// itself: on desktop it uses Bluetooth when the adapter is on; on Android a
+// row asks once for the Nearby-devices permission, and only then does it
+// look.
 
 const KagazBluetooth = (() => {
   const OS = document.documentElement.dataset.os || "gnome";
@@ -22,7 +18,6 @@ const KagazBluetooth = (() => {
   const write = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
 
   let seen = [];
-  let anonOpen = false;
   let searching = false;
   let searched = false;
   let trouble = "";
@@ -141,11 +136,13 @@ const KagazBluetooth = (() => {
 
   // ---------- rows ----------
 
-  function knownRow(d) {
+  // `marks`: the signs of how it was found (nearby.js).
+  function knownRow(d, marks) {
     const li = el("li", "rc-row nearby-row");
     const text = el("span", "tile-text");
     text.append(el("span", "tile-name bt-known", deviceName(d)), el("span", "tile-sub", deviceLine(d)));
     const end = el("span", "bt-end");
+    if (marks) end.appendChild(marks);
     end.appendChild(signalEl(d.rssi));
     const word = d.maker === "Tuya" ? "Set up" : "Add";
     end.appendChild(textButton("nearby-add", word, () => openTool(d), `${word} ${deviceName(d)}`));
@@ -153,7 +150,7 @@ const KagazBluetooth = (() => {
     return li;
   }
 
-  function otherRow(d) {
+  function otherRow(d, marks, same) {
     const li = el("li", "rc-row nearby-row");
     li.tabIndex = 0;
     li.setAttribute("role", "button");
@@ -161,18 +158,21 @@ const KagazBluetooth = (() => {
     const text = el("span", "tile-text");
     text.append(el("span", "tile-name", deviceName(d)), el("span", "tile-sub", deviceLine(d)));
     const end = el("span", "bt-end");
+    if (marks) end.appendChild(marks);
     end.appendChild(signalEl(d.rssi));
     const chev = el("span", "nearby-chev");
     chev.innerHTML = KagazIcons.svg("forward");
     end.appendChild(chev);
     li.append(icon(KIND_ICON[d.kind] || "device"), text, end);
-    li.addEventListener("click", () => openDetails(d));
-    li.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openDetails(d); } });
+    li.addEventListener("click", () => openDetails(d, same));
+    li.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openDetails(d, same); } });
     return li;
   }
 
   // One device's sheet: what it is, and that Kagaz doesn't control it yet.
-  function openDetails(d) {
+  // `same`: devices on the network it may be ({ name, go }), for the person
+  // to say so.
+  function openDetails(d, same) {
     return KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet", "nearby-sheet");
       dlg.appendChild(el("h3", "ask-title", deviceName(d)));
@@ -189,6 +189,15 @@ const KagazBluetooth = (() => {
       words.append(el("span", "tv-way-name", "Kagaz doesn't control this yet"), el("span", "tv-way-what", `${kindWord(d)}s like this aren't among the devices Kagaz works with over Bluetooth.`));
       r.append(icon("info"), words);
       list.appendChild(r);
+      for (const s of same || []) {
+        const b = el("button", "tv-way");
+        b.type = "button";
+        const w = el("span", "tv-way-words");
+        w.append(el("span", "tv-way-name", `Same as ${s.name} on your network`), el("span", "tv-way-what", "Show the two as one device from now on"));
+        b.append(icon("check"), w);
+        b.addEventListener("click", () => { finish(null); s.go(); });
+        list.appendChild(b);
+      }
       dlg.appendChild(list);
       if (!PHONE) {
         const row = el("div", "actions");
@@ -200,75 +209,19 @@ const KagazBluetooth = (() => {
 
   // ---------- drawing ----------
 
+  // nearby.js draws the one list, these devices in it.
   function render() {
-    const card = $("home-bluetooth");
-    const list = $("home-bluetooth-list");
-    if (!card || !list) return;
-    $("home-bluetooth-progress").classList.toggle("hidden", !searching);
-    card.setAttribute("aria-busy", searching ? "true" : "false");
-
-    const known = seen.filter((d) => d.known_to_kagaz);
-    const named = seen.filter((d) => !d.known_to_kagaz && d.name);
-    const anon = seen.filter((d) => !d.known_to_kagaz && !d.name);
-
-    $("home-bluetooth-sub").textContent = searching && !searched
-      ? "Listening for Bluetooth devices…"
-      : (known.length || named.length)
-        ? "Bluetooth devices near this device. The ones Kagaz can use come first."
-        : trouble ? "Could not look over Bluetooth: " + trouble : "No Bluetooth devices nearby.";
-
-    const rows = [];
-
-    // Android: ask once before looking at all.
-    if (PHONE && !btReady) {
-      $("home-bluetooth-sub").textContent = "See the Bluetooth devices around you.";
-      const li = el("li", "rc-row nearby-row nearby-ask");
-      const text = el("span", "tile-text");
-      text.append(el("span", "tile-name", "Find devices over Bluetooth"), el("span", "tile-sub", "Android asks to allow Nearby devices for Kagaz."));
-      li.append(icon("bulb"), text, textButton("nearby-add", "Allow", (b) => allow(b), "Allow Bluetooth to find devices"));
-      rows.push(li);
-      list.replaceChildren(...rows);
-      card.classList.remove("hidden");
-      return;
-    }
-
-    rows.push(...known.map(knownRow), ...named.map(otherRow));
-
-    if (anon.length) {
-      const li = el("li", "rc-row nearby-row nearby-all");
-      li.tabIndex = 0;
-      li.setAttribute("role", "button");
-      li.setAttribute("aria-expanded", anonOpen ? "true" : "false");
-      const text = el("span", "tile-text");
-      text.append(
-        el("span", "tile-name", `${anon.length} unnamed device${anon.length === 1 ? "" : "s"}`),
-        el("span", "tile-sub", anonOpen ? "Phones, watches and beacons with no name." : "Phones, watches and beacons with no name. Tap to show.")
-      );
-      const chev = el("span", "nearby-chev" + (anonOpen ? " is-open" : ""));
-      chev.innerHTML = KagazIcons.svg("forward");
-      li.append(icon("device"), text, chev);
-      const toggle = () => { anonOpen = !anonOpen; render(); };
-      li.addEventListener("click", toggle);
-      li.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(); } });
-      rows.push(li);
-      if (anonOpen) rows.push(...anon.map(otherRow));
-    }
-
-    list.replaceChildren(...rows);
-    // Nothing found and nothing coming: no card at all.
-    const empty = !searching && searched && !known.length && !named.length && !anon.length && !trouble;
-    card.classList.toggle("hidden", empty);
+    if (typeof KagazNearby !== "undefined") KagazNearby.render();
   }
 
   // Home on screen: the first look of this run of the app.
   function homeShown() {
     if (PHONE) btReady = read(ASK_KEY, false) ? btReady : false;
-    render();
     if (!searched && !searching && !(PHONE && !btReady)) search();
   }
 
-  const home = $("home");
-  if (home) home.addEventListener("refresh", () => search());
-
-  return { homeShown, search, render };
+  return {
+    homeShown, search, render, allow, deviceName, deviceLine, kindWord, signalEl, knownRow, otherRow, openDetails,
+    now: () => ({ seen, searching, searched, trouble, asks: PHONE && !btReady }),
+  };
 })();

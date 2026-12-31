@@ -13,7 +13,7 @@ function load() {
     appendChild(node) { this.children.push(node); return node; },
   });
   const source = fs.readFileSync(path.join(__dirname, '../nearby.js'), 'utf8')
-    .replace('return { homeShown, search, render };', 'return { hostLine, computerSuggestions, openHost };');
+    .replace('return { homeShown, search, render };', 'return { hostLine, computerSuggestions, openHost, pairUp, maybe, netKey, btKey };');
   return vm.runInNewContext(source + '\nKagazNearby;', {
     document: { documentElement: { dataset: {} }, createElement: element },
     window: { addEventListener() {} },
@@ -60,4 +60,55 @@ test('mobile forms are distinct and an anonymous private address is not called a
   assert.doesNotMatch(api.hostLine(host), /phone|tablet/i);
   const dialog = api.openHost(host, null, 'closer');
   assert.match(dialog.children.map(node => node.textContent).join('\n'), /has not shared an identifiable model/);
+});
+
+// ---------- one device, found over Wi-Fi and over Bluetooth ----------
+
+const net = (o) => ({ ip: '192.0.2.40', kind: 'unknown', mac: null, private_mac: false, name: null, ...o });
+const bt = (o) => ({ address: '', private_address: false, name: null, kind: 'unknown', maker: null, ...o });
+
+test('a phone that gives its own name on both is one device', () => {
+  const api = load();
+  const h = net({ name: "Asha's phone", kind: 'phone', private_mac: true }), d = bt({ name: "asha's phone", kind: 'phone', private_address: true });
+  assert.equal(api.pairUp([h], [d], []).get(d), h);
+});
+
+test("a model's name is not enough, two such phones would become one", () => {
+  const api = load();
+  const h = net({ name: 'Galaxy S10', kind: 'phone', maker: 'Samsung' }), d = bt({ name: 'Galaxy S10', kind: 'phone', maker: 'Samsung' });
+  assert.equal(api.pairUp([h], [d], []).size, 0);
+  assert.equal(api.maybe(d, h), true);
+  // The person says so: remembered by what the two are known by.
+  const told = [{ net: api.netKey(h), bt: api.btKey(d) }];
+  assert.equal(api.pairUp([h], [d], told).get(d), h);
+  // A second one of the kind here: no longer told apart, so not joined.
+  assert.equal(api.pairUp([h], [d, bt({ ...d, address: 'x' })], told).size, 0);
+});
+
+test('a name two devices share joins none of them', () => {
+  const api = load();
+  const d = bt({ name: 'Hall speaker', kind: 'speaker' });
+  const two = [net({ name: 'Hall speaker', kind: 'speaker' }), net({ ip: '192.0.2.41', name: 'Hall speaker', kind: 'speaker' })];
+  assert.equal(api.pairUp(two, [d], []).size, 0);
+  assert.equal(api.pairUp(two.slice(0, 1), [bt({ ...d, kind: 'watch' })], []).size, 0);
+});
+
+test("one chip's two addresses are one device, made-up addresses never are", () => {
+  const api = load();
+  const h = net({ mac: 'ac:de:48:00:10:04' });
+  const at = (address, o) => bt({ address, ...o });
+  const joined = (d, x = h) => api.pairUp([x], [d], []).size === 1;
+  assert.ok(joined(at('AC:DE:48:00:10:06')));
+  assert.ok(!joined(at('AC:DE:48:00:10:08')));
+  assert.ok(!joined(at('AC:DE:48:00:10:06', { private_address: true })));
+  assert.ok(!joined(at('AC:DE:48:00:10:06'), net({ ...h, private_mac: true })));
+  assert.ok(!joined(at('AE:DE:48:00:10:06'), net({ mac: 'ae:de:48:00:10:04' })));
+  // Two things that say they are different kinds stay two.
+  assert.ok(!joined(at('AC:DE:48:00:10:06', { kind: 'fan' }), net({ ...h, kind: 'camera' })));
+});
+
+test('this device and one already joined are left out', () => {
+  const api = load();
+  const d = bt({ name: 'Study desk', kind: 'computer' });
+  assert.equal(api.pairUp([net({ name: 'Study desk', kind: 'computer', this_device: true })], [d], []).size, 0);
 });

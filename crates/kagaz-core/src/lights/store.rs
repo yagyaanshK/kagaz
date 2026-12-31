@@ -65,7 +65,7 @@ pub struct Lights {
 pub enum StoreError {
     #[error("cannot read or write {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("{path} is not a list of lights: {reason}")]
+    #[error("{path} is not a list Kagaz can read: {reason}")]
     Format { path: PathBuf, reason: String },
     #[error("that light is not on the list")]
     Unknown,

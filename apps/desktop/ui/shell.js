@@ -30,7 +30,7 @@ const KagazShell = (() => {
     home: "Home", add: "Add a device", settings: "Settings", tools: "Tools",
     doorbell: "Doorbell", cameras: "Security cameras", print: "Printers & scanners",
     fans: "Fans", lights: "Lights", purifiers: "Air purifiers", tvs: "TVs & displays", society: "Society gate",
-    remote: "Computers & phones", nearby: "On your network", private: "Private sharing",
+    remote: "Computers & phones", nearby: "Nearby devices", private: "Private sharing",
   };
   // Places the navigation itself reaches: there, Back has nowhere to go
   // unless something is open inside the page.
@@ -161,7 +161,9 @@ const KagazShell = (() => {
     const detail = view === "print" && !$("detail").classList.contains("hidden") ? $("detail") : null;
     const pane = detail || $(view);
     const step = pane && pane.dataset.title;
-    $("bar-title").textContent = view === "add" ? $("add-title").textContent || TITLES.add : step || TITLES[view] || "Kagaz";
+    // Home's title is the place on show, and opens the places (home.js).
+    if (view === "home" && typeof KagazHome !== "undefined") $("bar-title").replaceChildren(KagazHome.placeButton());
+    else $("bar-title").textContent = view === "add" ? $("add-title").textContent || TITLES.add : step || TITLES[view] || "Kagaz";
     $("bar-add").classList.toggle("hidden", view !== "home");
     $("bar-menu").classList.toggle("hidden", layout !== "minimal");
     root.dataset.view = view;

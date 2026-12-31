@@ -584,7 +584,8 @@ never kept or sent.
 
 Not tried yet: the scan with a brand's own app, which may refuse it with
 "please use the designated app" (Tuya Smart and Smart Life accept the code),
-and controlling a real light. More: [docs/lights.md](docs/lights.md).
+and controlling a real light. More: [docs/lights.md](docs/lights.md). Home, places and rooms:
+[docs/home.md](docs/home.md).
 
 **Private sharing** (Ubuntu 26.04, GNOME 50) shares the screen without the
 apps you choose: present from a laptop while the chat stays on it. One list

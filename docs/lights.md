@@ -174,7 +174,7 @@ cannot; the two look alike until a light is probed.
 of one `0x01` byte followed by the light's 16-character device id. Its
 manufacturer data carries a protocol version, a few flags (among them whether
 the light is already bound to an account) and an encrypted body. Kagaz's
-"Found over Bluetooth" card already lists these.
+Nearby devices page already lists these.
 
 **The control channel.** A combo light that is connected over Bluetooth
 exposes GATT service `0x1910` with two characteristics: `0x2b11`

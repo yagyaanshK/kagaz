@@ -137,6 +137,10 @@ pub struct Schedule {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// The place a room's schedule is for, as two may have a room of the
+    /// same name; empty for the first one (schedules from before places).
+    #[serde(default)]
+    pub place: String,
     pub target: Target,
     pub when: When,
     /// Bit 0 = Sunday … bit 6 = Saturday. 0 means every day.
@@ -327,7 +331,7 @@ mod tests {
     }
 
     fn clock(id: &str, minute: u16, days: u8) -> Schedule {
-        Schedule { id: id.into(), name: String::new(), target: Target::Light("x".into()), when: When::Clock { minute }, days, scene: Scene { on: true, brightness: Some(50), white: None, colour: None }, on: true }
+        Schedule { id: id.into(), name: String::new(), place: String::new(), target: Target::Light("x".into()), when: When::Clock { minute }, days, scene: Scene { on: true, brightness: Some(50), white: None, colour: None }, on: true }
     }
 
     #[test]

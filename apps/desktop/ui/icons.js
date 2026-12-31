@@ -71,6 +71,8 @@ const KagazIcons = (() => {
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
     check: '<path d="M5 12.5l4.5 4.5L19 7"/>',
     bolt: '<path d="M13 3 5.5 13.5H11L10 21l8.5-11H13z"/>',
+    wifi: '<path d="M3 9.5a13 13 0 0 1 18 0M6 13a8.6 8.6 0 0 1 12 0M9.2 16.3a4 4 0 0 1 5.6 0"/><path d="M12 19.5h.01" class="dot"/>',
+    bluetooth: '<path d="M7 7.5l10 9L12 21V3l5 4.5-10 9"/>',
     globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.3 3.6 5.1 3.6 8.5s-1.2 6.2-3.6 8.5c-2.4-2.3-3.6-5.1-3.6-8.5s1.2-6.2 3.6-8.5z"/>',
     info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5"/><path d="M12 7.5h.01" class="dot"/>',
     search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.2 15.2 20 20"/>',

@@ -1,14 +1,17 @@
-// Home: first what needs a look (a row of chips, each a count and a noun
-// that opens its kind), then the person's favourites, then every device
-// set up here by kind, and "Add a device" (a kind, then a brand, then that
-// brand's sign-in or search).
+// Home: the place looked at (places.js) room by room, each device a tile.
+// A tile's icon switches the device where it can be switched; the rest of
+// the tile opens it. Above the rooms: which place, "My rooms" or everything,
+// what needs a look (chips) and the person's favourites. Below them the
+// devices in no room, by kind, one line on what was found nearby
+// (nearby.js), and "Add a device" (a kind, then a brand, then that brand's
+// sign-in or search). Arrange puts devices in rooms and stars favourites.
 //
-// Home reads only what Kagaz already knows: it never signs in to a cloud
-// account (OneTouch keeps one session per account, so a sign-in here would
-// sign the person's other phone out), and it switches nothing: a tile opens
-// its device. (Fans' commands are not checked against a fan yet and
-// purifiers cannot be switched yet, so a switch on Home would promise what
-// the page cannot keep.)
+// Home reads what Kagaz already knows and asks only the lights on screen
+// how they are (they answer in a moment and may be changed by Alexa or a
+// wall switch). It never signs in to a cloud account (OneTouch keeps one
+// session per account, so a sign-in here would sign the person's other
+// phone out), and never asks a fan until its switch is tapped: a fan takes
+// only so many connections.
 // Uses app.js's globals: $, invoke, selectCategory, devices, rescan,
 // printBrand, title, printerBrand, savedPrinters, stateLine, printerKey,
 // checkPrinters, select; onetouch.js's otOpenByName, otCallByName.
@@ -16,7 +19,7 @@
 const KagazHome = (() => {
   let lastScan = 0;
   let addKind = null; // the kind whose brands are shown in Add a device
-  let choosing = false; // picking favourites: every tile shows its star
+  let arranging = false; // rooms and favourites are being set
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -51,19 +54,46 @@ const KagazHome = (() => {
   const favKey = (kind, name) => `${kind}:${name.trim().toLowerCase()}`;
 
   // ---------- tiles ----------
-  // A tile: the device's icon, name and how it is; the whole tile opens it.
-  // A doorbell's tile adds Live and Call, the two things it is opened for.
-  // While choosing favourites, a star sits at its end.
-  function tile(d) {
-    const t = el("div", "home-tile" + (d.tone ? " " + d.tone : ""));
+
+  const drawn = new Map(); // a device's id -> its tiles on screen, to keep them true
+  let heads = []; // the rooms' headings, likewise
+
+  // How a device is now: { words, on, can, busy, why, tint, tone }.
+  function now(d) {
+    const n = d.now ? d.now() || {} : {};
+    const far = d.local && KagazPlaces.apart(d.id);
+    if (far || n.why === "away") {
+      // Out of reach at its own place is just that; elsewhere, it is where
+      // the device is that matters.
+      const h = KagazPlaces.here(), home = KagazPlaces.spot(d.id).place;
+      const where = h.place === home ? "" : KagazPlaces.several() || h.unknown ? KagazPlaces.placeName(d.id) : "";
+      if (far || where) return { ...n, words: `Only works at ${where}`, on: far ? false : n.on, can: !far, tone: "" };
+    }
+    return { words: d.sub || "", tone: d.tone || "", can: true, ...n };
+  }
+
+  // A tile: the device's icon, name and how it is. The icon is a switch of
+  // its own when the device has one. A doorbell's tile adds Live and Call,
+  // the two things it is opened for. `named`: say which room it is in.
+  function tile(d, named) {
+    const t = el("div", "home-tile");
     const main = button("tile-main");
-    main.append(Object.assign(el("span", "tile-icon"), { innerHTML: KagazIcons.svg(d.icon) }));
-    const text = el("span", "tile-text");
-    text.append(el("span", "tile-name", d.name), el("span", "tile-sub", d.sub || ""));
+    const mark = d.power && !arranging ? button("tile-switch") : el("span", "tile-lead");
+    const face = Object.assign(el("span", "tile-icon"), { innerHTML: KagazIcons.svg(d.icon) });
+    mark.append(face);
+    const text = el("span", "tile-text"), sub = el("span", "tile-sub");
+    text.append(el("span", "tile-name", d.name), sub);
+    if (d.power && !arranging) {
+      t.append(mark);
+      t.classList.add("has-switch");
+      mark.addEventListener("click", () => d.power(!now(d).on));
+    } else {
+      main.append(mark);
+    }
     main.append(text);
-    main.addEventListener("click", d.open);
+    main.addEventListener("click", arranging ? () => move(d) : d.open);
     t.append(main);
-    if (d.actions && d.actions.length) {
+    if (!arranging && d.actions && d.actions.length) {
       const row = el("span", "tile-actions");
       for (const a of d.actions) {
         const b = button("tile-act", KagazIcons.label(a.icon, a.label));
@@ -74,7 +104,7 @@ const KagazHome = (() => {
       t.append(row);
       t.classList.add("has-actions");
     }
-    if (d.key) {
+    if (arranging && d.key) {
       const on = favs().includes(d.key);
       const star = button("tile-star" + (on ? " on" : ""), KagazIcons.svg("star"), on ? `Remove ${d.name} from favourites` : `Add ${d.name} to favourites`);
       star.setAttribute("aria-pressed", String(on));
@@ -86,49 +116,109 @@ const KagazHome = (() => {
       });
       t.append(star);
     }
+    const dress = () => {
+      const n = now(d), r = KagazPlaces.room(d.id);
+      for (const c of ["on", "warn", "bad", "busy"]) t.classList.toggle(c, c === "on" ? !!n.on || n.tone === "on" : c === "busy" ? !!n.busy : n.tone === c);
+      face.style.setProperty("--glow", n.tint || "");
+      face.classList.toggle("lit", !!n.tint);
+      sub.textContent = arranging ? (r ? r.name : KagazPlaces.spot(d.id).place === KagazPlaces.ANYWHERE ? "At every place" : "Not in a room") : [named && r ? r.name : "", n.words].filter(Boolean).join(" \u00b7 ");
+      if (d.power && !arranging) {
+        mark.disabled = !n.can;
+        mark.setAttribute("aria-pressed", String(!!n.on));
+        mark.setAttribute("aria-label", `${d.name}: turn ${n.on ? "off" : "on"}`);
+        mark.title = n.can ? `Turn ${n.on ? "off" : "on"}` : "";
+      }
+    };
+    dress();
+    if (!drawn.has(d.id)) drawn.set(d.id, []);
+    drawn.get(d.id).push(dress);
     return t;
   }
+  async function move(d) {
+    if (await KagazPlaces.chooseSpot(d.id, d.name)) show();
+  }
 
-  // ---------- kinds ----------
-  // Kinds start collapsed; one opens when the person taps it (kept while
-  // the app runs).
-  const expanded = new Set();
+  // One device changed: its tiles, its room's heading and the chips follow,
+  // where they stand.
+  function changed(id) {
+    if ($("home").classList.contains("hidden")) return;
+    for (const f of drawn.get(id) || []) f();
+    for (const f of heads) f();
+    drawChips();
+  }
 
-  function group(kind) {
-    const box = el("section", "home-group");
-    const head = el("div", "home-group-head");
-    const toggle = button("home-group-toggle");
-    const icon = el("span", "kind-icon");
-    icon.innerHTML = KagazIcons.svg(kind.icon);
-    const words = el("span", "home-group-words");
-    words.append(el("span", "home-group-title", kind.title), el("span", "home-status", kind.status || ""));
-    const chevron = el("span", "home-chevron");
-    chevron.innerHTML = KagazIcons.svg("down");
-    toggle.append(icon, words, chevron);
-    const go = button("link home-open", "", `Open ${kind.title}`);
+  // ---------- rooms and kinds ----------
+
+  const FIRST = 6; // of a kind's devices in no room, before Show all
+  const opened = new Set(); // kinds whose every device shows, while the app runs
+
+  function sectionHead(text, status, ...ends) {
+    const h = el("div", "section-head home-room-head");
+    const words = el("div", "home-room-words");
+    const note = el("span", "home-status", status || "");
+    words.append(el("h2", "section-title", text), note);
+    h.append(words, ...ends);
+    return { h, note };
+  }
+  function tiles(list, named) {
+    const box = el("div", "home-tiles");
+    box.append(...list.map((d) => tile(d, named)));
+    return box;
+  }
+
+  // A room: how many of its things are on, one button for all of them off.
+  function roomBox(r, list) {
+    const box = el("section", "home-room");
+    const off = button("link home-off");
+    off.textContent = "All off";
+    off.setAttribute("aria-label", `Turn off everything in ${r.name}`);
+    off.addEventListener("click", () => allOff(list));
+    const edit = button("link home-room-edit");
+    edit.textContent = "Edit";
+    edit.setAttribute("aria-label", `Edit the room ${r.name}`);
+    edit.addEventListener("click", async () => { if (await KagazPlaces.roomSheet(r.id)) show(); });
+    const { h, note } = sectionHead(r.name, "", arranging ? edit : off);
+    const can = list.filter((d) => d.power);
+    const dress = () => {
+      const on = can.filter((d) => now(d).on).length;
+      note.textContent = !list.length ? "Nothing here yet" : !can.length ? "" : on ? `${on} on` : "Off";
+      off.classList.toggle("hidden", !on);
+    };
+    dress();
+    heads.push(dress);
+    box.append(h, tiles(list));
+    return box;
+  }
+  // The lights all at once; the fans one after another, as each takes the
+  // Bluetooth radio for itself.
+  async function allOff(list) {
+    const on = list.filter((d) => d.power && now(d).on && now(d).can);
+    for (const d of on) if (d.kind !== "fans") d.power(false);
+    for (const d of on) if (d.kind === "fans") await d.power(false);
+  }
+
+  // Devices in no room, by kind.
+  function kindBox(kind, list) {
+    const box = el("section", "home-kind");
+    const go = button("link home-open");
     go.textContent = "Open";
+    go.setAttribute("aria-label", `Open ${kind.title}`);
     go.addEventListener("click", kind.open);
-    head.append(toggle, go);
-    const tiles = el("div", "home-tiles");
-    tiles.id = `home-tiles-${kind.id}`;
-    toggle.setAttribute("aria-controls", tiles.id);
-    for (const d of kind.devices) tiles.append(tile(d));
-    const open = choosing || expanded.has(kind.id);
-    box.classList.toggle("open", open);
-    tiles.hidden = !open;
-    toggle.setAttribute("aria-expanded", String(open));
-    toggle.addEventListener("click", () => {
-      if (expanded.has(kind.id)) expanded.delete(kind.id); else expanded.add(kind.id);
-      const on = choosing || expanded.has(kind.id);
-      box.classList.toggle("open", on);
-      tiles.hidden = !on;
-      toggle.setAttribute("aria-expanded", String(on));
-    });
-    box.append(head, tiles);
+    const every = arranging || opened.has(kind.id) || list.length <= FIRST + 1;
+    box.append(sectionHead(kind.title, kind.status, go).h, tiles(every ? list : list.slice(0, FIRST)));
+    if (!every) {
+      const more = button("link home-more");
+      more.textContent = `Show all ${list.length}`;
+      more.addEventListener("click", () => { opened.add(kind.id); show(); });
+      box.append(more);
+    }
     return box;
   }
 
   // ---------- what Kagaz knows, kind by kind ----------
+  // Every device has a lasting `id` (its place and room are kept by it);
+  // `local` ones work only on the network they are on.
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
   const DOOR_ICON = { door: "doorbell", indoor: "indoor", guard: "guard" };
   const DOOR_WORDS = { door: "Door station", indoor: "Indoor monitor", guard: "Guard phone" };
 
@@ -165,11 +255,11 @@ const KagazHome = (() => {
       if (d.cloud && d.live && !d.offline) actions.push({ icon: "eye", label: "Live", title: `Watch ${d.name} live`, run: () => { open(); if (typeof otOpenByName === "function") otOpenByName(d.name); } });
       if (d.cloud && d.callable && lineUp && !d.offline) actions.push({ icon: "phone", label: "Call", title: `Call ${d.name}`, run: () => { open(); if (typeof otCallByName === "function") otCallByName(d.name); } });
       devs.push({
-        key: favKey("doorbell", d.name), name: d.name, sub, icon: DOOR_ICON[d.kind] || "doorbell", actions,
+        id: `doorbell:${d.name.trim().toLowerCase()}`, local: !d.cloud, key: favKey("doorbell", d.name), name: d.name, sub, icon: DOOR_ICON[d.kind] || "doorbell", actions,
         open: () => { open(); if (d.cloud && typeof otOpenByName === "function") otOpenByName(d.name); },
       });
     }
-    if (!items.size) devs.push({ name: "OneTouch", sub: ot && ot.logged_in ? "Signed in" : "Open to sign in again", icon: "doorbell", open });
+    if (!items.size) devs.push({ id: "doorbell:onetouch", name: "OneTouch", sub: ot && ot.logged_in ? "Signed in" : "Open to sign in again", icon: "doorbell", open });
     const chip = calls && calls.enabled && !lineUp ? { icon: "doorbell", text: "Doorbell not connected", tone: "warn", open } : null;
     return { id: "doorbell", icon: "doorbell", title: "Doorbell", status, devices: devs, open, chips: chip ? [chip] : [], count: items.size };
   }
@@ -180,8 +270,8 @@ const KagazHome = (() => {
     const brandOf = (c) => KagazBrands.byId("security", c.brand || "tapo") || KagazBrands.byId("security", "tapo");
     const names = [...new Set((cam.cameras || []).map((c) => brandOf(c).name))];
     const open = () => selectCategory("cameras");
-    const devs = (cam.cameras || []).map((c) => ({ key: favKey("cameras", c.name), name: c.name, sub: brandOf(c).name, icon: "cameras", open }));
-    if (!devs.length) devs.push({ name: "Your cameras", sub: "Open to watch", icon: "cameras", open });
+    const devs = (cam.cameras || []).map((c) => ({ id: `cameras:${c.device_id || `${c.brand || "tapo"}:${c.name}`}`, key: favKey("cameras", c.name), name: c.name, sub: brandOf(c).name, icon: "cameras", open }));
+    if (!devs.length) devs.push({ id: "cameras:all", name: "Your cameras", sub: "Open to watch", icon: "cameras", open });
     return { id: "cameras", icon: "cameras", title: "Security cameras", status: names.join(", ") || "Tapo", devices: devs, open, chips: [], count: (cam.cameras || []).length };
   }
 
@@ -196,7 +286,7 @@ const KagazHome = (() => {
       if (cls === "cap-warn" || cls === "cap-bad") trouble++;
       const b = printerBrand(d);
       return {
-        key: favKey("print", title(d)), name: title(d), sub: [b && b.name, words].filter(Boolean).join(" · "), icon: "print",
+        id: `print:${key}`, local: true, key: favKey("print", title(d)), name: title(d), sub: [b && b.name, words].filter(Boolean).join(" · "), icon: "print",
         tone: cls === "cap-warn" ? "warn" : cls === "cap-bad" ? "bad" : "",
         open: () => {
           open();
@@ -209,30 +299,31 @@ const KagazHome = (() => {
     return { id: "print", icon: "print", title: "Printers & scanners", status: "", devices: devs, open, chips, count: devs.length };
   }
 
-  // The fans the person added, by room, as last seen (the Fans page
-  // looks for them; Home does not, so it opens at once).
+  // The fans the person added, as last seen (the Fans page looks for them;
+  // Home does not, so it opens at once), each with its switch.
   async function fansKind() {
     const data = await invoke("fans_saved").catch(() => null);
     if (!data || !data.fans.length) return null;
     const open = () => selectCategory("fans");
-    const fans = data.fans.slice().sort((a, b) => (a.room || "￿").localeCompare(b.room || "￿") || a.name.localeCompare(b.name));
-    const on = fans.filter((f) => f.last_state && f.last_state.power).length;
-    const devs = fans.map((f) => ({ key: favKey("fans", f.name), name: f.name, sub: KagazFans.homeWords(f), icon: "fan", tone: f.last_state && f.last_state.power ? "on" : "", open }));
-    const chips = on ? [{ icon: "fan", text: `${on} fan${on === 1 ? "" : "s"} on`, open }] : [];
-    return { id: "fans", icon: "fan", title: "Fans", status: `Atomberg · ${on} of ${fans.length} on`, devices: devs, open, chips, count: devs.length };
+    KagazFans.home.take(data);
+    const devs = data.fans.slice().sort(byName).map((f) => ({
+      id: `fans:${f.id}`, local: true, key: favKey("fans", f.name), name: f.name, icon: "fan", open,
+      now: () => ({ can: true, ...KagazFans.home.tile(f) }), power: (on) => KagazFans.home.power(f, on),
+    }));
+    return { id: "fans", icon: "fan", title: "Fans", status: "", devices: devs, open, chips: [], count: devs.length };
   }
 
-  // The lights the person added, as last seen, each with its switch.
+  // The lights the person added, each with its switch.
   async function lightsKind() {
     const data = await invoke("lights_saved").catch(() => null);
     if (!data || !data.lights.length) return null;
     const open = () => selectCategory("lights");
-    const lights = data.lights.slice().sort((a, b) => (a.room || "\uffff").localeCompare(b.room || "\uffff") || a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const lit = (l) => !!(l.last_state && l.last_state.on);
-    const on = lights.filter(lit).length;
-    const devs = lights.map((l) => ({ key: favKey("lights", l.name), name: l.name, sub: KagazLights.homeWords(l), icon: "bulb", tone: lit(l) ? "on" : "", open }));
-    const chips = on ? [{ icon: "bulb", text: `${on} light${on === 1 ? "" : "s"} on`, open }] : [];
-    return { id: "lights", icon: "bulb", title: "Lights", status: `${on} of ${lights.length} on`, devices: devs, open, chips, count: devs.length };
+    KagazLights.home.take(data);
+    const devs = data.lights.slice().sort(byName).map((l) => ({
+      id: `lights:${l.id}`, key: favKey("lights", l.name), name: l.name, icon: "bulb", open: () => KagazLights.home.open(l.id),
+      now: () => KagazLights.home.tile(l.id), power: (on) => KagazLights.home.power(l.id, on),
+    }));
+    return { id: "lights", icon: "bulb", title: "Lights", status: "", devices: devs, open, chips: [], count: devs.length };
   }
 
   // The purifiers the person added, as last seen (the page looks for
@@ -241,7 +332,7 @@ const KagazHome = (() => {
     const data = await invoke("purifiers_saved").catch(() => null);
     if (!data || !data.purifiers.length) return null;
     const open = () => selectCategory("purifiers");
-    const devs = data.purifiers.map((p) => ({ key: favKey("purifiers", p.name), name: p.name, sub: KagazPurifiers.homeWords(p), icon: "purifier", open }));
+    const devs = data.purifiers.map((p) => ({ id: `purifiers:${p.id}`, local: true, key: favKey("purifiers", p.name), name: p.name, sub: KagazPurifiers.homeWords(p), icon: "purifier", open }));
     return { id: "purifiers", icon: "purifier", title: "Air purifiers", status: "Philips", devices: devs, open, chips: [], count: devs.length };
   }
 
@@ -251,7 +342,7 @@ const KagazHome = (() => {
     const list = await KagazTvs.saved();
     if (!list || !list.length) return null;
     const open = () => selectCategory("tvs");
-    const devs = list.map((t) => ({ key: favKey("tvs", t.name), name: KagazTvs.shown(t), sub: KagazTvs.homeWords(t), icon: "tv", open }));
+    const devs = list.map((t) => ({ id: `tvs:${t.name}`, local: true, key: favKey("tvs", t.name), name: KagazTvs.shown(t), sub: KagazTvs.homeWords(t), icon: "tv", open }));
     return { id: "tvs", icon: "tv", title: "TVs & displays", status: "", devices: devs, open, chips: [], count: devs.length };
   }
 
@@ -266,7 +357,7 @@ const KagazHome = (() => {
     if (!data || (!data.devices.length && !shared)) return null;
     const open = () => selectCategory("remote");
     const devs = data.devices.map((d) => ({
-      key: favKey("remote", d.name), name: d.name, sub: KagazRemote.homeWords(d), icon: KagazRemote.shapeIcon(d),
+      id: `remote:${d.id}`, key: favKey("remote", d.name), name: d.name, sub: KagazRemote.homeWords(d), icon: KagazRemote.shapeIcon(d),
       tone: KagazRemote.within(d.id) ? "on" : "",
       open: () => { open(); KagazRemote.open(d.id); },
     }));
@@ -281,9 +372,9 @@ const KagazHome = (() => {
     const open = () => selectCategory("society");
     const answer = () => { open(); KagazSociety.open("visitors"); };
     const devs = st.pending.map((v) => ({
-      name: v.name, sub: `${v.company ? v.company + " " : ""}${v.kind} at ${v.gate} · tap to answer`, icon: "guest", tone: "warn", open: answer,
+      id: "society:gate", name: v.name, sub: `${v.company ? v.company + " " : ""}${v.kind} at ${v.gate} · tap to answer`, icon: "guest", tone: "warn", open: answer,
     }));
-    if (!st.pending.length) devs.push({ name: "Nobody at the gate", sub: "Open to allow someone in ahead of time", icon: "society", open });
+    if (!st.pending.length) devs.push({ id: "society:gate", name: "Nobody at the gate", sub: "Open to allow someone in ahead of time", icon: "society", open });
     const n = st.pending.length;
     const chips = n ? [{ icon: "guest", text: `${n} at the gate`, tone: "warn", open: answer }] : [];
     return { id: "society", icon: "society", title: "Society gate", status: st.status, devices: devs, open, chips, count: 0 };
@@ -309,15 +400,23 @@ const KagazHome = (() => {
   }
 
   // ---------- drawing Home ----------
-  let drawing = 0;
-  async function show() {
-    const mine = ++drawing;
-    const kinds = await kindsNow();
-    if (mine !== drawing) return; // a newer drawing is on its way
-    asking++; // and none older for the navigation
 
-    // Chips: what needs a look, most pressing first.
-    const chips = kinds.flatMap((k) => k.chips).sort((a, b) => (b.tone === "warn") - (a.tone === "warn"));
+  const KIND_ORDER = ["society", "doorbell", "lights", "fans", "purifiers", "tvs", "cameras", "print", "remote"];
+  let drawing = 0;
+  let shown = []; // the devices on screen
+  let needs = []; // chips of what needs a look
+  let bare = false; // nothing is set up yet
+  let opening = null; // the first look at which place this is
+
+  // What needs a look, most pressing first, then what is on.
+  function drawChips() {
+    const on = (kind) => shown.filter((d) => d.kind === kind && now(d).on).length;
+    const lit = on("lights"), turning = on("fans");
+    const chips = [
+      ...needs,
+      ...(lit ? [{ icon: "bulb", text: `${lit} light${lit === 1 ? "" : "s"} on`, open: () => selectCategory("lights") }] : []),
+      ...(turning ? [{ icon: "fan", text: `${turning} fan${turning === 1 ? "" : "s"} on`, open: () => selectCategory("fans") }] : []),
+    ];
     const row = $("home-chips");
     row.replaceChildren(...chips.map((c) => {
       const b = button("status-chip" + (c.tone ? " " + c.tone : ""), KagazIcons.label(c.icon, c.text));
@@ -325,27 +424,121 @@ const KagazHome = (() => {
       b.addEventListener("click", c.open);
       return b;
     }));
-    row.classList.toggle("hidden", !chips.length);
+    row.classList.toggle("hidden", !chips.length || arranging);
+  }
+
+  // The place on show, as the bar's title (shell.js puts it there).
+  const placeName = el("span", "home-place-name", "Home");
+  const placeBtn = button("home-place");
+  placeBtn.append(placeName, Object.assign(el("span", "ic"), { innerHTML: KagazIcons.svg("down") }));
+  placeBtn.setAttribute("aria-haspopup", "dialog");
+  placeBtn.addEventListener("click", async () => { if (await KagazPlaces.menu()) show(); });
+
+  // The place, and which of its rooms show.
+  function drawTop(canChoose) {
+    const p = KagazPlaces.place(), v = KagazPlaces.view();
+    placeName.textContent = p.name;
+    placeBtn.setAttribute("aria-label", `${p.name}: choose a place`);
+    const mine = v.mine && !arranging;
+    $("home-view").classList.toggle("hidden", !canChoose || arranging);
+    $("home-view-mine").setAttribute("aria-pressed", String(mine));
+    $("home-view-all").setAttribute("aria-pressed", String(!mine));
+    $("home-arrange").textContent = arranging ? "Done" : "Arrange";
+    $("home-arrange").classList.toggle("hidden", bare || !!KagazPlaces.trouble());
+    $("home-top").classList.toggle("hidden", $("home-arrange").classList.contains("hidden") && $("home-view").classList.contains("hidden"));
+    $("home-arrange-hint").classList.toggle("hidden", !arranging);
+    const line = arranging ? null : KagazPlaces.line();
+    const where = $("home-where");
+    where.classList.toggle("hidden", !line && !KagazPlaces.trouble());
+    where.replaceChildren();
+    if (KagazPlaces.trouble()) {
+      where.append(el("span", "", "Your rooms could not be read, so everything shows without them."));
+      where.title = KagazPlaces.trouble();
+    } else if (line) {
+      const b = button("link");
+      b.textContent = line.action;
+      b.addEventListener("click", async () => { await line.run(); show(); });
+      where.append(el("span", "", line.text), b);
+    }
+  }
+
+  async function show() {
+    const mine = ++drawing;
+    // Which place this is comes first, but Home does not wait on it.
+    if (!opening) opening = Promise.race([KagazPlaces.look(true), new Promise((r) => setTimeout(r, 600))]);
+    const [kinds] = await Promise.all([kindsNow(), opening]);
+    for (const k of kinds) for (const d of k.devices) d.kind = k.id;
+    await KagazPlaces.settle([...new Set(kinds.flatMap((k) => k.devices.map((d) => d.id)))]);
+    if (mine !== drawing) return; // a newer drawing is on its way
+    asking++; // and none older for the navigation
+    drawn.clear();
+    heads = [];
+    bare = !kinds.length;
+
+    const rank = (d) => (KIND_ORDER.indexOf(d.kind) + 1 || 99);
+    const here = kinds.flatMap((k) => k.devices).filter((d) => KagazPlaces.at(d.id)).sort((a, b) => rank(a) - rank(b));
+    const p = KagazPlaces.place(), view = KagazPlaces.view();
+    const only = view.mine && !arranging;
+    const inRoom = (r) => here.filter((d) => KagazPlaces.spot(d.id).place === p.id && KagazPlaces.spot(d.id).room === r.id);
+    const used = p.rooms.filter((r) => inRoom(r).length);
+    needs = kinds.flatMap((k) => k.chips).filter((c) => c.tone === "warn");
+    drawTop(p.rooms.length > 1 && used.length > 0);
 
     // Favourites, in the order they were starred.
-    const all = new Map();
-    for (const k of kinds) for (const d of k.devices) if (d.key) all.set(d.key, d);
-    const fav = favs().map((k) => all.get(k)).filter(Boolean);
-    $("home-favs").replaceChildren(...fav.map((d) => tile({ ...d, key: choosing ? d.key : null })));
-    $("home-favs-box").classList.toggle("hidden", !fav.length);
-    $("home-fav-edit").textContent = choosing ? "Done" : "Edit";
-    $("home-fav-choose").textContent = choosing ? "Done" : "Choose favourites";
-    $("home-fav-choose").classList.toggle("hidden", !all.size || (!!fav.length && !choosing));
-    $("home-fav-hint").classList.toggle("hidden", !choosing);
-    $("home").classList.toggle("choosing", choosing);
+    const fav = favs().map((k) => here.find((d) => d.key === k)).filter(Boolean);
+    $("home-favs").replaceChildren(...(arranging ? [] : fav.map((d) => tile(d, true))));
+    $("home-favs-box").classList.toggle("hidden", !fav.length || arranging);
 
-    // Every kind, its devices inside (stars only while choosing).
-    $("home-groups").replaceChildren(...kinds.map((k) => group({ ...k, devices: k.devices.map((d) => ({ ...d, key: choosing ? d.key : null })) })));
-    $("home-empty").classList.toggle("hidden", kinds.length > 0);
-    $("home-all-title").textContent = kinds.length ? "All devices" : "Your devices";
+    // The rooms, under their floors when the home has some.
+    const root = document.createDocumentFragment();
+    shown = [];
+    for (const { floor, rooms } of KagazPlaces.floors(p)) {
+      const boxes = [];
+      for (const r of rooms) {
+        const list = inRoom(r);
+        if (only ? !view.rooms.includes(r.id) : !list.length && !arranging) continue;
+        shown.push(...list);
+        boxes.push(roomBox(r, list));
+      }
+      if (floor && boxes.length) root.append(el("h2", "home-floor", floor));
+      root.append(...boxes);
+    }
+    if (arranging) {
+      const add = button("add-device home-add-room", KagazIcons.label("plus", "Add a room"));
+      add.addEventListener("click", async () => { if (await KagazPlaces.addRoom()) show(); });
+      root.append(add);
+    }
+    // Those in no room.
+    if (!only) {
+      for (const k of kinds.slice().sort((a, b) => rank({ kind: a.id }) - rank({ kind: b.id }))) {
+        const list = here.filter((d) => d.kind === k.id && !KagazPlaces.room(d.id));
+        if (!list.length) continue;
+        shown.push(...list);
+        root.append(kindBox(k, list));
+      }
+    } else {
+      const more = here.filter((d) => !shown.includes(d)).length;
+      if (more) {
+        const b = button("link home-more");
+        b.textContent = `${more} more device${more === 1 ? "" : "s"} in ${p.name}`;
+        b.addEventListener("click", () => { KagazPlaces.setView("all"); show(); });
+        root.append(b);
+      }
+    }
+    if (only) shown.push(...fav.filter((d) => !shown.includes(d)));
+    $("home-rooms").replaceChildren(root);
+
+    // Many devices and no room yet: how to have them by room.
+    const hint = !arranging && !p.rooms.length && here.length > 3 && !KagazPlaces.trouble();
+    $("home-rooms-hint").classList.toggle("hidden", !hint);
+    $("home-empty").classList.toggle("hidden", !bare);
+    $("home-none").classList.toggle("hidden", bare || arranging || here.some((d) => KagazPlaces.spot(d.id).place === p.id));
+    $("home-none").textContent = `Nothing at ${p.name} yet. Add a device, or move one here with Arrange.`;
+    drawChips();
     tellShell(kinds);
     if (typeof KagazNearby !== "undefined") KagazNearby.homeShown();
     if (typeof KagazBluetooth !== "undefined") KagazBluetooth.homeShown();
+    askLights();
 
     // The added printers' states; their addresses are refreshed by a quiet
     // search now and then (a router can hand them new ones).
@@ -356,12 +549,37 @@ const KagazHome = (() => {
     }
   }
 
-  function choose(on) {
-    choosing = on;
+  // While Home is looked at, the lights on it are kept true and the network
+  // is watched for another place.
+  const looking = () => !$("home").classList.contains("hidden") && document.visibilityState === "visible";
+  function askLights(all) {
+    if (looking()) KagazLights.home.refresh(shown.filter((d) => d.kind === "lights").map((d) => d.id.slice(7)), all);
+  }
+  async function watch(all) {
+    if (!looking()) return;
+    askLights(all);
+    if (await KagazPlaces.look(all) && looking()) show();
+  }
+  setInterval(watch, 20 * 1000);
+  document.addEventListener("visibilitychange", () => watch());
+  $("home").addEventListener("refresh", () => watch(true));
+
+  function arrange(on) {
+    if (arranging === on) return;
+    arranging = on;
+    if (on) KagazNav.push("home-arrange", () => arrange(false)); else KagazNav.pop("home-arrange");
     show();
   }
-  $("home-fav-edit").addEventListener("click", () => choose(!choosing));
-  $("home-fav-choose").addEventListener("click", () => choose(!choosing));
+  $("home-arrange").addEventListener("click", () => arrange(!arranging));
+  $("home-rooms-start").addEventListener("click", () => arrange(true));
+  $("home-view-all").addEventListener("click", () => { KagazPlaces.setView("all"); show(); });
+  // The first time, and again when it is on already: which rooms are mine.
+  $("home-view-mine").addEventListener("click", async () => {
+    const v = KagazPlaces.view();
+    if (!v.mine && v.rooms.length) KagazPlaces.setView("mine");
+    else if (!(await KagazPlaces.chooseMine())) return;
+    show();
+  });
 
   // The navigation's kinds carry a short note ("2 devices", "none added
   // yet"); the sidebar shows it where it has room for it.
@@ -453,7 +671,7 @@ const KagazHome = (() => {
   }
 
   function openAdd() {
-    choosing = false;
+    if (arranging) arrange(false);
     selectCategory("add");
     showKinds();
   }
@@ -461,5 +679,5 @@ const KagazHome = (() => {
   $("home-add").addEventListener("click", openAdd);
   $("add-back").addEventListener("click", () => (addKind ? showKinds() : selectCategory("home")));
 
-  return { show, devicesChanged, openAdd, kinds, list: kindsNow };
+  return { show, changed, devicesChanged, openAdd, kinds, list: kindsNow, bare: () => bare, placeButton: () => placeBtn };
 })();

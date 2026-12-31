@@ -1,14 +1,17 @@
-// Found on your network (nearby.js): Home's card of devices on this
-// network that Kagaz can use and are not added yet, each with Add, and a
-// page with everything else that answered (phones, the router, computers),
-// so the person sees what Kagaz can do here without knowing where to look.
+// Devices nearby (nearby.js): one list of what is on this network and what
+// is in Bluetooth range, each device once, with the signs of how it was
+// found (Wi-Fi, Bluetooth, Tailscale). First those Kagaz can use and that
+// are not added yet, each with Add; then everything else that answered
+// (phones, the router, computers), so the person sees what Kagaz can do
+// here without knowing where to look. Home shows one line of it; the list
+// itself stands on Home only while nothing is set up yet.
 //
 // One look when the app opens (Home's first showing) and again on the
 // bar's refresh or Look again; nothing runs in the background. Each tool's
 // own search runs at once (printers, TVs, purifiers, fans, computers that
 // show their screen, door stations), beside a sweep of every address
-// (nearby_sweep). Bluetooth is used only when it is already allowed and on:
-// the look never asks anything by itself; a row in the card asks once.
+// (nearby_sweep). Bluetooth (bluetooth.js) is used only when it is already
+// allowed and on: the look never asks anything by itself; a row asks once.
 // On an iPhone and a Mac the system asks before an app may look on the
 // local network, so there the first look waits for a tap.
 
@@ -17,7 +20,7 @@ const KagazNearby = (() => {
   const PHONE = OS === "android" || OS === "ios";
   const ASKS_FIRST = OS === "ios" || OS === "macos";
   const HIDDEN_KEY = "kz-nearby-hidden";
-  const BT_KEY = "kz-nearby-bt-asked";
+  const SAME_KEY = "kz-same";
   const OK_KEY = "kz-nearby-ok";
 
   const read = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch (_) { return d; } };
@@ -33,7 +36,9 @@ const KagazNearby = (() => {
   let searched = false;
   let lastRun = 0;
   let trouble = "";
-  let btReady = true;
+  let ownFans = new Set(); // the Bluetooth addresses of the fans added already
+  let same = read(SAME_KEY, []); // pairs the person said are one device
+  let anonOpen = false;
   let hidden = new Set(read(HIDDEN_KEY, []));
 
   function el(tag, cls, text) {
@@ -263,13 +268,14 @@ const KagazNearby = (() => {
 
     // Fans: over Wi-Fi always, over Bluetooth when already allowed.
     if (fans) {
+      ownFans = new Set(((fans.fans && fans.fans.fans) || []).map((f) => String(f.ble_address || "").toUpperCase()).filter(Boolean));
       for (const x of fans.found || []) {
         const product = (KagazBrands.fanProduct || (() => "Atomberg fan"))(x.series);
         const name = `${product} ${x.id.slice(-4)}`;
         out.push({
-          key: "fan:" + x.id, kind: "fans", icon: "fan", ip: x.ip || "",
+          key: "fan:" + x.id, kind: "fans", icon: "fan", ip: x.ip || "", ble: x.ble_address || "",
           name,
-          sub: ["Ceiling fan", x.ble_address ? "Bluetooth" : "", x.ip || ""].filter(Boolean).join(" · "),
+          sub: ["Ceiling fan", x.ip || ""].filter(Boolean).join(" · "),
           add: async () => {
             selectCategory("fans");
             if (KagazFans.addFound) KagazFans.addFound(x, name);
@@ -396,7 +402,7 @@ const KagazNearby = (() => {
     return peers
       .filter((p) => !here.has(p.name.toLowerCase()) && !known.has(p.address) && !savedNames.has(bareName(p.name)))
       .map((p) => ({
-        key: "tailscale:" + p.address, kind: "remote", icon: "computer", ip: p.address,
+        key: "tailscale:" + p.address, far: true, kind: "remote", icon: "computer", ip: p.address,
         name: p.name,
         sub: ["Computer", "on Tailscale, not this network", p.address].join(" · "),
         add: async () => {
@@ -415,13 +421,11 @@ const KagazNearby = (() => {
     trouble = "";
     render();
     try {
-      const [found, sweep, bt] = await Promise.all([
+      const [found, sweep] = await Promise.all([
         lookForUsable(),
         invoke("nearby_sweep", { seconds: 4 }).catch((e) => { trouble = String(e); return []; }),
-        invoke("fans_bluetooth_ready").catch(() => true),
       ]);
       hosts = sweep || [];
-      btReady = bt;
       // A computer's system from Tailscale, where the network didn't say.
       const TS_OS = { linux: "Linux", windows: "Windows", macos: "macOS" };
       for (const h of hosts) {
@@ -448,34 +452,93 @@ const KagazNearby = (() => {
     render();
   }
 
-  // Bluetooth asked for once, when the person taps Allow: the fans' own
-  // search, which may ask Android for the permission and to turn it on.
-  async function allowBluetooth(b) {
-    write(BT_KEY, true);
-    b.disabled = true;
-    try {
-      const out = await invoke("fans_scan", { seconds: 6, fresh: false, quiet: false });
-      btReady = await invoke("fans_bluetooth_ready").catch(() => false);
-      for (const x of out.found || []) {
-        const key = "fan:" + x.id;
-        if (usable.some((u) => u.key === key)) continue;
-        const product = (KagazBrands.fanProduct || (() => "Atomberg fan"))(x.series);
-        const name = `${product} ${x.id.slice(-4)}`;
-        usable.push({
-          key, kind: "fans", icon: "fan", ip: x.ip || "", name,
-          sub: ["Ceiling fan", x.ble_address ? "Bluetooth" : "", x.ip || ""].filter(Boolean).join(" · "),
-          add: async () => { selectCategory("fans"); if (KagazFans.addFound) KagazFans.addFound(x, name); return null; },
-        });
+  // ---------- one device, found two ways ----------
+
+  const bytes = (a) => { const h = String(a || "").replace(/[^0-9a-f]/gi, ""); return h.length === 12 ? parseInt(h, 16) : NaN; };
+  // A maker's own address (not one the device made up for privacy).
+  const makers = (a) => { const n = bytes(a); return n > 0 && !(Math.floor(n / 2 ** 41) % 2) && !(Math.floor(n / 2 ** 40) % 2); };
+  // One chip's Wi-Fi and Bluetooth addresses are neighbours: the same but
+  // for the last two bits.
+  const neighbours = (a, b) => makers(a) && makers(b) && Math.floor(bytes(a) / 4) === Math.floor(bytes(b) / 4);
+  // A name many devices share: the model, not one person's device.
+  const MODEL = /^(samsung |google |xiaomi |oneplus|galaxy|iphone|ipad|macbook|imac|pixel|redmi|poco|moto|vivo|oppo|realme|nokia|nothing|android|sm-|mi |tv$|\[tv\]|chromecast|unknown)/i;
+  const telling = (n) => bareName(n).length > 3 && !MODEL.test(bareName(n));
+  const PHONES = new Set(["phone", "tablet", "mobile"]);
+  // Two kinds that can be the same thing: one of them says little, or both
+  // say the same.
+  const VAGUE = new Set(["unknown", "smart-home", undefined, null, ""]);
+  const agree = (a, b) => VAGUE.has(a) || VAGUE.has(b) || a === b || (PHONES.has(a) && PHONES.has(b));
+  const netKey = (h) => h.mac || (h.name ? "name:" + bareName(h.name) : "ip:" + h.ip);
+  const btKey = (d) => (d.name ? "name:" + bareName(d.name) : d.address);
+
+  // Which device on the network each Bluetooth one is, only where that is
+  // sure: the person said so, the two addresses are one chip's, or both
+  // give the same name that no other device here has. Never a guess: two of
+  // the same phone would become one.
+  function pairUp(net, near, told) {
+    const pairs = new Map(); // Bluetooth device -> network device
+    const taken = new Set();
+    const pair = (d, h) => { pairs.set(d, h); taken.add(h); };
+    const sole = (test) => {
+      for (const d of near) {
+        if (pairs.has(d)) continue;
+        const h = net.filter((x) => !x.this_device && !taken.has(x) && test(d, x));
+        if (h.length === 1 && near.filter((x) => !pairs.has(x) && test(x, h[0])).length === 1) pair(d, h[0]);
       }
-    } catch (_) {}
+    };
+    sole((d, h) => told.some((t) => t.net === netKey(h) && t.bt === btKey(d)));
+    sole((d, h) => !d.private_address && !h.private_mac && neighbours(d.address, h.mac) && agree(d.kind, h.kind));
+    sole((d, h) => !!d.name && !!h.name && telling(d.name) && h.model !== h.name && bareName(d.name) === bareName(h.name) && agree(d.kind, h.kind));
+    return pairs;
+  }
+  // Those it may be, for the person to say: the same name (a model's, such
+  // as two phones of one kind have), or a phone and a phone of one maker.
+  const maybe = (d, h) => !h.this_device && ((!!d.name && !!h.name && bareName(d.name) === bareName(h.name)) || (PHONES.has(d.kind) && PHONES.has(h.kind) && !!d.maker && d.maker === h.maker));
+
+  function sayTold(d, h, yes) {
+    const t = { net: netKey(h), bt: btKey(d) };
+    same = same.filter((x) => !(x.net === t.net && x.bt === t.bt));
+    if (yes) same.push(t);
+    write(SAME_KEY, same);
     render();
+  }
+
+  // Everything nearby as one list: each entry the network's side, the
+  // Bluetooth side, or both.
+  function together() {
+    const bt = typeof KagazBluetooth !== "undefined" ? KagazBluetooth.now() : { seen: [] };
+    // A fan Kagaz has already is not news.
+    const near = bt.seen.filter((d) => !ownFans.has(String(d.address).toUpperCase()));
+    const pairs = pairUp(hosts, near, same);
+    const of = new Map([...pairs].map(([d, h]) => [h.ip, d]));
+    // A fan found by its own search, over Bluetooth.
+    const fanAt = new Map(usable.filter((u) => u.ble).map((u) => [u.ble.toUpperCase(), u]));
+    const loose = near.filter((d) => !pairs.has(d) && !fanAt.has(String(d.address).toUpperCase()));
+    return {
+      bt, of, fan: (u) => (u.ble ? near.find((d) => String(d.address).toUpperCase() === u.ble.toUpperCase()) : null),
+      known: loose.filter((d) => d.known_to_kagaz), named: loose.filter((d) => !d.known_to_kagaz && d.name), anon: loose.filter((d) => !d.known_to_kagaz && !d.name),
+    };
+  }
+
+  // The signs of how a device was found, said in words too.
+  function marks({ net, bt, ts }) {
+    const box = el("span", "nearby-ways");
+    const words = [net && "on your network", bt && "over Bluetooth", ts && "in your Tailscale network"].filter(Boolean);
+    for (const [on, name] of [[net, "wifi"], [bt, "bluetooth"], [ts, "globe"]]) {
+      if (on) box.insertAdjacentHTML("beforeend", KagazIcons.svg(name));
+    }
+    const text = "Found " + (words.length > 2 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join(" and "));
+    box.setAttribute("role", "img");
+    box.setAttribute("aria-label", text);
+    box.title = text;
+    return box;
   }
 
   // ---------- the rows ----------
 
   // One device Kagaz can add: icon, name and a line, Add, and a menu with
   // Not mine.
-  function usableRow(u, inPage) {
+  function usableRow(u, inPage, all) {
     const li = el("li", "rc-row nearby-row");
     const text = el("span", "tile-text");
     text.append(el("span", "tile-name", u.name), el("span", "tile-sub", u.sub));
@@ -509,12 +572,13 @@ const KagazNearby = (() => {
     ]), `More for ${u.name}`);
     more.innerHTML = `<span class="ic" data-icon="more">${KagazIcons.svg("more")}</span>`;
     more.setAttribute("aria-haspopup", "menu");
-    li.append(icon(u.icon), text, add, more);
+    const d = (u.ip && all.of.get(u.ip)) || all.fan(u);
+    li.append(icon(u.icon), text, marks({ net: !!u.ip && !u.far, bt: !!d || !!u.ble, ts: !!u.far || !!peerNamed(u.name) }), add, more);
     if (inPage && isHidden) li.classList.add("is-hidden");
     return li;
   }
 
-  function hostRow(h) {
+  function hostRow(h, all) {
     const li = el("li", "rc-row nearby-row nearby-host");
     const text = el("span", "tile-text");
     text.append(el("span", "tile-name", hostName(h)), el("span", "tile-sub", hostLine(h)));
@@ -523,6 +587,9 @@ const KagazNearby = (() => {
     li.append(icon(kindIcon(h)), text);
     if (!PHONE && h.mac && !h.private_mac) li.title = h.mac;
     if (!h.this_device) {
+      const d = all.of.get(h.ip);
+      li.appendChild(marks({ net: true, bt: !!d, ts: h.kind === "computer" && !!peerNamed(h.name) }));
+      if (d) li.appendChild(KagazBluetooth.signalEl(d.rssi));
       li.tabIndex = 0;
       li.setAttribute("role", "button");
       li.setAttribute("aria-haspopup", "dialog");
@@ -666,6 +733,8 @@ const KagazNearby = (() => {
       if (h.os_evidence) dlg.appendChild(el("p", "muted small", h.os_evidence + "."));
       if (h.dns_name && h.dns_name !== h.name) dlg.appendChild(el("p", "muted small", "Network name: " + h.dns_name));
       if (h.kind === "unknown" && h.private_mac && !h.os) dlg.appendChild(el("p", "muted small", "This device uses a private Wi-Fi address and has not shared an identifiable model or operating system."));
+      const all = together(), twin = all.of.get(h.ip);
+      if (twin) dlg.appendChild(el("p", "muted small", `Found over Bluetooth too${twin.name ? `, as \u201c${twin.name}\u201d` : ""}${twin.rssi == null ? "" : ` (${twin.rssi} dBm)`}.`));
       const tags = tagsEl(h, true);
       if (tags) dlg.appendChild(tags);
       if (closer && !(h.ports || []).length) {
@@ -696,6 +765,18 @@ const KagazNearby = (() => {
           }
           list.appendChild(r);
         }
+        // One device found two ways: the person can say so, and take it back.
+        const say = (text, what, d, yes) => {
+          const r = el("button", "tv-way");
+          r.type = "button";
+          const words = el("span", "tv-way-words");
+          words.append(el("span", "tv-way-name", text), el("span", "tv-way-what", what));
+          r.append(icon("bluetooth"), words);
+          r.addEventListener("click", () => { finish(null); sayTold(d, h, yes); });
+          list.appendChild(r);
+        };
+        if (twin && same.some((t) => t.net === netKey(h) && t.bt === btKey(twin))) say("Not the same device", `Show \u201c${KagazBluetooth.deviceName(twin)}\u201d over Bluetooth by itself again`, twin, false);
+        if (!twin) for (const d of all.named.filter((x) => maybe(x, h)).slice(0, 3)) say(`Same as \u201c${KagazBluetooth.deviceName(d)}\u201d over Bluetooth`, "Show the two as one device from now on", d, true);
         // Every port that takes a connection, and what answers there; a web
         // page's opens in the browser.
         const ports = h.ports || [];
@@ -811,77 +892,109 @@ const KagazNearby = (() => {
   }
 
   function render() {
-    renderCard();
+    drawHome();
     if (!$("nearby").classList.contains("hidden")) renderPage();
   }
 
-  function renderCard() {
-    const card = $("home-nearby");
-    const list = $("home-nearby-list");
-    const shown = usable.filter((u) => !hidden.has(u.key));
-    const rest = others().length;
-    const waiting = ASKS_FIRST && !read(OK_KEY, false) && !searched && !searching;
-    $("home-nearby-progress").classList.toggle("hidden", !searching);
-    card.setAttribute("aria-busy", searching ? "true" : "false");
+  const waiting = () => ASKS_FIRST && !read(OK_KEY, false) && !searched && !searching;
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+  // What the person can be asked: to look at all (an iPhone, a Mac), and
+  // for Bluetooth (Android).
+  function askRows(all) {
     const rows = [];
-    if (waiting) {
-      $("home-nearby-title").textContent = "See what's on your network";
-      $("home-nearby-sub").textContent = `Kagaz can look on this Wi-Fi for printers, TVs, fans, door stations and more. ${OS === "ios" ? "Your iPhone" : "Your Mac"} asks you first.`;
+    if (waiting()) {
       const li = el("li", "nearby-cta");
       li.appendChild(textButton("accent nearby-look", "Look now", () => search({ asked: true })));
       rows.push(li);
-    } else {
-      $("home-nearby-title").textContent = "Found on your network";
-      $("home-nearby-sub").textContent = searching && !searched
-        ? "Looking for devices Kagaz can use…"
-        : shown.length
-          ? "Kagaz can work with these. Add one to use it here."
-          : trouble ? "Could not look on this network: " + trouble : "Nothing new for Kagaz here.";
-      rows.push(...shown.map((u) => usableRow(u, false)));
-      if (OS === "android" && !btReady && !read(BT_KEY, false) && searched) {
-        const li = el("li", "rc-row nearby-row nearby-ask");
-        const text = el("span", "tile-text");
-        text.append(el("span", "tile-name", "Find devices over Bluetooth too"), el("span", "tile-sub", "Android asks to allow Nearby devices for Kagaz."));
-        const later = textButton("link nearby-later", "Not now", () => { write(BT_KEY, true); render(); });
-        const allow = textButton("nearby-add", "Allow", (b) => allowBluetooth(b), "Allow Bluetooth to find devices");
-        li.append(icon("fan"), text, later, allow);
-        rows.push(li);
-      }
-      if (searched && (rest || usable.length > shown.length)) {
-        const li = el("li", "rc-row nearby-row nearby-all");
-        li.tabIndex = 0;
-        li.setAttribute("role", "button");
-        const text = el("span", "tile-text");
-        const n = rest + (usable.length - shown.length);
-        text.append(el("span", "tile-name", "Everything on your network"), el("span", "tile-sub", `${n} other device${n === 1 ? "" : "s"}${usable.length > shown.length ? `, ${usable.length - shown.length} hidden` : ""}`));
-        const chev = el("span", "nearby-chev");
-        chev.innerHTML = KagazIcons.svg("forward");
-        li.append(icon("device"), text, chev);
-        li.addEventListener("click", openPage);
-        rows.push(li);
-      }
     }
-    list.replaceChildren(...rows);
-    // Nothing yet and nothing coming: no card at all.
-    card.classList.toggle("hidden", !waiting && !searching && !searched);
+    if (all.bt.asks) {
+      const li = el("li", "rc-row nearby-row nearby-ask");
+      const text = el("span", "tile-text");
+      text.append(el("span", "tile-name", "Find devices over Bluetooth too"), el("span", "tile-sub", OS === "ios" ? "Your iPhone asks to allow Bluetooth for Kagaz." : "Android asks to allow Nearby devices for Kagaz."));
+      li.append(icon("bluetooth"), text, textButton("nearby-add", "Allow", (b) => allowBluetooth(b), "Allow Bluetooth to find devices"));
+      rows.push(li);
+    }
+    return rows;
+  }
+  // Allowed once: the look over Bluetooth, and the fans' own search again.
+  async function allowBluetooth(b) {
+    await KagazBluetooth.allow(b);
+    if (!searching) search({ asked: true });
+  }
+  const ASK_WORDS = () => `Kagaz can look on this Wi-Fi for printers, TVs, fans, door stations and more. ${OS === "ios" ? "Your iPhone" : "Your Mac"} asks you first.`;
+
+  // Home: one quiet line, or the list itself while nothing is set up.
+  function drawHome() {
+    const all = together();
+    const fresh = usable.filter((u) => !hidden.has(u.key));
+    const n = fresh.length + all.known.length;
+    const bare = typeof KagazHome !== "undefined" && KagazHome.bare && KagazHome.bare();
+    const card = $("home-nearby"), line = $("home-nearby-line");
+    const busy = searching || all.bt.searching;
+    card.classList.toggle("hidden", !bare);
+    if (bare) {
+      card.setAttribute("aria-busy", busy ? "true" : "false");
+      $("home-nearby-progress").classList.toggle("hidden", !busy);
+      $("home-nearby-sub").textContent = waiting() ? ASK_WORDS()
+        : n ? "Kagaz can work with these. Add one to use it here."
+          : busy ? "Looking for devices Kagaz can use\u2026" : trouble ? "Could not look on this network." : "Nothing for Kagaz nearby yet.";
+      $("home-nearby-list").replaceChildren(...askRows(all), ...fresh.map((u) => usableRow(u, false, all)), ...all.known.map((d) => KagazBluetooth.knownRow(d, marks({ bt: true }))));
+    }
+    line.classList.toggle("hidden", !searched && !waiting() && !all.bt.searched && !all.bt.asks);
+    line.classList.toggle("news", n > 0 && !bare);
+    line.innerHTML = KagazIcons.svg("search");
+    const words = n && !bare ? `${count(n, "new device")} found nearby` : waiting() ? "Look for devices nearby" : "Everything nearby";
+    line.append(el("span", "", words));
+    line.insertAdjacentHTML("beforeend", KagazIcons.svg("forward"));
   }
 
   function renderPage() {
+    const all = together();
     const shown = usable.filter((u) => !hidden.has(u.key));
     const hid = usable.filter((u) => hidden.has(u.key));
     const rest = others();
-    $("nearby-usable").replaceChildren(...shown.map((u) => usableRow(u, true)));
-    $("nearby-usable-head").classList.toggle("hidden", !shown.length);
-    $("nearby-hidden").replaceChildren(...hid.map((u) => usableRow(u, true)));
+    $("nearby-ask").replaceChildren(...askRows(all));
+    $("nearby-usable").replaceChildren(...shown.map((u) => usableRow(u, true, all)), ...all.known.map((d) => KagazBluetooth.knownRow(d, marks({ bt: true }))));
+    $("nearby-usable-head").classList.toggle("hidden", !shown.length && !all.known.length);
+    $("nearby-hidden").replaceChildren(...hid.map((u) => usableRow(u, true, all)));
     $("nearby-hidden-head").classList.toggle("hidden", !hid.length);
-    $("nearby-others").replaceChildren(...rest.map(hostRow));
-    $("nearby-others-head").classList.toggle("hidden", !rest.length);
-    $("nearby-progress").classList.toggle("hidden", !searching);
+    const asOne = (d) => hosts.filter((h) => !all.of.has(h.ip) && maybe(d, h)).slice(0, 3).map((h) => ({ name: hostName(h), go: () => sayTold(d, h, true) }));
+    const bt = all.named.map((d) => KagazBluetooth.otherRow(d, marks({ bt: true }), asOne(d)));
+    $("nearby-others").replaceChildren(...rest.map((h) => hostRow(h, all)), ...bt, ...anonRows(all));
+    $("nearby-others-head").classList.toggle("hidden", !rest.length && !bt.length && !all.anon.length);
+    const busy = searching || all.bt.searching;
+    $("nearby-progress").classList.toggle("hidden", !busy);
     const ago = lastRun ? Math.round((Date.now() - lastRun) / 60000) : null;
-    $("nearby-note").textContent = searching
-      ? "Looking on this network…"
-      : !searched ? "" : `${hosts.length} device${hosts.length === 1 ? "" : "s"} answered on this network${ago ? `, ${ago} min ago` : ""}.`
+    // Each device once, however many ways it was found.
+    const lone = all.known.length + all.named.length + all.anon.length;
+    const said = [
+      hosts.length ? `${count(hosts.length, "device")} on this network` : "",
+      lone ? `${lone}${hosts.length ? " more" : ""} over Bluetooth` : "",
+    ].filter(Boolean).join(", ");
+    $("nearby-note").textContent = waiting() ? ASK_WORDS() : busy ? "Looking on this network and over Bluetooth\u2026"
+      : !searched ? "" : `${said || "Nothing answered"}${ago ? `, ${ago} min ago` : ""}.`
+        + (trouble ? ` Could not look on this network: ${trouble}.` : "")
+        + (all.bt.trouble ? ` Could not look over Bluetooth: ${all.bt.trouble}.` : "")
         + (OS === "android" ? " Android keeps other devices' hardware addresses from apps, so a maker shows only when a device names itself." : "");
+  }
+
+  // Bluetooth devices that give no name, folded into one row.
+  function anonRows(all) {
+    if (!all.anon.length) return [];
+    const li = el("li", "rc-row nearby-row nearby-all");
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
+    li.setAttribute("aria-expanded", String(anonOpen));
+    const text = el("span", "tile-text");
+    text.append(el("span", "tile-name", count(all.anon.length, "unnamed device")), el("span", "tile-sub", "Phones, watches and beacons that give no name."));
+    const chev = el("span", "nearby-chev" + (anonOpen ? " is-open" : ""));
+    chev.innerHTML = KagazIcons.svg("forward");
+    li.append(icon("device"), text, marks({ bt: true }), chev);
+    const turn = () => { anonOpen = !anonOpen; render(); };
+    li.addEventListener("click", turn);
+    li.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); turn(); } });
+    return [li, ...(anonOpen ? all.anon.map((d) => KagazBluetooth.otherRow(d, marks({ bt: true }))) : [])];
   }
 
   function openPage() {
@@ -891,16 +1004,17 @@ const KagazNearby = (() => {
 
   // Home on screen: the first time in this run of the app, a look.
   function homeShown() {
-    renderCard();
+    drawHome();
     if (!searched && !searching) search();
   }
 
-  $("home").addEventListener("refresh", () => search({ asked: ASKS_FIRST }));
-  $("nearby").addEventListener("refresh", () => search({ asked: ASKS_FIRST }));
-  $("home-nearby-list").addEventListener("keydown", (ev) => {
-    const li = ev.target.closest && ev.target.closest(".nearby-all");
-    if (li && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); openPage(); }
-  });
+  const again = () => {
+    search({ asked: ASKS_FIRST });
+    if (typeof KagazBluetooth !== "undefined" && !KagazBluetooth.now().asks) KagazBluetooth.search();
+  };
+  $("home").addEventListener("refresh", again);
+  $("nearby").addEventListener("refresh", again);
+  $("home-nearby-line").addEventListener("click", openPage);
   window.addEventListener("resize", closeMenu);
   $("main").addEventListener("scroll", closeMenu, { passive: true });
 

@@ -84,46 +84,50 @@
       </span>
     </div>
   <main id="main">
-    <!-- Home (home.js): what needs a look first, favourites, then every
-         device by kind; Add a device starts from a kind, then a brand. -->
+    <!-- Home (home.js): what needs a look first, favourites, then the rooms
+         of the place on show; Add a device starts from a kind, then a brand. -->
     <section id="home" class="pane hidden" data-refresh>
-      <div id="home-chips" class="status-chips" role="list" aria-label="At a glance"></div>
-      <!-- Found on your network (nearby.js): devices here Kagaz can use and
-           are not added yet, and a way to everything else that answered. -->
+      <!-- Which rooms of the place show (places.js); the place itself is the
+           bar's title (home.js). -->
+      <div id="home-top" class="home-top hidden">
+        <div id="home-view" class="home-view light-tabs hidden" role="group" aria-label="Which rooms show">
+          <button id="home-view-mine" class="light-tab" type="button" aria-pressed="false">My rooms</button>
+          <button id="home-view-all" class="light-tab" type="button" aria-pressed="true">Everything</button>
+        </div>
+        <button id="home-arrange" type="button" class="link home-arrange hidden">Arrange</button>
+      </div>
+      <p id="home-where" class="home-where hidden" role="status"></p>
+      <p id="home-arrange-hint" class="muted small hidden">Tap a device to choose its room. Star the ones you use most to keep them at the top.</p>
+      <div id="home-chips" class="status-chips hidden" role="list" aria-label="At a glance"></div>
+      <section id="home-favs-box" class="hidden">
+        <div class="section-head"><h2 class="section-title">Favourites</h2></div>
+        <div id="home-favs" class="home-tiles"></div>
+      </section>
+      <p id="home-rooms-hint" class="home-where hidden"><span>See your devices room by room.</span><button id="home-rooms-start" type="button" class="link">Make rooms</button></p>
+      <div id="home-rooms" class="home-rooms"></div>
+      <p id="home-none" class="muted hidden"></p>
+      <div id="home-empty" class="empty-state hidden">
+        <p>Nothing set up yet.</p>
+        <p class="muted">Add a doorbell, security cameras, a printer, lights, a fan, a purifier or your society gate to see them here.</p>
+      </div>
+      <!-- Found nearby (nearby.js): one line when there is something new, or
+           the list itself while nothing is set up yet. -->
       <section id="home-nearby" class="nearby-card hidden" aria-labelledby="home-nearby-title">
-        <div class="nearby-progress hidden" id="home-nearby-progress" role="progressbar" aria-label="Looking on this network"></div>
-        <h2 id="home-nearby-title" class="section-title">Found on your network</h2>
+        <div class="nearby-progress hidden" id="home-nearby-progress" role="progressbar" aria-label="Looking for devices nearby"></div>
+        <h2 id="home-nearby-title" class="section-title">Found nearby</h2>
         <p id="home-nearby-sub" class="muted small" role="status" aria-live="polite"></p>
         <ul id="home-nearby-list" class="nearby-list"></ul>
       </section>
-      <!-- Found over Bluetooth (bluetooth.js): the Bluetooth LE devices in
-           range, the ones Kagaz can use first, then named by signal, then the
-           anonymous beacons folded into one row. -->
-      <section id="home-bluetooth" class="nearby-card hidden" aria-labelledby="home-bluetooth-title">
-        <div class="nearby-progress hidden" id="home-bluetooth-progress" role="progressbar" aria-label="Looking over Bluetooth"></div>
-        <h2 id="home-bluetooth-title" class="section-title">Found over Bluetooth</h2>
-        <p id="home-bluetooth-sub" class="muted small" role="status" aria-live="polite"></p>
-        <ul id="home-bluetooth-list" class="nearby-list"></ul>
-      </section>
-      <div id="home-favs-box" class="hidden">
-        <div class="section-head"><h2 class="section-title">Favourites</h2><button id="home-fav-edit" type="button" class="link">Edit</button></div>
-        <div id="home-favs" class="home-tiles"></div>
-      </div>
-      <div class="section-head"><h2 id="home-all-title" class="section-title">All devices</h2><button id="home-fav-choose" type="button" class="link hidden">Choose favourites</button></div>
-      <p id="home-fav-hint" class="muted small hidden">Star the devices you use most to show them at the top of Home.</p>
-      <div id="home-groups"></div>
-      <div id="home-empty" class="empty-state hidden">
-        <p>Nothing set up yet.</p>
-        <p class="muted">Add a doorbell, security cameras, a printer, a fan, a purifier or your society gate to see them here.</p>
-      </div>
+      <button id="home-nearby-line" type="button" class="home-line hidden"></button>
       <button id="home-add" type="button" class="add-device"><span class="ic" data-icon="plus"></span><span>Add a device</span></button>
     </section>
 
-    <!-- Everything on your network (nearby.js): what Kagaz can add, what was
-         hidden from Home, and every other address that answered. -->
-    <section id="nearby" class="pane hidden" data-title="On your network" data-refresh>
-      <div class="nearby-progress hidden" id="nearby-progress" role="progressbar" aria-label="Looking on this network"></div>
+    <!-- Devices nearby (nearby.js): what Kagaz can add, what was hidden from
+         Home, and everything else that answered, over Wi-Fi or Bluetooth. -->
+    <section id="nearby" class="pane hidden" data-title="Nearby devices" data-refresh>
+      <div class="nearby-progress hidden" id="nearby-progress" role="progressbar" aria-label="Looking for devices nearby"></div>
       <p id="nearby-note" class="muted small" role="status" aria-live="polite"></p>
+      <ul id="nearby-ask" class="nearby-list"></ul>
       <h3 id="nearby-usable-head" class="list-head hidden">Kagaz can use</h3>
       <ul id="nearby-usable" class="nearby-list"></ul>
       <h3 id="nearby-hidden-head" class="list-head hidden">Hidden from Home</h3>
@@ -1091,6 +1095,7 @@
   <script src="icons.js"></script>
   <script src="nav.js"></script>
   <script src="ask.js"></script>
+  <script src="places.js"></script>
   <script src="reveal.js"></script>
   <script src="pictures.js"></script>
   <script src="timeline.js"></script>

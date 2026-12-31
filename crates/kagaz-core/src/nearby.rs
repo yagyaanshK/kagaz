@@ -1691,7 +1691,7 @@ pub(crate) fn hosts(ip: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
 }
 
 /// The router: the default route's gateway.
-fn gateway() -> Option<Ipv4Addr> {
+pub(crate) fn gateway() -> Option<Ipv4Addr> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let text = std::fs::read_to_string("/proc/net/route").ok()?;

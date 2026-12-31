@@ -20,6 +20,7 @@ pub mod mp4;
 pub mod nearby;
 pub mod output;
 pub mod paths;
+pub mod places;
 pub mod print;
 #[cfg(target_os = "linux")]
 pub mod private_share;

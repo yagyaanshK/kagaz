@@ -129,6 +129,63 @@ body {
   .tile-act svg { width: 20px !important; height: 20px !important; }
   .tile-name { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.25; }
 }
+/* A tile whose icon is a switch of its own: the icon's button is as tall as
+   the tile, so a finger finds it; the words beside it open the device. */
+.tile-lead { display: inline-flex; flex: none; }
+.tile-switch { flex: none; align-self: stretch; display: inline-flex; align-items: center; justify-content: center; min-width: 52px; min-height: 64px; padding: 0 0 0 12px; border: none; border-radius: 0; background: none; color: inherit; }
+.tile-switch:focus-visible { outline-offset: -2px; border-radius: var(--r-card); }
+.tile-switch:disabled { opacity: 0.55; }
+.home-tile .tile-icon { transition: background-color 0.15s ease, color 0.15s ease; }
+[data-os] .home-tile.on .tile-icon.lit { background: var(--glow); color: #1a1a1a; }
+.home-tile.busy .tile-icon { animation: tile-busy 1s ease-in-out infinite alternate; }
+@keyframes tile-busy { to { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .home-tile.busy .tile-icon { animation: none; opacity: 0.6; } }
+@media (hover: hover) {
+  .tile-switch:hover:not(:disabled) .tile-icon { box-shadow: 0 0 0 4px var(--hover, rgba(127, 127, 127, 0.16)); }
+}
+
+/* Home's top: the place, which rooms show, Arrange. */
+.home-top { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.home-place { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; min-height: var(--tap); margin: 0 0 0 -8px; padding: 0 8px; border: none; border-radius: var(--r-ctl, 8px); background: none; color: inherit; font: inherit; letter-spacing: inherit; pointer-events: auto; }
+.home-place-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-place .ic { flex: none; color: var(--muted); }
+.home-place .ic svg { width: 0.8em; height: 0.8em; min-width: 14px; min-height: 14px; }
+[data-os="gnome"] .home-place { margin: 0; font-weight: 700; }
+.home-arrange { margin-left: auto; }
+.home-view { flex: 0 1 auto; }
+.home-view .light-tab { white-space: nowrap; }
+.home-where { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 0; padding: 8px 12px; border-radius: var(--r-card); background: var(--group-bg); font-size: var(--small); }
+.home-where .link { margin-left: auto; }
+.home-rooms { display: flex; flex-direction: column; gap: 20px; }
+.home-rooms:empty { display: none; }
+.home-floor { margin: 8px 0 -8px; font-size: var(--small); font-weight: 600; color: var(--muted); }
+.home-room-head { align-items: center; margin: 0 0 8px; min-height: 28px; }
+.home-room-words { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+[data-os] #main .home-room-words > .section-title { margin: 0; }
+.home-room-words .section-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-room-words .home-status { flex: none; color: var(--muted); font-size: var(--small); }
+.home-more { align-self: flex-start; }
+.home-more { margin-left: -6px; }
+.home-kind > .home-more { margin-top: 4px; }
+.home-add-room { align-self: flex-start; }
+/* One quiet line: what was found nearby. */
+.home-line { display: flex; align-items: center; gap: 12px; width: 100%; min-height: var(--row); padding: 0 12px; border: none; border-radius: var(--r-card); background: none; color: var(--muted); text-align: left; }
+.home-line span { flex: 1 1 auto; }
+.home-line svg { width: 20px; height: 20px; }
+.home-line svg:last-child { width: 16px; height: 16px; }
+.home-line.news { color: var(--text); background: var(--group-bg); }
+.home-line.news svg:first-child { color: var(--accent); }
+@media (hover: hover) { .home-line:hover, .home-place:hover { background: var(--hover, rgba(127, 127, 127, 0.1)); } }
+@media (max-width: 599px) { .home-view { flex: 1 1 0; min-width: 200px; } }
+/* The signs of how a device was found (nearby.js). */
+.nearby-ways { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--muted); }
+.nearby-ways svg { width: 16px; height: 16px; }
+/* Choosing several rows of a sheet. */
+.place-tick { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--control); color: transparent; }
+.place-tick svg { width: 14px; height: 14px; stroke-width: 2.6; }
+.place-tick.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.place-field { display: flex; flex-direction: column; gap: 6px; margin: 12px 0 0; font-size: var(--small); }
+
 .home-group { border-radius: var(--r-card); background: var(--group-bg); border: 1px solid var(--tile-line, transparent); box-shadow: var(--card-shadow, none); overflow: hidden; }
 .home-group + .home-group { margin-top: 8px; }
 .home-group-head { display: flex; align-items: center; gap: 4px; padding-right: 8px; }
@@ -998,10 +1055,10 @@ button, [role="button"], .set-door { transition: background-color 120ms ease-out
 /* Every button a pill, the desktop's square boxes gone ("Show", "Add",
    "Undo", "Start over", "Remove from my printers"…). Icon buttons, rows,
    tiles, menus, tabs and chips keep their own shapes (more specific). */
-[data-os="android"] button:where(:not(.icon, .tile-main, .tile-act, .tile-star, .home-group-toggle, .link, .md-select, .md-text, .tab, .chip, .set-door, .brand-tile, .kind-tile, .cat, .act-item, .cp-btn, .kz-button, .bar-btn, .bar-back, .tv-way, .tile-play)) {
+[data-os="android"] button:where(:not(.icon, .tile-main, .tile-switch, .home-place, .home-line, .light-tab, .tile-act, .tile-star, .home-group-toggle, .link, .md-select, .md-text, .tab, .chip, .set-door, .brand-tile, .kind-tile, .cat, .act-item, .cp-btn, .kz-button, .bar-btn, .bar-back, .tv-way, .tile-play)) {
   border-radius: 20px;
 }
-[data-os="android"] #main button:where(:not(.icon, .tile-main, .tile-act, .tile-star, .home-group-toggle, .link, .md-select, .md-text, .tab, .chip, .set-door, .brand-tile, .kind-tile, .act-item, .cp-btn, .kz-button, .tv-way, .tile-play)) {
+[data-os="android"] #main button:where(:not(.icon, .tile-main, .tile-switch, .home-place, .home-line, .light-tab, .tile-act, .tile-star, .home-group-toggle, .link, .md-select, .md-text, .tab, .chip, .set-door, .brand-tile, .kind-tile, .act-item, .cp-btn, .kz-button, .tv-way, .tile-play)) {
   min-height: 40px;
   padding-left: 16px;
   padding-right: 16px;

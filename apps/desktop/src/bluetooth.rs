@@ -1,4 +1,4 @@
-//! The "Found over Bluetooth" card's one command: a general sweep of the
+//! The nearby list's Bluetooth part, one command: a general sweep of the
 //! Bluetooth LE devices in range (kagaz-core `bluetooth`), the counterpart of
 //! Home's look around the network. It only listens to advertisements, so it
 //! never touches a device; it shares the fans' adapter lock so a sweep and a

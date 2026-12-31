@@ -129,7 +129,6 @@ const KagazLights = (() => {
     } finally {
       line.busy = false;
       paint(l);
-      if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
     }
   }
   const read = (l) => {
@@ -239,16 +238,17 @@ const KagazLights = (() => {
     const c = document.querySelector(`#lights .light-card[data-id="${CSS.escape(l.id)}"]`);
     if (c) dress(c);
     document.querySelectorAll("#lights .light-room").forEach((r) => r._dress && r._dress());
+    if (typeof KagazHome !== "undefined" && KagazHome.changed) KagazHome.changed(`lights:${l.id}`);
     if (sheetPaint) sheetPaint(l.id);
     drawConnect();
   }
 
-  function roomBox(name, inside, only) {
+  function roomBox(name, inside, only, where) {
     const box = el("section", "light-room");
     const head = el("div", "light-room-head");
     const text = el("div", "light-room-words");
     const note = el("span", "muted small");
-    text.append(el("h3", "", name || (only ? "Your lights" : "No room")), note);
+    text.append(el("h3", "", [name || (only ? "Your lights" : "No room"), where].filter(Boolean).join(" \u00b7 ")), note);
     head.appendChild(text);
     if (inside.length > 1) {
       head.appendChild(toggle(false, name ? `All lights in ${name}` : "All these lights", (on) => {
@@ -289,11 +289,23 @@ const KagazLights = (() => {
     return [...from.filter((a) => !a.folded).map(of), { account: null, inside: loose }, ...from.filter((a) => a.folded).map(of)].filter((g) => g.inside.length);
   }
 
+  // By room, in the rooms' order. Two places may each have a Bedroom: with
+  // several places, a room of another than the one on show says which.
   function roomBoxes(inside) {
-    const loose = inside.filter((l) => !l.room || !rooms.includes(l.room)).sort(byName);
-    const named = rooms.map((r) => [r, inside.filter((l) => l.room === r).sort(byName)]).filter(([, x]) => x.length);
-    const boxes = named.map(([r, x]) => roomBox(r, x));
-    if (loose.length) boxes.push(roomBox("", loose, !named.length));
+    const boxes = [], left = new Set(inside);
+    const box = (name, of, only, where) => {
+      if (!of.length) return;
+      of.forEach((l) => left.delete(l));
+      boxes.push(roomBox(name, of.sort(byName), only, where));
+    };
+    const several = KagazPlaces.several();
+    for (const p of several ? KagazPlaces.all() : [null]) {
+      const at = [...left].filter((l) => !p || KagazPlaces.spot(`lights:${l.id}`).place === p.id);
+      const where = p && p.id !== KagazPlaces.place().id ? p.name : "";
+      for (const r of p ? p.rooms.map((x) => x.name) : rooms) box(r, at.filter((l) => l.room === r), false, where);
+      if (p) box("", at.filter((l) => left.has(l)), false, where);
+    }
+    box("", [...left], !boxes.length);
     return boxes;
   }
 
@@ -1207,7 +1219,7 @@ const KagazLights = (() => {
 
   const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   // The schedules that touch this light: its own, and its room's.
-  const schedulesFor = (l) => schedules.filter((s) => (s.target.of === "light" && s.target.name === l.id) || (s.target.of === "room" && !!l.room && s.target.name === l.room));
+  const schedulesFor = (l) => schedules.filter((s) => (s.target.of === "light" && s.target.name === l.id) || (s.target.of === "room" && !!l.room && s.target.name === l.room && (s.place || KagazPlaces.all()[0].id) === KagazPlaces.spot(`lights:${l.id}`).place));
 
   function clockText(minute) {
     const h = Math.floor(minute / 60), m = minute % 60;
@@ -1404,7 +1416,10 @@ const KagazLights = (() => {
       // --- whole room ---
       let roomWrap = null;
       if (l.room) {
-        const toRoom = toggle(s.target.of === "room", "Whole room", (v) => { s.target = v ? { of: "room", name: l.room } : { of: "light", name: l.id }; });
+        const toRoom = toggle(s.target.of === "room", "Whole room", (v) => {
+          s.target = v ? { of: "room", name: l.room } : { of: "light", name: l.id };
+          s.place = v ? KagazPlaces.spot(`lights:${l.id}`).place : "";
+        });
         roomWrap = field(`Apply to the whole ${l.room}`, toRoom);
         roomWrap.classList.add("light-edit-room");
         body.appendChild(roomWrap);
@@ -1525,42 +1540,14 @@ const KagazLights = (() => {
       $("lights-note").dataset.trouble = String(e);
     }
     render();
+    if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
   }
   async function rename(l) {
     const name = await KagazAsk.name("Name the light", l.name, "Rename");
     if (name && name !== l.name) await change(() => invoke("light_rename", { id: l.id, name }));
   }
   async function chooseRoom(l) {
-    const room = await KagazAsk.ask((dlg, finish) => {
-      dlg.classList.add("sheet", "tv-sheet");
-      dlg.appendChild(el("h3", "ask-title", `Room for ${l.name}`));
-      const list = el("div", "tv-ways");
-      const row = (ic, name, value, on) => {
-        const r = el("button", "tv-way");
-        r.type = "button";
-        const w = el("span", "tv-way-words");
-        w.appendChild(el("span", "tv-way-name", name));
-        r.append(icon(ic), w);
-        if (on) r.appendChild(icon("check"));
-        r.setAttribute("aria-pressed", String(!!on));
-        r.addEventListener("click", () => finish(value));
-        list.appendChild(r);
-      };
-      for (const r of rooms) row("home", r, { room: r }, l.room === r);
-      if (l.room) row("minus", "No room", { room: "" });
-      row("plus", "New room", { fresh: true });
-      dlg.appendChild(list);
-      const actions = el("div", "actions");
-      const close = el("button", "", "Cancel");
-      close.type = "button";
-      close.addEventListener("click", () => finish(null));
-      actions.appendChild(close);
-      dlg.appendChild(actions);
-    });
-    if (!room) return;
-    const name = room.fresh ? await KagazAsk.name("Name the room", "", "Add room") : room.room;
-    if (name === null || name === undefined || (room.fresh && !name)) return;
-    await change(() => invoke("light_set_room", { id: l.id, room: name }));
+    if (await KagazPlaces.chooseSpot(`lights:${l.id}`, l.name)) await change(() => invoke("lights_saved"));
   }
   async function forget(l) {
     const again = accounts.some((a) => a.id === l.account) ? "To have it here again, open its account under Accounts and more lights." : "To have it here again it has to be connected again.";
@@ -2143,6 +2130,7 @@ const KagazLights = (() => {
   const syncQuietly = () => syncAccounts().catch(() => {}).finally(accountLater);
 
   async function show() {
+    await KagazPlaces.settle([]);
     try {
       take(await invoke("lights_saved"));
     } catch (e) {
@@ -2186,5 +2174,45 @@ const KagazLights = (() => {
   $("lights-empty-connect").addEventListener("click", () => connect());
   $("lights-more").addEventListener("click", () => connect());
 
-  return { show, rescan, homeWords, connect };
+  // ---------- for Home ----------
+
+  // Home shows the lights as this page knows them, and its switches go
+  // through here, so both always say the same.
+  const home = {
+    // What Home's tile says and can do, for the light of this id.
+    tile(id) {
+      const l = lights.find((x) => x.id === id);
+      if (!l) return null;
+      const s = l.last_state, w = away.get(id), line = lines.get(id);
+      const known = connected.has(id) && !!s;
+      return {
+        on: known && s.on && !w, can: connected.has(id) && !(w && w.why === "key"), busy: !!(line && line.busy),
+        why: w ? w.why : "", tint: known && s.on && !w ? glow(s) : "", words: w || !known || inShow(l) ? standing(l) : words(s),
+      };
+    },
+    take,
+    power(id, on) {
+      const l = lights.find((x) => x.id === id);
+      return l ? tell(l, { kind: "power", value: on }) : null;
+    },
+    open(id) {
+      const l = lights.find((x) => x.id === id);
+      if (l) sheet(l);
+    },
+    // Asks these lights how they are; those just asked in vain, or
+    // over the internet, rest a while, unless the person asked.
+    refresh(ids, now) {
+      const t = Date.now();
+      for (const l of lights) {
+        if (!ids.includes(l.id) || !connected.has(l.id)) continue;
+        const w = away.get(l.id), rest = w ? (w.why === "key" ? Infinity : 3 * 60 * 1000) : through.has(l.id) ? 5 * 60 * 1000 : 20 * 1000;
+        if (!(now === true && rest !== Infinity) && t - (homeAsked.get(l.id) || 0) < rest) continue;
+        homeAsked.set(l.id, t);
+        read(l);
+      }
+    },
+  };
+  const homeAsked = new Map(); // id -> when Home last asked it
+
+  return { show, rescan, homeWords, connect, home };
 })();
