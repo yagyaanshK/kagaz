@@ -5,7 +5,9 @@
 //! list up to date: new lights are added, and every light's key and Bluetooth
 //! uuid are refreshed (a re-paired bulb's key changes). A light the user has
 //! already named or placed in a room keeps that name and room — the account
-//! does not overwrite the user's own labels.
+//! does not overwrite the user's own labels. Nothing is ever taken off the
+//! list, so several accounts can be folded in one after another; each light
+//! is marked with the account that last had it.
 //!
 //! This is the shared heart of both the one-off command-line sign-in and the
 //! app's background sync, so the two always reconcile the same way.
@@ -28,7 +30,8 @@ impl Report {
 
 /// Writes the account's light keys and folds its lights into the saved list.
 /// New lights land in `default_room`; existing ones keep their name and room.
-pub fn absorb(haul: &Haul, default_room: &str) -> Result<Report, StoreError> {
+/// `account` is the account's id (`accounts::id`), or empty for none.
+pub fn absorb(haul: &Haul, default_room: &str, account: &str) -> Result<Report, StoreError> {
     let keys_path = Keys::default_path();
     let mut keys = Keys::load(&keys_path)?;
     for k in &haul.lights {
@@ -38,14 +41,14 @@ pub fn absorb(haul: &Haul, default_room: &str) -> Result<Report, StoreError> {
 
     let mut report = Report::default();
     Lights::update(&Lights::default_path(), |list| {
-        report = merge(list, haul, default_room);
+        report = merge(list, haul, default_room, account);
         Ok(())
     })?;
     Ok(report)
 }
 
 /// The list side of a sync, apart from disk so it can be tested on its own.
-fn merge(list: &mut Lights, haul: &Haul, default_room: &str) -> Report {
+fn merge(list: &mut Lights, haul: &Haul, default_room: &str, account: &str) -> Report {
     let mut report = Report::default();
     for k in &haul.lights {
         if list.find(&k.id).is_none() {
@@ -55,6 +58,7 @@ fn merge(list: &mut Lights, haul: &Haul, default_room: &str) -> Report {
             report.updated.push(k.name.clone());
         }
         list.set_uuid(&k.id, &k.uuid);
+        list.set_account(&k.id, account);
     }
     report
 }
@@ -88,7 +92,7 @@ mod tests {
             others: 0,
         };
 
-        let report = merge(&mut list, &haul, "Lights");
+        let report = merge(&mut list, &haul, "Lights", "wipro:home@example.test");
 
         assert_eq!(report.added, vec!["Wipro Bulb 2"]);
         assert_eq!(report.updated, vec!["Wipro Bulb 1"]);
@@ -102,5 +106,23 @@ mod tests {
         assert_eq!(fresh.name, "Wipro Bulb 2");
         assert_eq!(fresh.room, "Lights");
         assert_eq!(fresh.uuid, "2222222222222222");
+        assert!(list.lights.iter().all(|l| l.account == "wipro:home@example.test"));
+    }
+
+    #[test]
+    fn a_second_account_joins_the_first_and_leaves_its_lights_alone() {
+        let (home, office) = ("wipro:home@example.test", "wipro:office@example.test");
+        let mut list = Lights::default();
+        let of = |ids: &[&str]| Haul { lights: ids.iter().map(|id| known(id, id, "")).collect(), others: 0 };
+        merge(&mut list, &of(&["a", "b"]), "", home);
+        merge(&mut list, &of(&["c"]), "", office);
+        let whose = |list: &Lights, id: &str| list.find(id).unwrap().account.clone();
+        assert_eq!((whose(&list, "a"), whose(&list, "b"), whose(&list, "c")), (home.into(), home.into(), office.into()));
+        // Set up again under the other account: it moves there, once.
+        merge(&mut list, &of(&["b", "c"]), "", office);
+        assert_eq!((whose(&list, "b"), list.lights.len()), (office.into(), 3));
+        // Brought in without an account: it stays where it was.
+        merge(&mut list, &of(&["a"]), "", "");
+        assert_eq!(whose(&list, "a"), home);
     }
 }

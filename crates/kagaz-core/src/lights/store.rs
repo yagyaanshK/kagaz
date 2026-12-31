@@ -28,6 +28,10 @@ pub struct Light {
     /// until it has been connected. Not a secret, so it is kept here.
     #[serde(default)]
     pub uuid: String,
+    /// The account it came from (`accounts::Account::id`); empty when it was
+    /// added without one, by a code or its own key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_state: Option<State>,
     /// When it last answered (seconds since the epoch), 0 for never.
@@ -60,7 +64,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-pub(super) fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, StoreError> {
+pub(crate) fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, StoreError> {
     match std::fs::read_to_string(path) {
         Ok(t) => toml::from_str(&t).map_err(|e| StoreError::Format { path: path.into(), reason: e.message().to_string() }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
@@ -69,7 +73,7 @@ pub(super) fn read<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<
 }
 
 /// Written beside and moved into place, readable by this user only.
-pub(super) fn write<T: Serialize>(path: &Path, what: &T) -> Result<(), StoreError> {
+pub(crate) fn write<T: Serialize>(path: &Path, what: &T) -> Result<(), StoreError> {
     let io = |source| StoreError::Io { path: path.into(), source };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io)?;
@@ -93,6 +97,11 @@ pub(super) fn write<T: Serialize>(path: &Path, what: &T) -> Result<(), StoreErro
 impl Lights {
     pub fn default_path() -> PathBuf {
         crate::paths::config_dir().join("lights.toml")
+    }
+
+    /// The list of accounts lights came from (`accounts::Accounts`).
+    pub fn accounts_path() -> PathBuf {
+        crate::paths::config_dir().join("light-accounts.toml")
     }
 
     pub fn load(path: &Path) -> Result<Lights, StoreError> {
@@ -137,6 +146,16 @@ impl Lights {
         if !uuid.is_empty() {
             if let Ok(l) = self.get(id) {
                 l.uuid = uuid.into();
+            }
+        }
+    }
+
+    /// This account has the light now. One brought in without an account
+    /// (empty) stays with the account it was in.
+    pub fn set_account(&mut self, id: &str, account: &str) {
+        if !account.is_empty() {
+            if let Ok(l) = self.get(id) {
+                l.account = account.into();
             }
         }
     }
@@ -271,6 +290,12 @@ mod tests {
             assert_eq!(std::fs::metadata(&keys).unwrap().permissions().mode() & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_from_before_accounts_still_loads() {
+        let l: Lights = toml::from_str("[[lights]]\nid = \"a\"\nname = \"One\"\n").unwrap();
+        assert_eq!(l.lights[0].account, "");
     }
 
     #[test]

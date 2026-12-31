@@ -1,6 +1,7 @@
 //! `kagaz lights` and `kagaz light`: smart lights from the command line.
 
 use anyhow::{anyhow, bail, Result};
+use kagaz_core::accounts::Accounts;
 use kagaz_core::lights::store::Keys;
 use kagaz_core::lights::sync;
 use kagaz_core::lights::wipro::{self, AppIdentity, Session};
@@ -122,7 +123,11 @@ pub fn login(email: &str, country: &str, room: &str) -> Result<()> {
         return Ok(());
     }
 
-    let report = sync::absorb(&haul, room)?;
+    // Marked with the account only if the app has it: the command line does
+    // not stay signed in, so on its own it adds no account to the list.
+    let id = kagaz_core::accounts::id("wipro", email);
+    let listed = Accounts::load(&Lights::accounts_path())?.find(&id).is_some();
+    let report = sync::absorb(&haul, room, if listed { &id } else { "" })?;
     if !report.added.is_empty() {
         println!("Added {} light(s):", report.added.len());
         for name in &report.added {
