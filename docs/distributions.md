@@ -62,6 +62,8 @@ film playing on this computer's screen.
 grouped under each; signing out of one folds its lights away.
 **1.16.0** controls lights that are not on this network through their Wipro
 account, while it is signed in.
+**1.17.0** sets up a new Wipro light without the Wipro app, and has schedules
+and Daylight reach lights through their account too.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
