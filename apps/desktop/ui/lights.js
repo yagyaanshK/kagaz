@@ -22,7 +22,9 @@ const KagazLights = (() => {
   let place = null; // the home's latitude and longitude, once set
   const away = new Map(); // id -> what is wrong ("away", "key", "other") and its words
   let scanning = false;
-  let account = null; // the remembered Wipro sign-in: { email, can_remember }
+  let accounts = []; // the accounts lights came from: { id, login, label, room, folded }
+  let trouble = new Map(); // account id -> why its last sync failed
+  const turned = new Map(); // account id -> whether the person opened or closed its group
   let accountTimer = null; // the periodic account sync, while the page is up
   let lastScan = 0;
   let held = false; // a slider is held: nothing is redrawn under it
@@ -74,6 +76,8 @@ const KagazLights = (() => {
     return l.last_state ? words(l.last_state) : "Checking…";
   }
   const usable = (l) => connected.has(l.id) && !away.has(l.id) && !!l.last_state;
+  const accountName = (a) => a.label || a.login;
+  const some = (n) => `${n} light${n === 1 ? "" : "s"}`;
   const homeWords = (l) => [l.room, l.last_state ? words(l.last_state) : ""].filter(Boolean).join(" · ") || "Not reached yet";
 
   // ---------- telling a light ----------
@@ -268,14 +272,78 @@ const KagazLights = (() => {
     return n;
   }
 
+  // The lights by the account they came from: the signed-in ones in their
+  // order, then those added without an account, then the folded-away ones.
+  function grouped(all, from) {
+    const of = (a) => ({ account: a, inside: all.filter((l) => l.account === a.id) });
+    const loose = all.filter((l) => !from.some((a) => a.id === l.account));
+    return [...from.filter((a) => !a.folded).map(of), { account: null, inside: loose }, ...from.filter((a) => a.folded).map(of)].filter((g) => g.inside.length);
+  }
+
+  function roomBoxes(inside) {
+    const loose = inside.filter((l) => !l.room || !rooms.includes(l.room)).sort(byName);
+    const named = rooms.map((r) => [r, inside.filter((l) => l.room === r).sort(byName)]).filter(([, x]) => x.length);
+    const boxes = named.map(([r, x]) => roomBox(r, x));
+    if (loose.length) boxes.push(roomBox("", loose, !named.length));
+    return boxes;
+  }
+
+  // One account's lights under its name. A signed-out account's start folded
+  // away; opened, they work as any other.
+  function accountBox({ account: a, inside }) {
+    const id = a ? a.id : "", name = a ? accountName(a) : "Added directly";
+    const folded = !!(a && a.folded);
+    const box = el("section", "home-group light-account" + (folded ? " folded" : ""));
+    const head = el("div", "home-group-head");
+    const toggle = el("button", "home-group-toggle");
+    toggle.type = "button";
+    const kind = el("span", "kind-icon");
+    kind.innerHTML = KagazIcons.svg("bulb");
+    const text = el("span", "home-group-words");
+    const bad = a && !folded && trouble.has(id);
+    text.append(
+      el("span", "home-group-title", name),
+      el("span", "small home-status " + (bad ? "cap-warn" : "muted"), folded ? `Signed out · ${some(inside.length)}` : bad ? "Could not be brought up to date" : some(inside.length)),
+    );
+    const chevron = el("span", "home-chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    chevron.innerHTML = KagazIcons.svg("down");
+    toggle.append(kind, text, chevron);
+    head.appendChild(toggle);
+    if (a) {
+      const manage = el("button", "icon light-account-manage");
+      manage.type = "button";
+      manage.title = "Manage this account";
+      manage.setAttribute("aria-label", `Manage ${name}`);
+      manage.innerHTML = KagazIcons.svg("settings");
+      manage.addEventListener("click", () => connect(a.id));
+      head.appendChild(manage);
+    }
+    const body = el("div", "light-account-body");
+    body.append(...roomBoxes(inside));
+    const set = (open) => {
+      box.classList.toggle("open", open);
+      toggle.setAttribute("aria-expanded", String(open));
+      body.hidden = !open;
+    };
+    toggle.addEventListener("click", () => {
+      const open = !box.classList.contains("open");
+      turned.set(id, open);
+      set(open);
+    });
+    set(turned.has(id) ? turned.get(id) : !folded);
+    box.append(head, body);
+    return box;
+  }
+
   function render() {
     if (held) { redraw = true; return; }
     redraw = false;
     const root = document.createDocumentFragment();
-    const loose = lights.filter((l) => !l.room || !rooms.includes(l.room)).sort(byName);
-    const named = rooms.map((r) => [r, lights.filter((l) => l.room === r).sort(byName)]).filter(([, x]) => x.length);
-    for (const [r, inside] of named) root.appendChild(roomBox(r, inside));
-    if (loose.length) root.appendChild(roomBox("", loose, !named.length));
+    const groups = grouped(lights, accounts);
+    // One account's lights, or lights with none, need no heading over them.
+    if (groups.length === 1 && !(groups[0].account && groups[0].account.folded)) root.append(...roomBoxes(groups[0].inside));
+    else for (const g of groups) root.appendChild(accountBox(g));
     $("lights-rooms").replaceChildren(root);
 
     const n = drawConnect();
@@ -285,6 +353,7 @@ const KagazLights = (() => {
     // Once there are lights, a quiet way to add more stays, so another
     // account or a sign-in from a different network is always one tap away.
     $("lights-more").classList.toggle("hidden", !lights.length);
+    $("lights-more").textContent = accounts.length ? "Accounts and more lights" : "Connect more lights";
     const note = $("lights-note");
     note.classList.toggle("working", scanning);
     note.textContent = scanning && !lights.length ? "Looking for lights on this network…" : note.dataset.trouble || "";
@@ -1495,7 +1564,8 @@ const KagazLights = (() => {
 
   // Tuya's device-sharing QR sign-in is for Smart Life / Tuya Smart.
   // Branded apps have separate accounts and may reject its authorization.
-  function connect() {
+  // `open` is an account's id, to go straight to it.
+  function connect(open) {
     KagazAsk.ask((dlg, finish) => {
       dlg.classList.add("sheet", "tv-sheet", "light-join");
       const title = el("h3", "ask-title", "Connect your lights");
@@ -1623,17 +1693,15 @@ const KagazLights = (() => {
       // mode: "account" (QR sign-in, signed out after), "stay" (Wipro account,
       // kept signed in and synced), or falsy (a single light's own key).
       function done(got, mode) {
-        take(got);
-        found = found.filter((f) => !lights.some((l) => l.id === f.id));
-        for (const l of lights) if (connected.has(l.id)) away.delete(l.id);
-        if (mode === "stay") invoke("lights_wipro_status").then((s) => { account = s; accountLater(); }).catch(() => {});
+        settle(got);
+        if (mode === "stay") accountLater();
         const n = got.lights_now;
         const kept = mode === "stay" ? "Kagaz stays signed in on this device and adds new lights from your account on its own." : mode === "account" ? "Kagaz has signed out of your account and keeps only the lights' keys, on this device." : "Their keys are kept on this device only.";
         const lines = [el("p", "light-done", n ? "Keys saved for local control. Kagaz will now try these lights on your Wi-Fi. " + kept : "That account has no Wi-Fi lights. Is it the one your lights are in?")];
         if (got.keys_missing) lines.push(el("p", "small cap-warn", `${got.keys_missing} other light${got.keys_missing === 1 ? " was" : "s were"} listed without usable local-control keys and could not be connected.`));
         if (got.others) lines.push(el("p", "small muted", `${got.others} other device${got.others === 1 ? "" : "s"} in the same account ${got.others === 1 ? "is" : "are"} of a kind Kagaz does not control yet.`));
         const ok = press("accent", "Done", () => finish(null));
-        page(n ? `${n} light${n === 1 ? "" : "s"} added` : "No lights there", lines, n ? [ok] : [press("", "Try another", () => first()), ok]);
+        page(n ? `${some(n)} ${mode === "stay" ? "in this account" : "added"}` : "No lights there", lines, n ? [ok] : [press("", "Try another", () => (mode === "stay" ? wiproSignIn() : first())), ok]);
         render();
         rescan();
         if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
@@ -1651,7 +1719,7 @@ const KagazLights = (() => {
         };
         row("tools", "Your Tuya developer project", "With its Access ID and Access Secret", project);
         row("lock", "A light's own key", "If you already have it, one light at a time", byKey);
-        page("Other ways to connect", [list], [press("", "Back", () => first())]);
+        page("Other ways to connect", [list], [press("", "Back", () => chooseConnect())]);
       }
 
       function waiting(ok, run, mode) {
@@ -1685,61 +1753,131 @@ const KagazLights = (() => {
       // Enter sends a form of several fields only when it has a submit button.
       const hiddenSubmit = () => Object.assign(el("button"), { type: "submit", hidden: true });
 
-      // The way in when no account is signed in: Wipro first, since Kagaz
-      // signs into it directly, then the Smart Life / Tuya code, then the rest.
-      function chooseConnect() {
-        invoke("lights_qr_stop");
+      const rows = () => {
         const list = el("div", "tv-ways");
-        const row = (ic, name, what, go) => {
+        const row = (ic, name, what, go, bad) => {
           const r = press("tv-way", "", go);
           const w = el("span", "tv-way-words");
-          w.append(el("span", "tv-way-name", name), el("span", "tv-way-what", what));
+          w.appendChild(el("span", "tv-way-name", name));
+          if (what) w.appendChild(el("span", "tv-way-what" + (bad ? " cap-warn" : ""), what));
           r.append(icon(ic), w, icon("forward"));
           list.appendChild(r);
         };
-        row("bulb", "Your Wipro account", "Email and password — Kagaz stays signed in and syncs", wiproSignIn);
+        return { list, row };
+      };
+      const lightsOf = (a) => lights.filter((l) => l.account === a.id).length;
+
+      // The accounts there are, and the ways to more lights: Wipro first,
+      // since Kagaz signs in to it directly, then the Smart Life / Tuya code,
+      // then the rest.
+      function chooseConnect(says, bad) {
+        invoke("lights_qr_stop");
+        const { list, row } = rows();
+        if (accounts.length) {
+          list.appendChild(el("div", "tv-way-section", "Your accounts"));
+          for (const a of accounts) {
+            const wrong = !a.folded && trouble.has(a.id);
+            row("bulb", accountName(a), wrong ? "Could not be brought up to date" : `${a.folded ? "Signed out" : "Signed in"} · ${some(lightsOf(a))}`, () => accountPage(a.id), wrong);
+          }
+          list.appendChild(el("div", "tv-way-section", "Add lights"));
+        }
+        row(accounts.length ? "plus" : "bulb", accounts.length ? "Another Wipro account" : "Your Wipro account", "Email and password — Kagaz stays signed in and syncs", () => wiproSignIn());
         row("qr", "Smart Life or Tuya Smart app", "Scan a code from the app that has your lights", () => first());
         row("tools", "Other ways", "A light's own key, or a Tuya developer project", others);
-        page("Connect your lights", [list], [cancel()]);
+        const buttons = [cancel()];
+        if (accounts.some((a) => !a.folded)) {
+          const again = press("accent", "Refresh now", async () => {
+            again.disabled = true;
+            tellNote("Checking your accounts…", false, true);
+            const mine = step, before = lights.length;
+            let words = "", failed = false;
+            try {
+              await syncAccounts();
+              const more = lights.length - before;
+              failed = trouble.size > 0;
+              words = more > 0 ? `${some(more)} added.` : failed ? "" : "Everything is up to date.";
+            } catch (e) {
+              [words, failed] = [String(e), true];
+            }
+            if (mine === step) chooseConnect(words, failed);
+          });
+          buttons.push(again);
+        }
+        page(accounts.length ? "Accounts and lights" : "Connect your lights", [list], buttons);
+        if (says) tellNote(says, bad);
       }
 
-      function wiproSignIn() {
+      // `a` is an account to sign in to again; none for another one.
+      function wiproSignIn(a) {
         invoke("lights_qr_stop");
         const email = field("Email");
         email.input.type = "email";
         email.input.autocomplete = "username";
-        if (account && account.email) email.input.value = account.email;
+        if (a) { email.input.value = a.login; email.input.readOnly = true; }
         const pass = field("Password", true);
         const roomF = field("Room for new lights (optional)");
+        if (a && a.room) roomF.input.value = a.room;
         const ok = press("accent", "Sign in", () => go());
         const go = () => {
           if (!email.input.value.trim() || !pass.input.value) { tellNote("Enter your Wipro email and password.", true); return; }
-          waiting(ok, () => invoke("lights_wipro_signin", { email: email.input.value.trim(), password: pass.input.value, country: "91", room: roomF.input.value.trim() }), "stay");
+          waiting(ok, () => invoke("lights_wipro_signin", { email: email.input.value.trim(), password: pass.input.value, country: "91", room: roomF.input.value.trim() }).then((got) => {
+            const now = (got.accounts || []).find((x) => x.login.toLowerCase() === email.input.value.trim().toLowerCase());
+            if (now) { trouble.delete(now.id); turned.delete(now.id); }
+            return got;
+          }), "stay");
         };
-        page("Sign in to your Wipro account", [
+        page(a ? "Sign in again" : accounts.length ? "Add a Wipro account" : "Sign in to your Wipro account", [
           el("p", "small muted", "Use the email and password for the Wipro app that has your lights. Kagaz keeps you signed in on this device and adds new lights from your account on its own. Your password is kept in this device's secure store, not in Kagaz's files."),
           form([email.label, pass.label, roomF.label, hiddenSubmit()], go),
-        ], [press("", "Back", () => chooseConnect()), ok]);
-        setTimeout(() => email.input.focus(), 0);
+        ], [press("", "Back", () => (a ? accountPage(a.id) : chooseConnect())), ok]);
+        setTimeout(() => (a ? pass : email).input.focus(), 0);
       }
 
-      function wiproAccount() {
-        const refresh = press("accent", "Refresh now", () => waiting(refresh, () => invoke("lights_wipro_sync"), "stay"));
-        page("Your Wipro account", [
-          el("p", "", `Signed in as ${account.email}.`),
-          el("p", "small muted", "Kagaz keeps this account signed in and adds new lights from it automatically. Refresh to check now, or add lights from another app."),
-        ], [press("", "Sign out", wiproSignOut), press("light-other", "Add from another app", () => first()), refresh]);
+      function accountPage(id) {
+        const a = accounts.find((x) => x.id === id);
+        if (!a) { chooseConnect(); return; }
+        const wrong = !a.folded && trouble.get(id);
+        const parts = [el("p", "", `${a.label ? `${a.login} · ` : ""}${a.folded ? "Signed out" : "Signed in"} · ${some(lightsOf(a))}`)];
+        if (wrong) parts.push(el("p", "small cap-warn", wrong));
+        parts.push(el("p", "small muted", a.folded
+          ? "Its lights are folded away on the Lights page and still work. Sign in to bring them back and keep them up to date."
+          : "New lights in this account appear here on their own. If you sign out, its lights are folded away and still work."));
+        const { list, row } = rows();
+        row("tag", "Name", a.label || "Shown by its email", () => nameAccount(a));
+        if (a.folded || wrong) row("enter", "Sign in again", "With its password", () => wiproSignIn(a));
+        if (!a.folded) row("leave", "Sign out", "Keeps its lights, folded away", () => signOut(a));
+        parts.push(list);
+        page(accountName(a), parts, [press("", "Back", () => chooseConnect()), press("accent", "Done", () => finish(null))]);
       }
 
-      function wiproSignOut() {
-        invoke("lights_wipro_forget").then(() => {
-          account = { email: null, can_remember: account ? account.can_remember : true };
-          clearTimeout(accountTimer);
-          page("Signed out", [el("p", "", "Kagaz has signed out of the Wipro account. Your lights and their keys stay on this device; they just will not sync on their own until you sign in again.")], [press("", "Sign in again", () => wiproSignIn()), press("accent", "Done", () => finish(null))]);
-        }, (e) => tellNote(String(e), true));
+      // A change to an account, then its page as it is now.
+      function changeAccount(a, run) {
+        const mine = step;
+        run().then((v) => {
+          take(v);
+          render();
+          if (mine === step) accountPage(a.id);
+        }, (e) => { if (mine === step) tellNote(String(e), true); });
       }
 
-      if (account && account.email) wiproAccount(); else chooseConnect();
+      function nameAccount(a) {
+        const name = field("Name");
+        name.input.value = a.label;
+        name.input.placeholder = a.login;
+        const go = () => changeAccount(a, () => invoke("lights_account_rename", { id: a.id, label: name.input.value.trim() }));
+        page("Name this account", [el("p", "small muted", "Such as Home or Office. Leave it empty to show the email."), form([name.label, hiddenSubmit()], go)], [press("", "Back", () => accountPage(a.id)), press("accent", "Save", go)]);
+        setTimeout(() => name.input.focus(), 0);
+      }
+
+      function signOut(a) {
+        changeAccount(a, () => invoke("lights_account_fold", { id: a.id }).then((v) => {
+          trouble.delete(a.id);
+          turned.delete(a.id);
+          return v;
+        }));
+      }
+
+      if (open) accountPage(open); else chooseConnect();
       dlg.addEventListener("close", () => { step++; clearTimeout(poll); invoke("lights_qr_stop"); });
     });
   }
@@ -1750,11 +1888,19 @@ const KagazLights = (() => {
   function take(v) {
     const old = new Map(lights.map((l) => [l.id, l]));
     rooms = v.rooms;
+    accounts = v.accounts || [];
     connected = new Set(v.connected);
     lights = v.lights.map((l) => {
       const o = old.get(l.id);
       return o ? Object.assign(o, l, { last_state: o.last_state || l.last_state }) : l;
     });
+  }
+
+  // A list with new keys in it: every light with one gets another try.
+  function settle(v) {
+    take(v);
+    found = found.filter((f) => !lights.some((l) => l.id === f.id));
+    for (const l of lights) if (connected.has(l.id)) away.delete(l.id);
   }
 
   const visible = () => !$("lights").classList.contains("hidden") && !document.hidden;
@@ -1804,36 +1950,37 @@ const KagazLights = (() => {
     } catch (_) {}
   }
 
-  // Keeps a remembered Wipro account's lights up to date: on opening the
+  // Keeps the lights of every signed-in account up to date: on opening the
   // page, every so often while it is up, and on a manual refresh. New lights
-  // the person added in their app appear here on their own. Quiet on failure
-  // unless asked for by hand (the account may just be offline for a moment).
-  async function syncAccount(manual) {
+  // the person added in their app appear here on their own. An account that
+  // fails is marked and holds up neither the others nor its own lights. One
+  // sync at a time: a second call waits for the one on its way.
+  let syncing = null;
+  function syncAccounts() {
+    if (!syncing) syncing = syncOnce().finally(() => { syncing = null; });
+    return syncing;
+  }
+  async function syncOnce() {
+    const before = lights.length;
     try {
-      account = await invoke("lights_wipro_status");
-    } catch (_) {
-      account = null;
-    }
-    if (!account || !account.email) return false;
-    try {
-      const before = lights.length;
-      take(await invoke("lights_wipro_sync"));
-      found = found.filter((f) => !lights.some((l) => l.id === f.id));
-      for (const l of lights) if (connected.has(l.id)) away.delete(l.id);
-      render();
-      if (lights.length !== before && typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
-      return true;
+      const got = await invoke("lights_accounts_sync");
+      settle(got);
+      trouble = new Map(got.trouble.map((t) => [t.id, t.text]));
     } catch (e) {
-      if (manual) throw e;
-      return false;
+      if (e === "not-signed-in") return;
+      throw e;
     }
+    render();
+    if (lights.length !== before && typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
   }
   function accountLater() {
     clearTimeout(accountTimer);
-    if (visible() && account && account.email) {
-      accountTimer = setTimeout(() => { syncAccount().finally(accountLater); }, 15 * 60 * 1000);
+    if (visible() && accounts.some((a) => !a.folded)) {
+      accountTimer = setTimeout(syncQuietly, 15 * 60 * 1000);
     }
   }
+  // Nobody asked for this one, so a failure is not put in their way.
+  const syncQuietly = () => syncAccounts().catch(() => {}).finally(accountLater);
 
   async function show() {
     try {
@@ -1845,7 +1992,7 @@ const KagazLights = (() => {
     render();
     askShows();
     refresh();
-    syncAccount().finally(accountLater);
+    syncQuietly();
     if (Date.now() - lastScan > 2 * 60 * 1000) rescan();
   }
 

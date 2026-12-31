@@ -1377,6 +1377,16 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-picks .light-swatch { flex: none; width: 36px; min-width: 36px; height: 36px; min-height: 36px; padding: 0; border: none; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2); }
 /* A ring of its own, not a shadow: a phone takes shadows off what was just touched. */
 .light-picks .light-swatch[aria-pressed="true"] { padding: 3px; border: 2px solid var(--text); background-clip: content-box; box-shadow: none; }
+/* An account's lights, under its name; a signed-out one's are folded away. */
+.light-account-body { padding: 4px 12px 12px; }
+.light-account-body[hidden] { display: none; }
+.light-account.folded .home-group-title { color: var(--muted); }
+.light-account.folded .kind-icon { opacity: 0.6; }
+.light-account .light-room-head { padding: 0 16px 0 4px; }
+.light-account .light-card { background: var(--tile-in-group, var(--tile-bg)); box-shadow: none; }
+.light-account .home-group-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.light-account-manage { display: inline-flex; flex: none; align-items: center; justify-content: center; border: none; background: none; color: var(--muted); }
+.light-account-manage svg { width: 20px; height: 20px; }
 /* The one button that connects every light found. */
 .light-connect { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; padding: 16px; border-radius: var(--r-card); background: var(--tile-bg); border: 1px solid var(--tile-line, transparent); box-shadow: var(--card-shadow, none); }
 .light-connect.hidden { display: none; }

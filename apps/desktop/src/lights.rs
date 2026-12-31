@@ -7,12 +7,14 @@
 
 use super::blocking;
 use super::attempt::Attempt;
+use kagaz_core::accounts::{Account, Accounts};
 use kagaz_core::lights::daylight::{Day, Daylight, Do, Follow, Tone};
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
 use kagaz_core::lights::music::{self, Look, Music, Source};
 use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
 use kagaz_core::lights::store::{Keys, StoreError};
 use kagaz_core::lights::theatre::{self, Side, Theatre};
+use kagaz_core::lights::wipro::{self, AppIdentity, Session};
 use kagaz_core::lights::wire::Trouble;
 use kagaz_core::lights::{self, Command, Found, Lights, Standing, State, Talk};
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,8 @@ pub struct View {
     list: Lights,
     /// The listed lights Kagaz can talk to (it has their keys).
     connected: Vec<String>,
+    /// The accounts lights came from, signed in or folded away.
+    accounts: Vec<AccountView>,
 }
 
 #[derive(Serialize)]
@@ -63,7 +67,9 @@ pub struct Failed {
 fn view(list: Lights) -> Result<View, String> {
     let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
     let connected = list.lights.iter().filter(|l| keys.get(&l.id).is_some()).map(|l| l.id.clone()).collect();
-    Ok(View { list, connected })
+    let accounts = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?.accounts;
+    let accounts = accounts.into_iter().map(|a| AccountView { id: a.id(), brand: a.brand, login: a.login, label: a.label, room: a.room, folded: a.folded }).collect();
+    Ok(View { list, connected, accounts })
 }
 
 fn update(change: impl FnOnce(&mut Lights) -> Result<(), StoreError>) -> Result<View, String> {
@@ -119,7 +125,8 @@ fn available(mut haul: Haul) -> Result<(Haul, usize), String> {
 
 /// Keeps the keys, and lists the lights not listed yet by the names and
 /// rooms they have in their app. The person's own names here stay.
-fn take(haul: Haul) -> Result<Connected, String> {
+/// `account` is the account's id, empty for lights brought in without one.
+fn take(haul: Haul, account: &str) -> Result<Connected, String> {
     let (haul, keys_missing) = available(haul)?;
     let good: Vec<_> = {
         let _list = LIST.lock().map_err(|e| e.to_string())?;
@@ -140,6 +147,7 @@ fn take(haul: Haul) -> Result<Connected, String> {
             }
             // The account also says what each light is over Bluetooth.
             list.set_uuid(&l.id, &l.uuid);
+            list.set_account(&l.id, account);
         }
         Ok(())
     })?;
@@ -187,7 +195,7 @@ fn picture(says: &str) -> Result<String, String> {
 /// lights, with Kagaz signed out of the account again.
 #[tauri::command]
 pub async fn lights_qr_check() -> Result<Option<Connected>, String> {
-    blocking(|| finish_qr(&SIGN_IN, &connect::fetch, take)).await
+    blocking(|| finish_qr(&SIGN_IN, &connect::fetch, |haul| take(haul, ""))).await
 }
 
 fn finish_qr<T>(
@@ -230,14 +238,14 @@ pub fn lights_qr_stop() {
 /// The lights of the person's own Tuya developer project.
 #[tauri::command]
 pub async fn lights_project(id: String, secret: String) -> Result<Connected, String> {
-    blocking(move || take(connect::project(&id, &secret, &connect::fetch)?)).await
+    blocking(move || take(connect::project(&id, &secret, &connect::fetch)?, "")).await
 }
 
 /// One light by a key the person has.
 #[tauri::command]
 pub fn light_key(id: String, key: String) -> Result<Connected, String> {
     let l = connect::Known { id, name: String::new(), room: String::new(), key: key.trim().into(), uuid: String::new() };
-    let c = take(Haul { lights: vec![l], others: 0 })?;
+    let c = take(Haul { lights: vec![l], others: 0 }, "")?;
     if c.lights_now == 0 {
         return Err("a light's key is 16 characters long".into());
     }
@@ -246,84 +254,164 @@ pub fn light_key(id: String, key: String) -> Result<Connected, String> {
 
 // ---------- Wipro / Smart Life account: signed-in, kept in sync ----------
 
-/// What the page shows about the remembered account. Never the password.
+// ---------- accounts that stay signed in ----------
+
+const WIPRO: &str = "wipro";
+
+/// An account as the page shows it. Never a password.
 #[derive(Serialize)]
-pub struct WiproAccount {
-    /// The remembered account's email, or null when none is signed in.
-    email: Option<String>,
-    /// Whether this device can remember a sign-in at all (has a vault).
-    can_remember: bool,
+struct AccountView {
+    id: String,
+    brand: String,
+    login: String,
+    label: String,
+    /// Where its new lights go.
+    room: String,
+    folded: bool,
 }
 
-/// Signs in to the account and folds its current lights into Kagaz's stores,
-/// adding new ones (in `room`) and refreshing every light's key. Shared by the
-/// first sign-in and the background sync, so both reconcile the same way.
-fn import_account(email: &str, password: &str, country: &str, room: &str) -> Result<Connected, String> {
-    use kagaz_core::lights::wipro::{self, AppIdentity, Session};
-    let identity = AppIdentity::load()?;
+/// A signed-in account that could not be brought up to date, and why.
+#[derive(Serialize)]
+pub struct Behind {
+    id: String,
+    text: String,
+}
+
+/// What syncing every signed-in account brought.
+#[derive(Serialize)]
+pub struct Synced {
+    #[serde(flatten)]
+    connected: Connected,
+    trouble: Vec<Behind>,
+}
+
+fn change_accounts(change: impl FnOnce(&mut Accounts)) -> Result<Accounts, String> {
+    let _list = LIST.lock().map_err(|e| e.to_string())?;
+    Accounts::update(&Lights::accounts_path(), change).map_err(|e| e.to_string())
+}
+
+/// Runs with Wipro's request signer, started once however many accounts
+/// there are.
+fn with_signer<T>(run: impl FnOnce(&dyn wipro::Signer) -> Result<T, String>) -> Result<T, String> {
     #[cfg(not(target_os = "android"))]
-    let held = kagaz_core::lights::wipro_sidecar::SidecarSigner::spawn()?;
-    #[cfg(not(target_os = "android"))]
-    let signer: &dyn wipro::Signer = &held;
+    {
+        run(&kagaz_core::lights::wipro_sidecar::SidecarSigner::spawn()?)
+    }
     #[cfg(target_os = "android")]
-    let signer: &dyn wipro::Signer = kagaz_core::lights::wipro_android::signer()?;
-    let mut session = Session::start(signer, &wipro::send, identity)?;
-    session.login_email(country, email, password)?;
+    {
+        run(kagaz_core::lights::wipro_android::signer()?)
+    }
+}
+
+/// Signs in to one account and folds its lights into Kagaz's lists: new ones
+/// go in the account's room, every light's key is refreshed. Shared by the
+/// first sign-in and the sync, so both reconcile the same way.
+fn import_account(signer: &dyn wipro::Signer, account: &Account, password: &str) -> Result<Connected, String> {
+    let mut session = Session::start(signer, &wipro::send, AppIdentity::load()?)?;
+    session.login_email(&account.country, &account.login, password)?;
     let mut haul = session.lights()?;
-    // New lights land in the account's chosen room; existing ones keep theirs
-    // (take() only uses a light's room when it first adds it).
-    if !room.is_empty() {
+    // take() only uses a light's room when it first adds it.
+    if !account.room.is_empty() {
         for l in haul.lights.iter_mut() {
-            l.room = room.to_string();
+            l.room = account.room.clone();
         }
     }
-    take(haul)
+    take(haul, &account.id())
 }
 
-/// Whether a sign-in is remembered, and this device can remember one.
-#[tauri::command]
-pub fn lights_wipro_status() -> Result<WiproAccount, String> {
-    let email = super::wipro_credentials::read()?.map(|s| s.email);
-    Ok(WiproAccount { email, can_remember: super::wipro_credentials::SUPPORTED })
+/// Lights with their keys, other devices, and lights without a key.
+type Counts = (usize, usize, usize);
+
+/// Every signed-in account in turn. One that fails (offline, its password
+/// changed) is told of and does not hold up the others.
+fn sync_each(accounts: &[Account], mut import: impl FnMut(&Account) -> Result<Counts, String>) -> (Counts, Vec<Behind>) {
+    let (mut all, mut trouble) = ((0, 0, 0), Vec::new());
+    for a in accounts {
+        match import(a) {
+            Ok(c) => all = (all.0 + c.0, all.1 + c.1, all.2 + c.2),
+            Err(text) => trouble.push(Behind { id: a.id(), text }),
+        }
+    }
+    (all, trouble)
 }
 
-/// Signs in with a password the person just typed, imports the account's
-/// lights, and remembers the sign-in (where the device can) so the app can
-/// keep itself in sync afterwards with no further prompts.
+/// The sign-in remembered before Kagaz kept several becomes the first
+/// account. The old record goes only once the new one is safely kept.
+fn adopt_old_sign_in() {
+    let Ok(Some(old)) = super::wipro_credentials::read_old() else { return };
+    if super::wipro_credentials::save(&old.email, &old.password).is_err() {
+        return;
+    }
+    if change_accounts(|a| a.sign_in(WIPRO, &old.email, &old.country, &old.room)).is_ok() {
+        let _ = super::wipro_credentials::forget_old();
+    }
+}
+
+/// Signs in with a password the person just typed, brings in the account's
+/// lights, and keeps it signed in (where the device can) beside any others.
+/// Also how a folded account comes back.
 #[tauri::command]
 pub async fn lights_wipro_signin(email: String, password: String, country: String, room: String) -> Result<Connected, String> {
-    let email = email.trim().to_string();
-    if email.is_empty() || password.is_empty() {
+    if email.trim().is_empty() || password.is_empty() {
         return Err("Enter your Wipro email and password.".into());
     }
-    let country = if country.trim().is_empty() { "91".into() } else { country.trim().to_string() };
-    let room = room.trim().to_string();
     blocking(move || {
-        let connected = import_account(&email, &password, &country, &room)?;
-        // Remembering is best-effort: a locked vault must not undo a good import.
-        let _ = super::wipro_credentials::save(&super::wipro_credentials::SavedLogin {
-            email,
-            password,
-            country,
-            room,
-        });
+        let country = if country.trim().is_empty() { "91" } else { country.trim() };
+        let mut one = Accounts::default();
+        one.sign_in(WIPRO, &email, country, &room);
+        let account = &one.accounts[0];
+        let mut connected = with_signer(|s| import_account(s, account, &password))?;
+        // Best effort: a locked password store must not undo a good import.
+        // The next sync then says this account needs signing in again.
+        let _ = super::wipro_credentials::save(&account.login, &password);
+        change_accounts(|a| a.sign_in(WIPRO, &account.login, &account.country, &account.room))?;
+        connected.view = update(|_| Ok(()))?;
         Ok(connected)
     })
     .await
 }
 
-/// Re-syncs the account's lights from the remembered sign-in, no password
-/// prompt. "not-signed-in" when nothing is remembered.
+/// Brings every signed-in account's lights up to date, with no password
+/// prompt. "not-signed-in" when there is none.
 #[tauri::command]
-pub async fn lights_wipro_sync() -> Result<Connected, String> {
-    let saved = super::wipro_credentials::read()?.ok_or("not-signed-in")?;
-    blocking(move || import_account(&saved.email, &saved.password, &saved.country, &saved.room)).await
+pub async fn lights_accounts_sync() -> Result<Synced, String> {
+    blocking(|| {
+        adopt_old_sign_in();
+        let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
+        let here: Vec<Account> = all.signed_in().cloned().collect();
+        if here.is_empty() {
+            return Err("not-signed-in".into());
+        }
+        let ((lights_now, others, keys_missing), trouble) = with_signer(|signer| {
+            Ok(sync_each(&here, |a| {
+                let password = super::wipro_credentials::read(&a.login)?.ok_or("Sign in again to keep this account up to date.")?;
+                import_account(signer, a, &password).map(|c| (c.lights_now, c.others, c.keys_missing))
+            }))
+        })?;
+        Ok(Synced { connected: Connected { view: update(|_| Ok(()))?, lights_now, others, keys_missing }, trouble })
+    })
+    .await
 }
 
-/// Forgets the remembered sign-in (the lights and their keys stay).
+/// Signs out of one account: its password is forgotten, its lights and their
+/// keys stay, folded away and still working.
 #[tauri::command]
-pub fn lights_wipro_forget() -> Result<(), String> {
-    super::wipro_credentials::forget()
+pub async fn lights_account_fold(id: String) -> Result<View, String> {
+    blocking(move || {
+        let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
+        let account = all.find(&id).ok_or("That account is not on the list.")?;
+        super::wipro_credentials::forget(&account.login)?;
+        change_accounts(|a| a.fold(&id))?;
+        update(|_| Ok(()))
+    })
+    .await
+}
+
+/// Names an account; an empty name shows its email again.
+#[tauri::command]
+pub fn lights_account_rename(id: String, label: String) -> Result<View, String> {
+    change_accounts(|a| a.rename(&id, &label))?;
+    update(|_| Ok(()))
 }
 
 fn slot(id: &str) -> Slot {
@@ -1121,6 +1209,20 @@ mod tests {
         let (good, missing) = super::available(super::Haul { lights: vec![], others: 2 }).unwrap();
         assert!(good.lights.is_empty());
         assert_eq!((good.others, missing), (2, 0));
+    }
+
+    #[test]
+    fn an_account_that_fails_does_not_hold_up_the_others() {
+        let mut list = super::Accounts::default();
+        for login in ["home@example.test", "office@example.test", "shop@example.test"] {
+            list.sign_in(super::WIPRO, login, "91", "");
+        }
+        let (all, trouble) = super::sync_each(&list.accounts, |a| match a.login.as_str() {
+            "office@example.test" => Err("offline".into()),
+            _ => Ok((3, 1, 0)),
+        });
+        assert_eq!(all, (6, 2, 0));
+        assert_eq!(trouble.iter().map(|t| (t.id.as_str(), t.text.as_str())).collect::<Vec<_>>(), [("wipro:office@example.test", "offline")]);
     }
 
     fn request() -> super::QrSignIn {
