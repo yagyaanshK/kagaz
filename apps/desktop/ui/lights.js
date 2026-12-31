@@ -1190,7 +1190,7 @@ const KagazLights = (() => {
       actions.append(close, save);
       const foot = el("div", "light-music-foot");
       foot.append(note, actions);
-      dlg.append(el("h3", "ask-title", "Daylight"), el("p", "small muted light-music-intro", "Lights that follow the sun: soft at sunrise, cool and bright at noon, warm by evening. It runs while Kagaz is open on this computer, awake and on your lights\u2019 Wi-Fi."), body, foot);
+      dlg.append(el("h3", "ask-title", "Daylight"), el("p", "small muted light-music-intro", "Lights that follow the sun: soft at sunrise, cool and bright at noon, warm by evening. It runs while Kagaz is open on this computer and awake, on your lights\u2019 Wi-Fi or through their signed-in Wipro account."), body, foot);
       function dress() {
         boxes.forEach((b) => b());
         save.disabled = !chosen.size;
@@ -1286,7 +1286,7 @@ const KagazLights = (() => {
           r.append(left, on);
           body.appendChild(r);
         }
-        note.textContent = place ? "" : "Set where you are (in Add) for sunrise and sunset. Schedules run while Kagaz is open on your lights' Wi-Fi.";
+        note.textContent = place ? "" : "Set where you are (in Add) for sunrise and sunset. Schedules run while Kagaz is open, on your lights' Wi-Fi or through their signed-in Wipro account.";
       }
       const add = el("button", "accent", "Add a schedule");
       add.type = "button";

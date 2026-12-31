@@ -564,15 +564,15 @@ A light's sheet also has **Schedules**: turn it, or its whole room, on or off
 and set its shade at a time of day, or at sunrise or sunset with an offset, on
 the weekdays you choose. Sunrise and sunset come from a place you give once
 (latitude and longitude, kept on this device only; no location permission).
-Schedules run while Kagaz is open on the lights' Wi-Fi: there is no always-on
-server.
+Schedules run while Kagaz is open, on the lights' Wi-Fi or through their
+signed-in Wipro account: there is no always-on server.
 
 **Daylight**, at the top of the page on a computer, lets the lights you choose
 follow the sun: soft at sunrise, cool and bright at noon, warm by sunset, then
 dimmer until your bedtime and a faint amber through the night. They can come on
 by themselves at sunrise. A light you change yourself keeps that until the next
 sunrise or for an hour, as you choose. It needs Kagaz open on a computer that
-is awake, on the lights' Wi-Fi.
+is awake, on the lights' Wi-Fi or with their Wipro account signed in.
 
 **Music**, at the top of the page on Linux, moves the lights you choose with
 the sound: what the computer plays, or what its microphone hears. Either all

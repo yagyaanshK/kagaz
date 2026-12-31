@@ -6,9 +6,9 @@
 //! has one.
 //!
 //! A light that does not answer here is reached through the account it is
-//! in, when that is signed in (kagaz-core `lights::afar`): only for what the
-//! person does or looks at on the page. Schedules, Daylight and shows stay
-//! on the home network.
+//! in, when that is signed in (kagaz-core `lights::afar`): for what the
+//! person does or looks at on the page, for schedules and for Daylight.
+//! Shows stay on the home network.
 
 use super::blocking;
 use super::attempt::Attempt;
@@ -753,12 +753,18 @@ fn reach(id: &str, command: &Command) -> Result<Told, Failed> {
     if !skip {
         not_here(|n| n.insert(id.into(), std::time::Instant::now()));
     }
-    let sign_in = |s: &mut Session<'_>| s.login_email(&account.country, &account.login, &kept_password(&account)?);
+    let state = tell_afar(&account, id, command)?;
+    Ok(Told { state, through: Some("Wipro") })
+}
+
+/// Tells a light something through its account.
+fn tell_afar(account: &Account, id: &str, command: &Command) -> Result<State, Failed> {
+    let sign_in = |s: &mut Session<'_>| s.login_email(&account.country, &account.login, &kept_password(account)?);
     let far = AppIdentity::load().and_then(|identity| {
         with_signer(|signer| afar(&account.id()).send(&Door { signer, send: &wipro::send, identity, sign_in: &sign_in }, id, command))
     });
     match far {
-        Ok(Ok(state)) => Ok(Told { state, through: Some("Wipro") }),
+        Ok(Ok(state)) => Ok(state),
         Ok(Err(Trouble::Away)) => Err(Failed { why: "offline", text: "This light is not on this network, and Wipro cannot reach it either. Is it switched on at the wall, and is its Wi-Fi working?".into() }),
         Ok(Err(e)) => Err(not_through(&e.to_string())),
         Err(e) => Err(not_through(&e)),
@@ -1183,47 +1189,42 @@ fn targets(list: &Lights, target: &Target) -> Vec<String> {
     }
 }
 
-/// Puts a schedule's scene on its lights, one order at a time; a light out
-/// of reach is passed over. Returns how many lights took it.
-fn apply(schedule: &Schedule) -> usize {
-    let list = match Lights::load(&Lights::default_path()) {
-        Ok(l) => l,
-        Err(_) => return 0,
-    };
+/// Puts a schedule's scene on its lights, all at the same time, so one out
+/// of reach does not hold up the others; it is passed over.
+fn apply(schedule: &Schedule) {
+    let Ok(list) = Lights::load(&Lights::default_path()) else { return };
     let commands = schedule.scene.commands();
-    let mut done = 0;
-    for id in targets(&list, &schedule.target) {
-        let mut good = true;
-        let mut last = None;
-        let follow = followed(&id);
-        let mut follow = follow.as_ref().map(|f| f.lock().unwrap_or_else(|e| e.into_inner()));
-        for c in &commands {
-            match tell(&id, c) {
-                Ok(s) => last = Some(s),
-                Err(_) => {
-                    good = false;
-                    break;
-                }
-            }
+    std::thread::scope(|s| {
+        for id in targets(&list, &schedule.target) {
+            let commands = &commands;
+            s.spawn(move || apply_one(&id, commands));
         }
-        // A schedule's own shade counts as someone's change.
-        if let (Some(f), true) = (follow.as_deref_mut(), good) {
-            if let Some(s) = by_hand(&id, commands.last().unwrap_or(&Command::Read), f, |c| tell(&id, c).ok()) {
-                last = Some(s);
-            }
-        }
-        if good {
-            done += 1;
-            if let Some(s) = last {
-                let _list = LIST.lock();
-                let _ = Lights::update(&Lights::default_path(), |l| {
-                    l.note_state(&id, &s);
-                    Ok(())
-                });
-            }
+    });
+}
+
+/// One light's part of it, one order at a time: here, or through its account.
+fn apply_one(id: &str, commands: &[Command]) {
+    let say = |c: &Command| reach(id, c).ok().map(|t| t.state);
+    let follow = followed(id);
+    let mut follow = follow.as_ref().map(|f| f.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut last = None;
+    for c in commands {
+        last = say(c);
+        if last.is_none() {
+            return;
         }
     }
-    done
+    // A schedule's own shade counts as someone's change.
+    if let Some(f) = follow.as_deref_mut() {
+        last = by_hand(id, commands.last().unwrap_or(&Command::Read), f, say).or(last);
+    }
+    if let Some(s) = last {
+        let _list = LIST.lock();
+        let _ = Lights::update(&Lights::default_path(), |l| {
+            l.note_state(id, &s);
+            Ok(())
+        });
+    }
 }
 
 /// One pass: the schedules due now are applied. The engine calls this on a
@@ -1353,6 +1354,17 @@ fn tell_by_hand(id: &str, command: &Command) -> Result<Told, Failed> {
     Ok(by_hand(id, command, &mut f, |c| reach(id, c).ok()).unwrap_or(t))
 }
 
+/// When each light that follows was last looked at through its account.
+static LOOKED_AFAR: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+
+/// Whether it is time for that again, and notes it. Every five minutes will
+/// do for lights nobody here sees, and all at once: Wipro's signer takes
+/// seconds to start. Short enough for a sunrise (`daylight::DAWN`).
+fn look_afar(looked: &mut HashMap<String, i64>, id: &str, now: i64) -> bool {
+    let turn = now.div_euclid(300);
+    looked.insert(id.into(), turn) != Some(turn)
+}
+
 /// One look at one light that follows. Whether it is another now.
 fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
     let Some(follow) = followed(id) else { return false };
@@ -1362,9 +1374,32 @@ fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
         f.lost();
         return false;
     }
-    let Ok(s) = tell(id, &Command::Read) else {
-        f.lost();
-        return false;
+    // Here is tried each time, so a light that is back is soon noticed.
+    let (s, account) = match (tell(id, &Command::Read), way_afar(id)) {
+        (Ok(s), _) => (s, None),
+        (Err(Trouble::Away | Trouble::WrongKey), Ok(account)) => {
+            if !look_afar(LOOKED_AFAR.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new), id, now) {
+                return false;
+            }
+            match tell_afar(&account, id, &Command::Read) {
+                Ok(s) => (s, Some(account)),
+                Err(e) => {
+                    // Without internet for a moment, nothing is forgotten.
+                    if e.why == "offline" {
+                        f.lost();
+                    }
+                    return false;
+                }
+            }
+        }
+        _ => {
+            f.lost();
+            return false;
+        }
+    };
+    let say = |c: &Command| match &account {
+        Some(a) => tell_afar(a, id, c).ok(),
+        None => tell(id, c).ok(),
     };
     let paused = d.paused.contains_key(id);
     let (what, over) = f.next(&s, now, day, d, paused);
@@ -1385,15 +1420,16 @@ fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
         Do::Set(t) => (t, false),
         Do::Wake(t) => (t, true),
     };
-    // Far from where it is, it goes there over some seconds.
+    // Far from where it is, it goes there over some seconds; through the
+    // account in one go.
     for i in 1..12 {
-        let Some(t) = tone.from(&s, i as f64 / 12.0).filter(|_| !wake) else { break };
-        if tell(id, &Command::Daylight { tone: t, wake }).is_err() {
+        let Some(t) = tone.from(&s, i as f64 / 12.0).filter(|_| !wake && account.is_none()) else { break };
+        if say(&Command::Daylight { tone: t, wake }).is_none() {
             break;
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    let Ok(s) = tell(id, &Command::Daylight { tone, wake }) else {
+    let Some(s) = say(&Command::Daylight { tone, wake }) else {
         f.lost();
         return false;
     };
@@ -1428,6 +1464,13 @@ fn follow_all(app: &AppHandle) {
     if changed {
         let _ = app.emit("lights-daylight", ());
     }
+}
+
+/// The same at once, as something was just chosen: lights reached through
+/// their account do not wait for their turn either.
+fn follow_now(app: AppHandle) {
+    *LOOKED_AFAR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    std::thread::spawn(move || follow_all(&app));
 }
 
 /// What was chosen and how the day looks with it.
@@ -1481,7 +1524,7 @@ pub async fn lights_daylight_set(app: AppHandle, daylight: Daylight) -> Result<D
         }
         // Who is paused is not the page's to say.
         let d = daylight_change(|d| *d = Daylight { paused: std::mem::take(&mut d.paused), ..daylight })?;
-        std::thread::spawn(move || follow_all(&app));
+        follow_now(app);
         Ok(daylight_view(d))
     })
     .await
@@ -1494,7 +1537,7 @@ pub async fn light_daylight_resume(app: AppHandle, id: String) -> Result<Dayligh
         let d = daylight_change(|d| {
             d.paused.remove(&id);
         })?;
-        std::thread::spawn(move || follow_all(&app));
+        follow_now(app);
         Ok(daylight_view(d))
     })
     .await
@@ -1503,6 +1546,18 @@ pub async fn light_daylight_resume(app: AppHandle, id: String) -> Result<Dayligh
 #[cfg(test)]
 mod tests {
     use base64::Engine;
+
+    #[test]
+    fn lights_elsewhere_are_looked_at_together_every_five_minutes() {
+        let mut looked = Default::default();
+        // A pass a minute, a little late each time, over two lights.
+        let turns: Vec<(i64, bool, bool)> = (0..20).map(|m| 1_798_588_890 + m * 63).map(|t| (t, super::look_afar(&mut looked, "a", t), super::look_afar(&mut looked, "b", t))).collect();
+        assert!(turns.iter().all(|(_, a, b)| a == b), "all in the same pass, so one look at the account serves them");
+        let at: Vec<i64> = turns.iter().filter(|t| t.1).map(|t| t.0).collect();
+        assert_eq!(at.len(), 5);
+        assert!(at.windows(2).skip(1).all(|w| (240..=364).contains(&(w[1] - w[0]))), "{at:?}");
+        // So one falls within ten minutes of any sunrise.
+    }
 
     #[test]
     fn the_wifi_this_computer_is_on_is_read() {

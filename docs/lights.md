@@ -76,7 +76,11 @@ The light then says "via Wipro".
   an account that is signed out, or added by a code or a key, work on their
   own network only and otherwise say "Not on this network".
 - **Sliders** send where they are let go, not every step on the way.
-- **On the home network only:** Music, Theatre, schedules and Daylight.
+- **Schedules and Daylight** go this way too, so they switch lights at home
+  while you are out, with the Lights page closed as well. Nothing is asked of
+  Wipro for them unless a schedule comes due or Daylight is on; Daylight then
+  looks at the account every five minutes while its lights are not here.
+- **On the home network only:** Music and Theatre.
 - **The sign-in** stays in memory while Kagaz is open. If Wipro refuses it,
   Kagaz waits a minute before trying again, then longer each time.
 - **Tried on real Wipro lights** from another network (2026-12-31): they
@@ -249,9 +253,11 @@ no network lookup). The sun maths is the standard sunrise equation, in
 Schedules live in `<config>/light-schedules.toml`. The engine is a quiet timer
 in the desktop app that ticks each minute and applies a schedule the moment it
 comes due, once (a per-id record stops a double-fire inside the catch-up
-window). It runs **only while Kagaz is open and on the lights' Wi-Fi** — there
-is no always-on server. A light out of reach when a schedule fires is passed
-over: schedules do not go through an account.
+window). It runs **only while Kagaz is open** — there is no always-on server.
+A light that is not on this network is told through its Wipro account, if that
+is signed in; one that cannot be reached either way is passed over. The lights
+of a room are told at the same time. Clock times are those of the computer: in
+another time zone they come at another time at home, sunrise and sunset do not.
 
 ## Daylight
 
@@ -279,8 +285,13 @@ for it first, and the card says so.
   at two looks in a row, as lights at times repeat an old answer). A light's
   Schedules show the pause, with Resume.
 - **When.** The same timer as schedules, each minute, so the same limits: only
-  while Kagaz is open, the computer awake and on the lights' Wi-Fi. A computer
-  asleep at sunrise lights nothing; opened within ten minutes it still does.
+  while Kagaz is open and the computer awake. A computer asleep at sunrise
+  lights nothing; opened within ten minutes it still does.
+- **Away from home** it goes through the lights' Wipro account, every five
+  minutes and without the smooth way there: a change by someone at home is seen
+  within ten minutes, and lights come on within five of sunrise. The home
+  network is still tried every minute, so once back it is as before. Bedtime
+  is by the computer's clock. Not yet watched on real lights.
 - **Music** has a light first; daylight takes it up again when that ends.
 
 What was chosen is in `<config>/light-daylight.toml`.
