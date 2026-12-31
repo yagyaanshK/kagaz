@@ -58,6 +58,9 @@ if [ ! -x "\$bin" ]; then
     command -v notify-send >/dev/null && notify-send "Kagaz" "The build is not there: \$bin (is the drive mounted?)"
     exit 1
 fi
+# Settings for this computer only (KAGAZ_... lines), if there are any.
+settings="\${XDG_CONFIG_HOME:-\$HOME/.config}/kagaz/launch.env"
+if [ -r "\$settings" ]; then set -a; . "\$settings"; set +a; fi
 exec "\$bin" "\$@"
 RUN
 chmod +x "$bindir/$id"

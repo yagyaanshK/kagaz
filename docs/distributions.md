@@ -117,6 +117,17 @@ python3 scripts/dist-versions.py reject 1.0.0
 python3 scripts/dist-versions.py list
 ```
 
+After every full Linux build, the computer's own app icon moves to it too.
+Give the script a copy of the build that later builds do not replace:
+
+```sh
+scripts/install-desktop-entry.sh path/to/1.0.0/kagaz-desktop
+```
+
+Settings that belong to one computer (`KAGAZ_...` lines) go in
+`~/.config/kagaz/launch.env`, which the icon reads and the script never
+touches.
+
 An archive version cannot be overwritten. Use the next build identifier for
 a rebuild. Every activation and confirmation verifies the recorded SHA-256
 checksums. Rollback can select an older verified version with `activate`;
