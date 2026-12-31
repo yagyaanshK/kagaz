@@ -58,6 +58,8 @@ lights, shows the day on the Daylight card, and signs in to a Wipro account
 from the Lights screen.
 **1.14.0** adds **Theatre** to Lights: lights that take on the colours of a
 film playing on this computer's screen.
+**1.15.0** keeps several Wipro accounts signed in at once, with the lights
+grouped under each; signing out of one folds its lights away.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.
