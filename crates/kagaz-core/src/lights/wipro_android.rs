@@ -14,10 +14,20 @@ use std::sync::OnceLock;
 /// reach it without the app passing it down every call.
 static SIGNER: OnceLock<Box<dyn Signer + Send + Sync>> = OnceLock::new();
 
+/// Reads the bundled `app-identity.toml` out of the app's assets.
+static IDENTITY: OnceLock<fn() -> Result<String, String>> = OnceLock::new();
+
 /// Called once at startup by the app (its `mobile` layer), with a signer
-/// that calls through to Kotlin. A second call is ignored.
-pub fn install(signer: Box<dyn Signer + Send + Sync>) {
+/// that calls through to Kotlin and the way to the bundled identity. A
+/// second call is ignored.
+pub fn install(signer: Box<dyn Signer + Send + Sync>, identity: fn() -> Result<String, String>) {
     let _ = SIGNER.set(signer);
+    let _ = IDENTITY.set(identity);
+}
+
+/// The text of the bundled `app-identity.toml` (`AppIdentity::load`).
+pub(super) fn identity() -> Result<String, String> {
+    IDENTITY.get().ok_or("the phone cannot sign in to Wipro yet (its signer is not ready)")?().map_err(|e| format!("the Wipro app identity is missing ({e})"))
 }
 
 /// The phone's signer, or an error if the app has not wired it yet.

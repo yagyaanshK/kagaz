@@ -52,7 +52,7 @@ mod vault {
 #[cfg(target_os = "android")]
 mod vault {
     use super::UNAVAILABLE;
-    use crate::mobile;
+    use super::super::mobile;
     pub fn get(name: &str) -> Result<Option<String>, String> {
         mobile::secret_get(name).map_err(|_| UNAVAILABLE.to_string())
     }

@@ -117,6 +117,12 @@ object KagazNative {
     // ---- Rust to Android: Wipro smart-light sign-in (KagazWipro).
 
     @JvmStatic
+    fun wiproIdentity(): String {
+        val context = app ?: return "err:Android is not ready"
+        return KagazWipro.identity(context)
+    }
+
+    @JvmStatic
     fun wiproChKey(): String {
         val context = app ?: return "err:Android is not ready"
         return KagazWipro.chKey(context)

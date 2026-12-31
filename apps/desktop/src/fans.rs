@@ -34,7 +34,7 @@ pub fn start_links() {
     kagaz_core::bluetooth::install(super::mobile::ble_radio());
     // The phone's Wipro sign-in signer (the real Tuya library through Kotlin).
     #[cfg(target_os = "android")]
-    kagaz_core::lights::wipro_android::install(super::mobile::wipro_signer());
+    kagaz_core::lights::wipro_android::install(super::mobile::wipro_signer(), super::mobile::wipro_identity);
     fans::ble::keep_links(true);
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(10));

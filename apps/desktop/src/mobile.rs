@@ -197,6 +197,14 @@ mod jvm {
         });
     }
 
+    /// KagazWipro.identity: "ok:<app-identity.toml>" or "err:<detail>".
+    pub fn wipro_identity() -> Result<String, String> {
+        call(|env, class| {
+            let out = env.call_static_method(class, "wiproIdentity", "()Ljava/lang/String;", &[])?;
+            text(env, out)
+        })
+    }
+
     /// KagazWipro.chKey, via KagazNative: "ok:<8hex>" or "err:<detail>".
     pub fn wipro_chkey() -> Result<String, String> {
         call(|env, class| {
@@ -349,6 +357,12 @@ pub fn wipro_signer() -> Box<dyn kagaz_core::lights::wipro::Signer + Send + Sync
 
 #[cfg(target_os = "android")]
 struct WiproSigner;
+
+/// The Wipro app identity bundled in this app (`app-identity.toml`).
+#[cfg(target_os = "android")]
+pub fn wipro_identity() -> Result<String, String> {
+    wipro_answer(jvm::wipro_identity())
+}
 
 /// Kotlin's "ok:<text>" / "err:<detail>" answer, as a plain result.
 #[cfg(target_os = "android")]

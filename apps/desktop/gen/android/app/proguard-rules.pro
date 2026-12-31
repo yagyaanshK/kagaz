@@ -38,3 +38,6 @@
 -keep class app.kagaz.KagazTvAllTile
 -keep class app.kagaz.KagazTvScreenTile
 -keep class app.kagaz.KagazTvSoundTile
+# The Wipro sign-in's native library looks its Java class and methods up by
+# name when it loads.
+-keep class com.thingclips.smart.security.jni.SecureNativeApi { *; }

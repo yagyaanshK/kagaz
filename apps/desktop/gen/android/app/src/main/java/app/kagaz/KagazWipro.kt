@@ -2,9 +2,7 @@ package app.kagaz
 
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.content.pm.Signature
 import android.util.Base64
 import com.thingclips.smart.security.jni.SecureNativeApi
 import java.util.Properties
@@ -21,13 +19,14 @@ import java.util.Properties
  *
  * Nothing secret lives in this source. The native library (jniLibs/), its
  * asset (fixed_key.bmp), the app identity and the Tuya certificate all travel
- * with the built app and are gitignored. See the bundling note at the bottom.
+ * with the built app and are gitignored.
  *
  * Every entry point returns "ok:<hex>" or "err:<detail>", the shape the Rust
  * side (mobile.rs WiproSigner) parses — it never throws across the JNI edge.
  */
 object KagazWipro {
     private const val IDENTITY_ASSET = "wipro/app-identity.properties"
+    private const val CLIENT_ASSET = "wipro/app-identity.toml"
     private const val CERT_ASSET = "wipro/cert.b64"
 
     // The spoofed package name only has to be non-empty and stable; the
@@ -60,6 +59,14 @@ object KagazWipro {
     /** A Context that answers the native library's certificate check with
      *  Tuya's certificate instead of Kagaz's. */
     private fun tuya(ctx: Context): Context = TuyaContext(ctx.applicationContext, certDer, SPOOF_PACKAGE)
+
+    /** Who the sign-in says it is, for the Rust side (AppIdentity). */
+    @JvmStatic
+    fun identity(ctx: Context): String = try {
+        "ok:" + ctx.assets.open(CLIENT_ASSET).use { it.readBytes().decodeToString() }
+    } catch (e: Throwable) {
+        "err:" + reason(e)
+    }
 
     @JvmStatic
     fun chKey(ctx: Context): String = try {
@@ -107,50 +114,10 @@ private class TuyaContext(
     private val certDer: ByteArray,
     private val spoofPackage: String,
 ) : ContextWrapper(base) {
-    private val pm by lazy { TuyaPackageManager(base.packageManager, certDer, spoofPackage) }
+    private val pm by lazy { TuyaPackageManager(base.packageManager, certDer) }
 
     override fun getPackageName(): String = spoofPackage
     override fun getPackageManager(): PackageManager = pm
     override fun getApplicationContext(): Context = this
     override fun getBaseContext(): Context = this
-}
-
-/**
- * Delegates everything to the real PackageManager except getPackageInfo for
- * our spoofed package, which it answers with a PackageInfo carrying Tuya's
- * certificate.
- *
- * NOTE (on-device): PackageManager is an abstract class, so this subclass must
- * implement every one of its abstract methods. The set depends on the project
- * compileSdk, so it cannot be written blind here. All overrides other than
- * getPackageInfo are mechanical: `= real.<sameMethod>(<sameArgs>)`. When you
- * first build this on the device, the Kotlin compiler lists each remaining
- * abstract method; add it as a one-line delegate to `real`. The delegating
- * trick is the standard one (used by Shadow/VirtualApp). Only getPackageInfo
- * below carries real logic.
- */
-private class TuyaPackageManager(
-    private val real: PackageManager,
-    private val certDer: ByteArray,
-    private val spoofPackage: String,
-) : PackageManager() {
-
-    @Suppress("DEPRECATION")
-    override fun getPackageInfo(packageName: String, flags: Int): PackageInfo {
-        // The native library only needs signatures[0].toByteArray() to equal
-        // Tuya's certificate DER (GET_SIGNATURES = 0x40). Hand back a minimal
-        // PackageInfo carrying exactly that; the certificate's bytes flow
-        // through Signature.toByteArray() unchanged.
-        return PackageInfo().apply {
-            this.packageName = spoofPackage
-            this.signatures = arrayOf(Signature(certDer))
-        }
-    }
-
-    // If a future library build reads GET_SIGNING_CERTIFICATES instead of the
-    // legacy signatures slot, also set info.signingInfo here.
-
-    // ---- Everything else delegates to the real PackageManager. ----
-    // Fill in the remaining abstract methods on-device as `= real.x(...)`.
-    // (Left out here because the required set is compileSdk-specific.)
 }

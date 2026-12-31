@@ -51,14 +51,19 @@ impl AppIdentity {
     /// The identity from the bundled blob: environment first
     /// (`KAGAZ_WIPRO_CLIENT_ID`, `KAGAZ_WIPRO_TTID`), else
     /// `<KAGAZ_WIPRO_BLOB>/app-identity.toml` (`client_id`, `ttid`, and
-    /// optional `app_version`, `endpoint`). The endpoint and app version
-    /// fall back to their known defaults.
+    /// optional `app_version`, `endpoint`). On a phone that file is inside
+    /// the app. The endpoint and app version fall back to their known
+    /// defaults.
     pub fn load() -> Result<AppIdentity, String> {
-        let from_file: toml::value::Table = std::env::var_os("KAGAZ_WIPRO_BLOB")
-            .map(|d| std::path::Path::new(&d).join("app-identity.toml"))
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default();
+        #[cfg(not(target_os = "android"))]
+        let file = std::env::var_os("KAGAZ_WIPRO_BLOB").map(|d| std::path::Path::new(&d).join("app-identity.toml")).and_then(|p| std::fs::read_to_string(p).ok());
+        #[cfg(target_os = "android")]
+        let file = Some(super::wipro_android::identity()?);
+        AppIdentity::from_text(file.as_deref())
+    }
+
+    fn from_text(file: Option<&str>) -> Result<AppIdentity, String> {
+        let from_file: toml::value::Table = file.and_then(|t| toml::from_str(t).ok()).unwrap_or_default();
         let get = |env: &str, key: &str| std::env::var(env).ok().or_else(|| from_file.get(key).and_then(|v| v.as_str().map(str::to_string)));
         let client_id = get("KAGAZ_WIPRO_CLIENT_ID", "client_id").filter(|s| !s.is_empty()).ok_or("the Wipro app identity is missing (no bundled client id)")?;
         let ttid = get("KAGAZ_WIPRO_TTID", "ttid").filter(|s| !s.is_empty()).ok_or("the Wipro app identity is missing (no bundled ttid)")?;
@@ -539,6 +544,15 @@ impl<'a> Session<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_identity_is_read_from_its_file_with_defaults_for_the_rest() {
+        let i = AppIdentity::from_text(Some("client_id = \"example\"\nttid = \"sdk_example\"\n")).unwrap();
+        assert_eq!((i.client_id.as_str(), i.ttid.as_str(), i.app_version.as_str(), i.endpoint.as_str()), ("example", "sdk_example", DEFAULT_APP_VERSION, DEFAULT_ENDPOINT));
+        for bad in [None, Some(""), Some("not a table"), Some("client_id = \"example\"")] {
+            assert!(AppIdentity::from_text(bad).is_err_and(|e| e.contains("identity is missing")));
+        }
+    }
 
     // A placeholder identity: the real one is app-specific and lives with
     // the bundled blob, never in this source (see `AppIdentity`).
