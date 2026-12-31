@@ -554,15 +554,17 @@ type the user code the lights' own app shows, and scan the code Kagaz shows
 with that app. Kagaz takes the names, rooms and keys, signs out again, and
 from then on talks to the lights on your own Wi-Fi. Your own Tuya developer
 project or a light's own key work as well. **Connect** is on the page whether
-or not a light is found, so you can sign in from any network; to switch a
-light you are on its Wi-Fi. The lights stay in their app and in Alexa.
+or not a light is found, so you can sign in from any network. To switch a
+light you are on its Wi-Fi, or its Wipro account stays signed in: then Kagaz
+goes through Wipro when you are away, and the light says so (not yet tried on
+a real light). The lights stay in their app and in Alexa.
 
 A light's sheet also has **Schedules**: turn it, or its whole room, on or off
 and set its shade at a time of day, or at sunrise or sunset with an offset, on
 the weekdays you choose. Sunrise and sunset come from a place you give once
 (latitude and longitude, kept on this device only; no location permission).
-Schedules run while Kagaz is open on the lights' Wi-Fi — there is no always-on
-server, so away-from-home firing waits for the cloud.
+Schedules run while Kagaz is open on the lights' Wi-Fi: there is no always-on
+server.
 
 **Daylight**, at the top of the page on a computer, lets the lights you choose
 follow the sun: soft at sunrise, cool and bright at noon, warm by sunset, then

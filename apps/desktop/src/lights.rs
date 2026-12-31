@@ -4,10 +4,16 @@
 //! closed after half a minute; nothing runs when the page is not in use.
 //! The lights' keys stay on this side: the page only hears whether Kagaz
 //! has one.
+//!
+//! A light that does not answer here is reached through the account it is
+//! in, when that is signed in (kagaz-core `lights::afar`): only for what the
+//! person does or looks at on the page. Schedules, Daylight and shows stay
+//! on the home network.
 
 use super::blocking;
 use super::attempt::Attempt;
 use kagaz_core::accounts::{Account, Accounts};
+use kagaz_core::lights::afar::{Afar, Door};
 use kagaz_core::lights::daylight::{Day, Daylight, Do, Follow, Tone};
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
 use kagaz_core::lights::music::{self, Look, Music, Source};
@@ -56,12 +62,28 @@ pub struct Around {
     found: Vec<Found>,
 }
 
-/// What went wrong with a light: "away", "key" (set up again since) or
+/// What went wrong with a light: "away" (not on this network), "offline"
+/// (its account cannot reach it either), "key" (set up again since) or
 /// "other", and the words for it.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Failed {
     why: &'static str,
     text: String,
+}
+
+impl Failed {
+    fn other(e: impl ToString) -> Failed {
+        Failed { why: "other", text: e.to_string() }
+    }
+}
+
+/// How a light is, and whose server said so when it is not on this network.
+#[derive(Debug, Serialize)]
+pub struct Told {
+    #[serde(flatten)]
+    state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<&'static str>,
 }
 
 fn view(list: Lights) -> Result<View, String> {
@@ -88,6 +110,8 @@ pub fn lights_saved() -> Result<View, String> {
 pub async fn lights_scan(seconds: f32) -> Result<Around, String> {
     blocking(move || {
         let heard = lights::scan(Duration::from_secs_f32(seconds.clamp(1.0, 20.0))).map_err(|e| e.to_string())?;
+        // One that is heard is here, whatever it was before.
+        not_here(|n| n.retain(|id, _| !heard.iter().any(|f| &f.id == id)));
         let view = update(|l| {
             l.note_found(&heard);
             Ok(())
@@ -290,17 +314,64 @@ fn change_accounts(change: impl FnOnce(&mut Accounts)) -> Result<Accounts, Strin
     Accounts::update(&Lights::accounts_path(), change).map_err(|e| e.to_string())
 }
 
-/// Runs with Wipro's request signer, started once however many accounts
-/// there are.
-fn with_signer<T>(run: impl FnOnce(&dyn wipro::Signer) -> Result<T, String>) -> Result<T, String> {
-    #[cfg(not(target_os = "android"))]
-    {
-        run(&kagaz_core::lights::wipro_sidecar::SidecarSigner::spawn()?)
+/// Wipro's request signer while it is in use, and when it last was: it
+/// takes seconds to start, so it stays for a minute.
+#[cfg(not(target_os = "android"))]
+static SIGNER: Mutex<Option<(Arc<kagaz_core::lights::wipro_sidecar::SidecarSigner>, std::time::Instant)>> = Mutex::new(None);
+
+/// Runs with Wipro's request signer, one for all accounts and lights.
+#[cfg(not(target_os = "android"))]
+fn with_signer<T>(run: impl FnOnce(&dyn wipro::Signer) -> T) -> Result<T, String> {
+    use kagaz_core::lights::wipro_sidecar::SidecarSigner;
+    use std::time::Instant;
+    let hold = || SIGNER.lock().unwrap_or_else(|e| e.into_inner());
+    let signer = {
+        let mut kept = hold();
+        let fresh = kept.is_none();
+        if !kept.as_ref().is_some_and(|(s, _)| s.alive()) {
+            *kept = None;
+            *kept = Some((Arc::new(SidecarSigner::spawn()?), Instant::now()));
+        }
+        if fresh {
+            // Ends it when nothing has needed it for a minute.
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let mut kept = hold();
+                if kept.take_if(|(s, used)| Arc::strong_count(s) == 1 && used.elapsed() > Duration::from_secs(60)).is_some() || kept.is_none() {
+                    return;
+                }
+            });
+        }
+        kept.as_ref().map(|(s, _)| s.clone()).ok_or("the Wipro signer did not start up")?
+    };
+    let done = run(&*signer);
+    if let Some((_, used)) = hold().as_mut() {
+        *used = Instant::now();
     }
-    #[cfg(target_os = "android")]
-    {
-        run(kagaz_core::lights::wipro_android::signer()?)
+    Ok(done)
+}
+#[cfg(target_os = "android")]
+fn with_signer<T>(run: impl FnOnce(&dyn wipro::Signer) -> T) -> Result<T, String> {
+    Ok(run(kagaz_core::lights::wipro_android::signer()?))
+}
+
+/// The accounts lights were reached through, each with its sign-in, for as
+/// long as Kagaz is open.
+static AFAR: Mutex<Option<HashMap<String, Arc<Afar>>>> = Mutex::new(None);
+
+fn afar(account: &str) -> Arc<Afar> {
+    AFAR.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(account.into()).or_default().clone()
+}
+
+/// Its sign-in is not to be used any more.
+fn forget_afar(account: &str) {
+    if let Some(all) = AFAR.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        all.remove(account);
     }
+}
+
+fn kept_password(account: &Account) -> Result<String, String> {
+    super::wipro_credentials::read(&account.login)?.ok_or_else(|| "Sign in again to keep this account up to date.".into())
 }
 
 /// Signs in to one account and folds its lights into Kagaz's lists: new ones
@@ -360,7 +431,8 @@ pub async fn lights_wipro_signin(email: String, password: String, country: Strin
         let mut one = Accounts::default();
         one.sign_in(WIPRO, &email, country, &room);
         let account = &one.accounts[0];
-        let mut connected = with_signer(|s| import_account(s, account, &password))?;
+        let mut connected = with_signer(|s| import_account(s, account, &password))??;
+        forget_afar(&account.id());
         // Best effort: a locked password store must not undo a good import.
         // The next sync then says this account needs signing in again.
         let _ = super::wipro_credentials::save(&account.login, &password);
@@ -383,10 +455,11 @@ pub async fn lights_accounts_sync() -> Result<Synced, String> {
             return Err("not-signed-in".into());
         }
         let ((lights_now, others, keys_missing), trouble) = with_signer(|signer| {
-            Ok(sync_each(&here, |a| {
-                let password = super::wipro_credentials::read(&a.login)?.ok_or("Sign in again to keep this account up to date.")?;
-                import_account(signer, a, &password).map(|c| (c.lights_now, c.others, c.keys_missing))
-            }))
+            sync_each(&here, |a| {
+                let c = import_account(signer, a, &kept_password(a)?)?;
+                afar(&a.id()).welcome();
+                Ok((c.lights_now, c.others, c.keys_missing))
+            })
         })?;
         Ok(Synced { connected: Connected { view: update(|_| Ok(()))?, lights_now, others, keys_missing }, trouble })
     })
@@ -401,6 +474,7 @@ pub async fn lights_account_fold(id: String) -> Result<View, String> {
         let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
         let account = all.find(&id).ok_or("That account is not on the list.")?;
         super::wipro_credentials::forget(&account.login)?;
+        forget_afar(&id);
         change_accounts(|a| a.fold(&id))?;
         update(|_| Ok(()))
     })
@@ -435,6 +509,78 @@ fn slot(id: &str) -> Slot {
     s
 }
 
+/// Lights that did not answer on this network, and since when: a while of
+/// not waiting for them again.
+static NOT_HERE: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+
+fn not_here<T>(run: impl FnOnce(&mut HashMap<String, std::time::Instant>) -> T) -> T {
+    run(NOT_HERE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+/// Whether to pass over this network for now. The page looks at a light
+/// again and again: those looks find out that it is back, so a change does
+/// not have to wait for that.
+fn pass_over(since: Duration, command: &Command) -> bool {
+    since < Duration::from_secs(if *command == Command::Read { 60 } else { 90 })
+}
+
+/// The signed-in account a light can be reached through, if there is one;
+/// else what to say of it.
+fn way_afar(id: &str) -> Result<Account, &'static str> {
+    const NOT_HERE: &str = "This light is not on this network, or it is switched off at the wall.";
+    let list = Lights::load(&Lights::default_path()).map_err(|_| NOT_HERE)?;
+    let light = list.find(id).filter(|l| !l.account.is_empty()).ok_or(NOT_HERE)?;
+    let all = Accounts::load(&Lights::accounts_path()).map_err(|_| NOT_HERE)?;
+    match all.find(&light.account) {
+        Some(a) if a.folded => Err("This light is not on this network, or it is switched off at the wall. Sign in to its Wipro account again to control it from anywhere."),
+        Some(a) if a.brand == WIPRO => Ok(a.clone()),
+        _ => Err(NOT_HERE),
+    }
+}
+
+/// Tells a light something on this network, or else through its account.
+fn reach(id: &str, command: &Command) -> Result<Told, Failed> {
+    let way = way_afar(id);
+    // A light in a show is here.
+    let skip = way.is_ok() && !show_now().is_some_and(|m| m.has(id)) && not_here(|n| n.get(id).is_some_and(|t| pass_over(t.elapsed(), command)));
+    let trouble = if skip {
+        Trouble::Away
+    } else {
+        match tell(id, command) {
+            Ok(state) => {
+                not_here(|n| n.remove(id));
+                return Ok(Told { state, through: None });
+            }
+            // At another place its address can be another light's.
+            Err(e @ (Trouble::Away | Trouble::WrongKey)) => e,
+            Err(e) => return Err(Failed::other(e)),
+        }
+    };
+    let account = match (way, &trouble) {
+        (Ok(a), _) => a,
+        (Err(_), Trouble::WrongKey) => return Err(Failed { why: "key", text: trouble.to_string() }),
+        (Err(text), _) => return Err(Failed { why: "away", text: text.into() }),
+    };
+    if !skip {
+        not_here(|n| n.insert(id.into(), std::time::Instant::now()));
+    }
+    let sign_in = |s: &mut Session<'_>| s.login_email(&account.country, &account.login, &kept_password(&account)?);
+    let far = AppIdentity::load().and_then(|identity| {
+        with_signer(|signer| afar(&account.id()).send(&Door { signer, send: &wipro::send, identity, sign_in: &sign_in }, id, command))
+    });
+    match far {
+        Ok(Ok(state)) => Ok(Told { state, through: Some("Wipro") }),
+        Ok(Err(Trouble::Away)) => Err(Failed { why: "offline", text: "This light is not on this network, and Wipro cannot reach it either. Is it switched on at the wall, and is its Wi-Fi working?".into() }),
+        Ok(Err(e)) => Err(not_through(&e.to_string())),
+        Err(e) => Err(not_through(&e)),
+    }
+}
+
+fn not_through(e: &str) -> Failed {
+    Failed { why: "away", text: format!("This light is not on this network, and could not be reached through your Wipro account: {e}") }
+}
+
+/// Tells a light something, on this network only.
 fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
     let other = |e: String| Trouble::Other(e);
     let (light, key) = {
@@ -695,31 +841,20 @@ pub fn end_show(wait: Duration) {
 
 /// Tells a listed light something (or asks, with `read`); how it is then.
 #[tauri::command]
-pub async fn light_send(id: String, command: Command) -> Result<State, Failed> {
-    let done = blocking(move || {
+pub async fn light_send(id: String, command: Command) -> Result<Told, Failed> {
+    blocking(move || {
         let r = tell_by_hand(&id, &command);
-        if let Ok(s) = &r {
+        if let Ok(t) = &r {
             let _list = LIST.lock().map_err(|e| e.to_string())?;
             let _ = Lights::update(&Lights::default_path(), |l| {
-                l.note_state(&id, s);
+                l.note_state(&id, &t.state);
                 Ok(())
             });
         }
         Ok(r)
     })
-    .await;
-    match done {
-        Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(Failed {
-            why: match e {
-                Trouble::Away => "away",
-                Trouble::WrongKey => "key",
-                Trouble::Other(_) => "other",
-            },
-            text: e.to_string(),
-        }),
-        Err(text) => Err(Failed { why: "other", text }),
-    }
+    .await
+    .unwrap_or_else(|e| Err(Failed::other(e)))
 }
 
 #[tauri::command]
@@ -884,7 +1019,7 @@ fn apply(schedule: &Schedule) -> usize {
         }
         // A schedule's own shade counts as someone's change.
         if let (Some(f), true) = (follow.as_deref_mut(), good) {
-            if let Some(s) = by_hand(&id, commands.last().unwrap_or(&Command::Read), f) {
+            if let Some(s) = by_hand(&id, commands.last().unwrap_or(&Command::Read), f, |c| tell(&id, c).ok()) {
                 last = Some(s);
             }
         }
@@ -989,7 +1124,8 @@ fn followed(id: &str) -> Option<Arc<Mutex<Follow>>> {
 
 /// A light was told `command` by someone, not by the timer. Its own change
 /// is kept as long as was chosen; switched on, it takes the tone of now.
-fn by_hand(id: &str, command: &Command, f: &mut Follow) -> Option<State> {
+/// `say` tells it, the way it was told `command`.
+fn by_hand<T>(id: &str, command: &Command, f: &mut Follow, say: impl FnOnce(&Command) -> Option<T>) -> Option<T> {
     let (d, day, now) = daylight_on()?;
     f.lost();
     let paused = |until: Option<i64>| {
@@ -1009,7 +1145,7 @@ fn by_hand(id: &str, command: &Command, f: &mut Follow) -> Option<State> {
         Command::Power(true) => {
             paused(None);
             let tone = day.tone(now, d.most, d.least);
-            let s = tell(id, &Command::Daylight { tone, wake: false }).ok()?;
+            let s = say(&Command::Daylight { tone, wake: false })?;
             f.told(tone);
             Some(s)
         }
@@ -1020,12 +1156,12 @@ fn by_hand(id: &str, command: &Command, f: &mut Follow) -> Option<State> {
     }
 }
 
-fn tell_by_hand(id: &str, command: &Command) -> Result<State, Trouble> {
+fn tell_by_hand(id: &str, command: &Command) -> Result<Told, Failed> {
     let follow = if *command == Command::Read { None } else { followed(id) };
-    let Some(follow) = follow else { return tell(id, command) };
+    let Some(follow) = follow else { return reach(id, command) };
     let mut f = follow.lock().unwrap_or_else(|e| e.into_inner());
-    let s = tell(id, command)?;
-    Ok(by_hand(id, command, &mut f).unwrap_or(s))
+    let t = reach(id, command)?;
+    Ok(by_hand(id, command, &mut f, |c| reach(id, c).ok()).unwrap_or(t))
 }
 
 /// One look at one light that follows. Whether it is another now.
@@ -1184,6 +1320,22 @@ mod tests {
             id: "example-light".into(), name: "Test light".into(), room: String::new(),
             key: key.into(), uuid: String::new(),
         }
+    }
+
+    #[test]
+    fn looking_finds_out_that_a_light_is_back_before_a_change_waits_for_it() {
+        use super::{pass_over, Command};
+        let after = |s| std::time::Duration::from_secs(s);
+        assert!(pass_over(after(30), &Command::Read) && pass_over(after(70), &Command::Power(true)));
+        assert!(!pass_over(after(61), &Command::Read) && !pass_over(after(91), &Command::Power(true)));
+    }
+
+    #[test]
+    fn how_a_light_was_reached_is_beside_how_it_is() {
+        let state = super::State { on: true, mode: super::lights::Mode::White, brightness: Some(80), cool: None, colour: None };
+        let said = |through| serde_json::to_value(super::Told { state: state.clone(), through }).unwrap();
+        assert_eq!(said(Some("Wipro")), serde_json::json!({ "on": true, "mode": "white", "brightness": 80, "through": "Wipro" }));
+        assert_eq!(said(None), serde_json::json!({ "on": true, "mode": "white", "brightness": 80 }));
     }
 
     #[test]

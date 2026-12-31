@@ -3,8 +3,9 @@
 // name, room). A room with several has one switch for all of them.
 //
 // Lights are controlled on the home network. A light needs its key first;
-// `connect` gets the keys of all of them in one go. A light out of reach
-// stays listed, as a printer does.
+// `connect` gets the keys of all of them in one go. One that is not on this
+// network is reached through its account, when that is signed in, and says
+// so. A light out of reach stays listed, as a printer does.
 //
 // While a finger or the mouse is on a slider the light follows it: one
 // order at a time to a light, the newest next, those between dropped.
@@ -20,7 +21,8 @@ const KagazLights = (() => {
   let found = []; // on the network, not listed
   let schedules = []; // every saved schedule
   let place = null; // the home's latitude and longitude, once set
-  const away = new Map(); // id -> what is wrong ("away", "key", "other") and its words
+  const away = new Map(); // id -> what is wrong ("away", "offline", "key", "other") and its words
+  const through = new Map(); // id -> whose server reaches it, when it is not on this network
   let scanning = false;
   let accounts = []; // the accounts lights came from: { id, login, label, room, folded }
   let trouble = new Map(); // account id -> why its last sync failed
@@ -72,8 +74,9 @@ const KagazLights = (() => {
     if (inTheatre(l)) return "Following the screen";
     if (returning(l)) return "Going back to how it was\u2026";
     const w = away.get(l.id);
-    if (w) return w.why === "key" ? "Connect it again" : w.why === "away" ? "Not reachable" : "Needs a look";
-    return l.last_state ? words(l.last_state) : "Checking…";
+    if (w) return w.why === "key" ? "Connect it again" : w.why === "away" ? "Not on this network" : w.why === "offline" ? "Offline" : "Needs a look";
+    if (!l.last_state) return "Checking…";
+    return words(l.last_state) + (through.has(l.id) ? ` \u00b7 via\u00a0${through.get(l.id)}` : "");
   }
   const usable = (l) => connected.has(l.id) && !away.has(l.id) && !!l.last_state;
   const accountName = (a) => a.label || a.login;
@@ -96,6 +99,9 @@ const KagazLights = (() => {
   async function tell(l, command) {
     if (l.last_state) l.last_state = expect(l.last_state, command);
     paint(l);
+    // Over the internet a light cannot keep up with a finger: it is told
+    // where the slider was let go.
+    if (held && through.has(l.id)) return;
     const line = lines.get(l.id) || { busy: false, next: null };
     lines.set(l.id, line);
     line.next = command;
@@ -105,14 +111,16 @@ const KagazLights = (() => {
       while (line.next) {
         const c = line.next;
         line.next = null;
-        const now = await invoke("light_send", { id: l.id, command: c });
+        const { through: whose, ...now } = await invoke("light_send", { id: l.id, command: c });
         away.delete(l.id);
+        if (whose) through.set(l.id, whose); else through.delete(l.id);
         if (c.kind !== "read" && follows(l)) askDaylight(); // its pause begins or ends
         // Under a held slider what the finger shows stays.
         if (!line.next && !held) l.last_state = now;
       }
     } catch (e) {
       line.next = null;
+      through.delete(l.id);
       away.set(l.id, { why: (e && e.why) || "other", text: (e && e.text) || String(e) });
       held = false;
       // How it stood is no longer known to be true: ask when it is back.
@@ -550,8 +558,9 @@ const KagazLights = (() => {
     ["rave", "Rave", "Full colours, fast and strong. Fast coloured light can bring on seizures: only when it is fine for everyone here."],
   ];
   const keepMusic = (m) => { try { localStorage.setItem(MUSIC_KEPT, JSON.stringify(m)); } catch (_) {} };
-  // Lights with colours, that can be reached.
-  const musical = () => lights.filter((l) => connected.has(l.id) && l.last_state && l.last_state.colour && (away.get(l.id) || {}).why !== "key");
+  // Lights with colours, that can be reached on this network: over the
+  // internet they could not keep up.
+  const musical = () => lights.filter((l) => connected.has(l.id) && !through.has(l.id) && l.last_state && l.last_state.colour && !["key", "offline"].includes((away.get(l.id) || {}).why));
 
   // The lights that can take part by room, those in none last.
   function musicRooms() {
@@ -1916,7 +1925,7 @@ const KagazLights = (() => {
       found = v.found;
       lastScan = Date.now();
       // One that was away and is heard again gets another try.
-      for (const id of v.here) if ((away.get(id) || {}).why === "away") away.delete(id);
+      for (const id of v.here) if (["away", "offline"].includes((away.get(id) || {}).why)) away.delete(id);
     } catch (e) {
       $("lights-note").dataset.trouble = String(e);
     } finally {

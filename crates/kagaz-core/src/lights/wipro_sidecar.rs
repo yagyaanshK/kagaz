@@ -2,8 +2,8 @@
 //! sign-in that cannot be done in the open — Tuya's request signature — run
 //! by its own native code under an ARM emulator in a small Java helper
 //! (`WiproSigner`), spoken to over a line of JSON each way. Kagaz starts
-//! the helper once per sign-in, asks it for the `chKey`, each request's
-//! `encKey` and each `sign`, and stops it when the sign-in is done.
+//! the helper when it signs in, asks it for the `chKey`, each request's
+//! `encKey` and each `sign`, and stops it when nothing needs it any more.
 //!
 //! The helper and the native blob it runs are not in the public source;
 //! they are bundled into the built app, so a download works as it is. In
@@ -72,6 +72,11 @@ impl SidecarSigner {
             return Err("the Wipro signer did not start up".into());
         }
         Ok(SidecarSigner { pipe: Mutex::new(pipe) })
+    }
+
+    /// Whether the helper still runs.
+    pub fn alive(&self) -> bool {
+        self.pipe.lock().is_ok_and(|mut p| matches!(p.child.try_wait(), Ok(None)))
     }
 
     fn ask(&self, mut request: Value) -> Result<Value, String> {

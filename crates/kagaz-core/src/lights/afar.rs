@@ -1,0 +1,352 @@
+//! A light that is not on this network, reached through the account it is
+//! in: the maker's server says how it is and passes changes on, as the
+//! light's own app does it away from home. Only for an account that is
+//! signed in, and only when the light does not answer here: at home nothing
+//! goes this way.
+//!
+//! One look at the account tells how all its lights are, so a page full of
+//! them asks once. The sign-in is kept in memory and used again; when the
+//! server refuses it, Kagaz waits longer each time before it tries anew, as
+//! an account that is asked too often may be locked.
+
+use super::wipro::{AppIdentity, Login, Seen, Send, Session, Signer, UNREACHABLE};
+use super::wire::Trouble;
+use super::{orders, state, Command, State};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How long one look is good for: to show how a light is, and to work out a
+/// change from.
+const SHOWN: Duration = Duration::from_secs(15);
+const WORKED_FROM: Duration = Duration::from_secs(60);
+/// After a change the server is asked sooner whether the light took it.
+const TAKEN: Duration = Duration::from_secs(4);
+/// After no internet, after a first refusal, and at the most.
+const OFFLINE_WAIT: Duration = Duration::from_secs(10);
+const FIRST_WAIT: Duration = Duration::from_secs(60);
+const MOST_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// The way to the server, and into the account.
+pub struct Door<'a> {
+    pub signer: &'a dyn Signer,
+    pub send: Send<'a>,
+    pub identity: AppIdentity,
+    /// Signs a new session in, with the password the system keeps.
+    pub sign_in: &'a dyn Fn(&mut Session<'_>) -> Result<(), String>,
+}
+
+/// One account's lights, from afar.
+#[derive(Default)]
+pub struct Afar {
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    login: Option<Login>,
+    seen: Vec<Seen>,
+    looked: Option<Instant>,
+    /// When to look again before showing how a light is.
+    look_at: Option<Instant>,
+    refused: Option<Refused>,
+}
+
+struct Refused {
+    until: Instant,
+    wait: Duration,
+    text: String,
+}
+
+impl Afar {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The account was just heard to be fine: no waiting any more.
+    pub fn welcome(&self) {
+        self.held().refused = None;
+    }
+
+    /// Carries out `command` on the light; how it then is, as far as the
+    /// server knows. [`Trouble::Away`]: the server cannot reach it either.
+    pub fn send(&self, door: &Door<'_>, id: &str, command: &Command) -> Result<State, Trouble> {
+        let other = Trouble::Other;
+        let odd = || Trouble::Other("this is not a light Kagaz knows how to control".into());
+        let (now, login) = {
+            let mut h = self.held();
+            if !h.will_do(id, command) {
+                h.look(door).map_err(other)?;
+            }
+            let seen = h.seen.iter().find(|s| s.id == id).ok_or_else(|| other("this light is no longer in the account".into()))?;
+            if !seen.online {
+                return Err(Trouble::Away);
+            }
+            (seen.points.clone(), h.login.clone())
+        };
+        let order = if *command == Command::Read { Default::default() } else { orders(&now, command)? };
+        if order.is_empty() {
+            return state(&now).ok_or_else(odd);
+        }
+        // Not under the lock: many lights are told at the same time.
+        let login = login.ok_or_else(|| other("not signed in".into()))?;
+        if let Err(why) = door.resume(&login).and_then(|s| s.publish(id, &order)) {
+            let login = self.held().renew(door, &login, why).map_err(other)?;
+            door.resume(&login).and_then(|s| s.publish(id, &order)).map_err(other)?;
+        }
+        let mut h = self.held();
+        h.look_at = Some(Instant::now() + TAKEN);
+        let mut now = now;
+        if let Some(seen) = h.seen.iter_mut().find(|s| s.id == id) {
+            seen.points.extend(order.clone());
+        }
+        now.extend(order);
+        state(&now).ok_or_else(odd)
+    }
+}
+
+impl Door<'_> {
+    fn resume(&self, login: &Login) -> Result<Session<'_>, String> {
+        Session::resume(self.signer, self.send, self.identity.clone(), login)
+    }
+}
+
+impl Held {
+    /// Whether what was last seen will do for this.
+    fn will_do(&self, id: &str, command: &Command) -> bool {
+        if self.look_at.is_some_and(|t| Instant::now() < t) {
+            return true;
+        }
+        *command != Command::Read && self.looked.is_some_and(|t| t.elapsed() < WORKED_FROM) && self.seen.iter().any(|s| s.id == id && s.online)
+    }
+
+    fn look(&mut self, door: &Door<'_>) -> Result<(), String> {
+        if let Some(r) = self.refused.as_ref().filter(|r| Instant::now() < r.until) {
+            return Err(r.text.clone());
+        }
+        let (login, new) = match self.login.clone() {
+            Some(l) => (l, false),
+            None => (self.sign_in(door)?, true),
+        };
+        let seen = match door.resume(&login).and_then(|s| s.seen()) {
+            Err(why) if !new => {
+                let login = self.renew(door, &login, why)?;
+                door.resume(&login).and_then(|s| s.seen())
+            }
+            done => done,
+        };
+        self.seen = seen.map_err(|e| self.refuse(e))?;
+        self.refused = None;
+        self.looked = Some(Instant::now());
+        self.look_at = Some(Instant::now() + SHOWN);
+        Ok(())
+    }
+
+    /// The server did not take `old`, most likely as it ran out: a new
+    /// sign-in, unless another light's command has already made one.
+    fn renew(&mut self, door: &Door<'_>, old: &Login, why: String) -> Result<Login, String> {
+        if why == UNREACHABLE {
+            return Err(self.refuse(why));
+        }
+        match &self.login {
+            Some(l) if l != old => Ok(l.clone()),
+            _ => self.sign_in(door),
+        }
+    }
+
+    fn sign_in(&mut self, door: &Door<'_>) -> Result<Login, String> {
+        if let Some(r) = self.refused.as_ref().filter(|r| Instant::now() < r.until) {
+            return Err(r.text.clone());
+        }
+        // The old one stays until there is a new one. To the server Kagaz is
+        // the same device, not one more each time.
+        let session = match &self.login {
+            Some(l) => door.resume(l),
+            None => Session::start(door.signer, door.send, door.identity.clone()),
+        };
+        let login = session.and_then(|mut s| {
+            (door.sign_in)(&mut s)?;
+            s.login().ok_or_else(|| "not signed in".to_string())
+        });
+        let login = login.map_err(|e| self.refuse(e))?;
+        self.login = Some(login.clone());
+        Ok(login)
+    }
+
+    /// Notes why it did not go, and for how long not to try again.
+    fn refuse(&mut self, text: String) -> String {
+        let wait = match &self.refused {
+            _ if text == UNREACHABLE => OFFLINE_WAIT,
+            Some(r) if r.text != UNREACHABLE => (r.wait * 2).min(MOST_WAIT),
+            _ => FIRST_WAIT,
+        };
+        self.refused = Some(Refused { until: Instant::now() + wait, wait, text: text.clone() });
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wipro::{open_body, Call};
+    use super::super::Mode;
+    use super::*;
+    use serde_json::{json, Value};
+    use std::cell::{Cell, RefCell};
+
+    const KEY: [u8; 16] = *b"0123456789abcdef";
+    struct Pretend;
+    impl Signer for Pretend {
+        fn ch_key(&self) -> Result<String, String> {
+            Ok("aaaa1111".into())
+        }
+        fn enc_key(&self, _: &str, _: Option<&str>) -> Result<[u8; 16], String> {
+            Ok(KEY)
+        }
+        fn sign(&self, _: &str) -> Result<String, String> {
+            Ok("s".into())
+        }
+    }
+
+    /// An account with a light that is reached and one that is not. It
+    /// keeps what was published, and knows only the latest sign-in.
+    struct Server {
+        dps: RefCell<Value>,
+        calls: RefCell<Vec<String>>,
+        sid: Cell<u32>,
+        online: Cell<bool>,
+        takes_password: Cell<bool>,
+    }
+    impl Server {
+        fn new() -> Server {
+            Server {
+                dps: RefCell::new(json!({ "20": true, "21": "white", "22": 1000, "23": 0, "24": "000003e803e8" })),
+                calls: RefCell::default(),
+                sid: Cell::new(0),
+                online: Cell::new(true),
+                takes_password: Cell::new(true),
+            }
+        }
+        fn answer(&self, c: &Call) -> Result<Value, String> {
+            let param = |k: &str| c.params.iter().find(|(n, _)| n == k).map_or("", |(_, v)| v.as_str());
+            let api = param("a").rsplit("m.").next().unwrap().to_string();
+            self.calls.borrow_mut().push(api.clone());
+            if !self.online.get() {
+                return Err(UNREACHABLE.into());
+            }
+            let body: Value = open_body(&KEY, param("postData")).map_or(Value::Null, |b| serde_json::from_slice(&b).unwrap());
+            let ok = |v: Value| Ok(json!({ "success": true, "result": { "success": true, "result": v } }));
+            let no = |why: &str| Ok(json!({ "success": false, "errorMsg": why }));
+            if api == "user.username.token.get" {
+                return ok(json!({ "token": "tok", "exponent": "65537", "publicKey": format!("1{}7", "0".repeat(308)) }));
+            }
+            if api == "user.email.password.login" {
+                if !self.takes_password.get() {
+                    return no("password is wrong");
+                }
+                self.sid.set(self.sid.get() + 1);
+                return ok(json!({ "sid": format!("sid-{}", self.sid.get()) }));
+            }
+            if param("sid") != format!("sid-{}", self.sid.get()) {
+                return no("session is over");
+            }
+            match api.as_str() {
+                "life.home.space.list" => ok(json!([{ "gid": 7 }])),
+                "life.my.group.device.list" => ok(json!([
+                    { "devId": "lamp", "cloudOnline": true, "dataPointInfo": { "dps": *self.dps.borrow() } },
+                    { "devId": "unplugged", "cloudOnline": false, "dataPointInfo": { "dps": { "20": true, "22": 500 } } },
+                ])),
+                "device.dp.publish" => {
+                    assert_eq!((param("v"), &body["gwId"], &body["devId"]), ("1.0", &json!("lamp"), &json!("lamp")));
+                    let order: Value = serde_json::from_str(body["dps"].as_str().expect("as text")).unwrap();
+                    self.dps.borrow_mut().as_object_mut().unwrap().extend(order.as_object().unwrap().clone());
+                    ok(json!(true))
+                }
+                other => panic!("unexpected call {other}"),
+            }
+        }
+        fn count(&self, api: &str) -> usize {
+            self.calls.borrow().iter().filter(|c| *c == api).count()
+        }
+    }
+
+    const LIST: &str = "life.my.group.device.list";
+    const SIGN_IN: &str = "user.email.password.login";
+    const PUBLISH: &str = "device.dp.publish";
+
+    fn tell(server: &Server, afar: &Afar, id: &str, command: Command) -> Result<State, Trouble> {
+        let identity = AppIdentity { client_id: "testclient".into(), ttid: "sdk_test@testclient".into(), app_version: "3.42.5".into(), endpoint: "https://example.test/api.json".into() };
+        let send = |c: &Call| server.answer(c);
+        afar.send(&Door { signer: &Pretend, send: &send, identity, sign_in: &|s| s.login_email("91", "home@example.test", "synthetic") }, id, &command)
+    }
+
+    #[test]
+    fn a_page_of_lights_looks_once_and_a_change_is_passed_on() {
+        let (server, afar) = (Server::new(), Afar::default());
+        let s = tell(&server, &afar, "lamp", Command::Read).unwrap();
+        assert_eq!((s.on, s.mode, s.brightness), (true, Mode::White, Some(100)));
+        assert_eq!(tell(&server, &afar, "unplugged", Command::Read), Err(Trouble::Away));
+        assert!(matches!(tell(&server, &afar, "stranger", Command::Read), Err(Trouble::Other(_))));
+        assert_eq!((server.count(LIST), server.count(SIGN_IN)), (1, 1));
+
+        assert!(!tell(&server, &afar, "lamp", Command::Power(false)).unwrap().on);
+        assert_eq!(server.dps.borrow()["20"], false);
+        // What it was told shows at once, and the next change is worked out
+        // from it: it also switches the light on again.
+        assert!(!tell(&server, &afar, "lamp", Command::Read).unwrap().on);
+        let s = tell(&server, &afar, "lamp", Command::Brightness(50)).unwrap();
+        assert_eq!((s.on, s.brightness), (true, Some(50)));
+        assert_eq!((server.dps.borrow()["20"].clone(), server.count(PUBLISH), server.count(LIST)), (json!(true), 2, 1));
+        // Soon after a change the server is asked how the light took it.
+        assert!(afar.held().look_at.unwrap() <= Instant::now() + TAKEN);
+        // A light that cannot be reached is not told anything.
+        assert_eq!(tell(&server, &afar, "unplugged", Command::Power(true)), Err(Trouble::Away));
+        assert_eq!(server.count(PUBLISH), 2);
+    }
+
+    #[test]
+    fn a_sign_in_that_ran_out_is_made_anew_once() {
+        let (server, afar) = (Server::new(), Afar::default());
+        tell(&server, &afar, "lamp", Command::Read).unwrap();
+        server.sid.set(8);
+        assert!(!tell(&server, &afar, "lamp", Command::Power(false)).unwrap().on);
+        assert_eq!((server.count(SIGN_IN), server.dps.borrow()["20"].clone()), (2, json!(false)));
+        server.sid.set(20);
+        afar.held().look_at = None;
+        tell(&server, &afar, "lamp", Command::Read).unwrap();
+        assert_eq!(server.count(SIGN_IN), 3);
+    }
+
+    #[test]
+    fn a_refused_password_is_not_sent_again_and_again() {
+        let (server, afar) = (Server::new(), Afar::default());
+        server.takes_password.set(false);
+        for _ in 0..5 {
+            let e = tell(&server, &afar, "lamp", Command::Read).unwrap_err();
+            assert!(e.to_string().contains("password is wrong"), "{e}");
+        }
+        assert_eq!(server.count(SIGN_IN), 1);
+        // Later it is tried again, and then the wait is longer.
+        let first = afar.held().refused.as_ref().unwrap().wait;
+        afar.held().refused.as_mut().unwrap().until = Instant::now();
+        tell(&server, &afar, "lamp", Command::Read).unwrap_err();
+        assert_eq!((server.count(SIGN_IN), afar.held().refused.as_ref().unwrap().wait), (2, first * 2));
+        // The person signs in again: no more waiting.
+        server.takes_password.set(true);
+        afar.welcome();
+        tell(&server, &afar, "lamp", Command::Read).unwrap();
+    }
+
+    #[test]
+    fn being_offline_keeps_the_sign_in_and_waits_only_a_moment() {
+        let (server, afar) = (Server::new(), Afar::default());
+        tell(&server, &afar, "lamp", Command::Read).unwrap();
+        server.online.set(false);
+        afar.held().look_at = None;
+        assert_eq!(tell(&server, &afar, "lamp", Command::Read), Err(Trouble::Other(UNREACHABLE.into())));
+        assert_eq!(tell(&server, &afar, "lamp", Command::Power(false)), Err(Trouble::Other(UNREACHABLE.into())));
+        assert_eq!(afar.held().refused.as_ref().unwrap().wait, OFFLINE_WAIT);
+        server.online.set(true);
+        afar.held().refused.as_mut().unwrap().until = Instant::now();
+        tell(&server, &afar, "lamp", Command::Read).unwrap();
+        assert_eq!(server.count(SIGN_IN), 1);
+    }
+}

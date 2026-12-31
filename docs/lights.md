@@ -58,6 +58,33 @@ lights: they are controlled on the home network with the keys Kagaz has.
   them back.
 - **A light in two accounts** is listed once, under the one synced last.
 
+## Away from home: through the account
+
+At home nothing changes: Kagaz talks to a light directly. When a light does
+not answer on this network and its Wipro account is signed in, Kagaz asks
+Wipro's server how it is and has it pass changes on, as the Wipro app does.
+The light then says "via Wipro".
+
+- **What Wipro sees** is those looks and changes, as with its own app. While
+  the Lights page is open and lights are not on this network, that is a look
+  at the account about every 15 seconds. With the page closed, nothing.
+- **At home** a light that is switched off at the wall does not answer
+  either, so its account is asked too. If Wipro cannot reach it, it says
+  "Offline". For a minute or two after it lost power Wipro may still take it
+  for reachable.
+- **Which account.** Each light goes through the one it came from. Lights of
+  an account that is signed out, or added by a code or a key, work on their
+  own network only and otherwise say "Not on this network".
+- **Sliders** send where they are let go, not every step on the way.
+- **On the home network only:** Music, Theatre, schedules and Daylight.
+- **The sign-in** stays in memory while Kagaz is open. If Wipro refuses it,
+  Kagaz waits a minute before trying again, then longer each time.
+- **Not tried on a real light yet** (tests use a pretend server). The calls:
+  state from the account's device list (`cloudOnline`, `dataPointInfo.dps`),
+  changes with `thing.m.device.dp.publish`.
+
+The code is `lights/afar.rs`, over `lights/wipro.rs`.
+
 **The sign-in uses Home Assistant's client id**, as Kagaz has none of its
 own yet. Tuya could stop that at any time: new sign-ins would fail, lights
 already connected would go on, as they need only their keys. A client id of
@@ -193,7 +220,7 @@ in the desktop app that ticks each minute and applies a schedule the moment it
 comes due, once (a per-id record stops a double-fire inside the catch-up
 window). It runs **only while Kagaz is open and on the lights' Wi-Fi** — there
 is no always-on server. A light out of reach when a schedule fires is passed
-over. Away-from-home firing needs the cloud and is not done yet.
+over: schedules do not go through an account.
 
 ## Daylight
 

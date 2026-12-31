@@ -3,12 +3,15 @@
 //! first family is Tuya's, which Wipro, Smart Life and many other brands'
 //! Wi-Fi lights are: they are controlled on the home network itself,
 //! nothing goes through a server. Each needs its own key, which the app it
-//! was set up with holds (`store` keeps it).
+//! was set up with holds (`store` keeps it). The one exception is a light
+//! that is not on this network, whose account is signed in: `afar`.
 
 pub mod connect;
 /// Signing in to a Wipro / Smart Life account for its lights' keys (the
 /// app's own classic sign-in, beside `connect`'s two borrowed ways).
 pub mod wipro;
+/// Lights that are not on this network, reached through their account.
+pub mod afar;
 /// The desktop signer for `wipro`: Tuya's native signature, run under an
 /// emulator in a helper process. Not on Android, which loads the real
 /// library through JNI instead.

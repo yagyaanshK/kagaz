@@ -3,8 +3,9 @@
 //! Where those borrow Home Assistant's or the person's own Tuya project,
 //! this one is the app's own classic sign-in: email and password to
 //! `a1-in.iotbing.com`, the same call the Wipro app makes. Kagaz takes the
-//! lights and their keys, and keeps nothing of the account; from then on
-//! the lights are controlled on the home network, like any other.
+//! lights and their keys; from then on the lights are controlled on the
+//! home network, like any other. Away from it, an account that stays signed
+//! in can also say how its lights are and pass a change on (`afar`).
 //!
 //! One part of the classic call cannot be worked out in the open: Tuya's
 //! request signature is made by a whitebox in the app's native library,
@@ -16,6 +17,7 @@
 //! one loads the real library through JNI.
 
 use super::connect::{Haul, Known};
+use super::wire::Points;
 use aes_gcm::aead::{Aead, Nonce};
 use aes_gcm::{Aes128Gcm, KeyInit as _};
 use base64::Engine as _;
@@ -92,6 +94,10 @@ pub struct Call {
 /// pretend server here in place of [`send`].
 pub type Send<'a> = &'a dyn Fn(&Call) -> Result<Value, String>;
 
+/// What [`send`] says when there is no way to the server at all, told apart
+/// from the server refusing something.
+pub const UNREACHABLE: &str = "Wipro's server cannot be reached. Is this device on the internet?";
+
 /// Over the internet. The parameters go as a form body; should a gateway
 /// want them in the query instead, this is the one place to change.
 pub fn send(call: &Call) -> Result<Value, String> {
@@ -100,7 +106,7 @@ pub fn send(call: &Call) -> Result<Value, String> {
     let sent = agent.post(&call.url).send_form(&form);
     let answer = match sent {
         Ok(a) | Err(ureq::Error::Status(_, a)) => a,
-        Err(_) => return Err("Wipro's server cannot be reached. Is this device on the internet?".into()),
+        Err(_) => return Err(UNREACHABLE.into()),
     };
     let text = answer.into_string().map_err(|_| "Wipro's server broke off its answer".to_string())?;
     serde_json::from_str(&text).map_err(|_| "Wipro's server answered something Kagaz does not know".into())
@@ -157,7 +163,7 @@ fn seal_body(key: &[u8; 16], plain: &[u8]) -> String {
 
 /// Opens what `seal_body` sealed, then un-gzips it if it is gzipped (big
 /// answers come compressed). The same key opens a request's own answer.
-fn open_body(key: &[u8; 16], sealed: &str) -> Option<Vec<u8>> {
+pub(super) fn open_body(key: &[u8; 16], sealed: &str) -> Option<Vec<u8>> {
     let b = BASE64.decode(sealed).ok()?;
     let nonce: [u8; 12] = b.get(..12)?.try_into().ok()?;
     let cipher = Aes128Gcm::new_from_slice(key).ok()?;
@@ -263,8 +269,26 @@ fn shape(v: &Value) -> String {
 
 // ---------- the flow ----------
 
-/// A sign-in under way. Hold it only as long as the sign-in takes: it
-/// keeps the account's session and the signer, nothing worth storing.
+/// What a sign-in gave, to go on with later without the password. It stays
+/// in memory: it opens the account as the password does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Login {
+    device_id: String,
+    sid: String,
+    ecode: Option<String>,
+}
+
+/// A device of the account as Wipro's server last heard from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub id: String,
+    /// Whether the server has a connection to it now.
+    pub online: bool,
+    /// What it reports, numbered as on the home network.
+    pub points: Points,
+}
+
+/// A sign-in under way, or gone on with ([`Session::resume`]).
 pub struct Session<'a> {
     signer: &'a dyn Signer,
     send: Send<'a>,
@@ -282,6 +306,20 @@ impl<'a> Session<'a> {
     pub fn start(signer: &'a dyn Signer, send: Send<'a>, identity: AppIdentity) -> Result<Session<'a>, String> {
         let ch_key = signer.ch_key()?;
         Ok(Session { signer, send, identity, device_id: new_device_id(), ch_key, sid: None, ecode: None })
+    }
+
+    /// Goes on with an earlier sign-in.
+    pub fn resume(signer: &'a dyn Signer, send: Send<'a>, identity: AppIdentity, login: &Login) -> Result<Session<'a>, String> {
+        let mut s = Session::start(signer, send, identity)?;
+        s.device_id = login.device_id.clone();
+        s.sid = Some(login.sid.clone());
+        s.ecode = login.ecode.clone();
+        Ok(s)
+    }
+
+    /// What to go on with later; None before it is signed in.
+    pub fn login(&self) -> Option<Login> {
+        Some(Login { device_id: self.device_id.clone(), sid: self.sid.clone()?, ecode: self.ecode.clone() })
     }
 
     /// One classic call: build the parameters, seal the body, sign, send,
@@ -357,6 +395,8 @@ impl<'a> Session<'a> {
         if email.is_empty() || password.is_empty() {
             return Err("an email and a password are needed".into());
         }
+        // An earlier sign-in has no part in a new one.
+        (self.sid, self.ecode) = (None, None);
         // First the server hands back a login token and its public key.
         let got = self.call("smartlife.m.user.username.token.get", "2.0", Some(json!({ "countryCode": country, "username": email, "isUid": false })))?;
         let token = text(&got["token"]);
@@ -382,33 +422,63 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    /// Every light in every home of the signed-in account, with its key.
-    pub fn lights(&self) -> Result<Haul, String> {
+    /// Every device in every home of the signed-in account, as the server
+    /// lists it.
+    fn devices(&self) -> Result<Vec<Value>, String> {
         if self.sid.is_none() {
             return Err("not signed in".into());
         }
         let homes = self.call("m.life.home.space.list", "1.0", None)?;
-        let mut out = Haul::default();
         let homes = homes.as_array().cloned().unwrap_or_else(|| vec![homes]);
+        let mut out = Vec::new();
         for home in &homes {
             // Homes name their id in one of a few ways across versions.
             let gid = ["gid", "homeId", "ownerId", "id"].iter().map(|k| text(&home[*k])).find(|s| !s.is_empty());
             let Some(gid) = gid else { continue };
             let devices = self.call("m.life.my.group.device.list", "2.2", Some(json!({ "gid": gid.parse::<i64>().unwrap_or(0) })))?;
-            for d in devices.as_array().into_iter().flatten() {
-                let id = text(&d["devId"]);
-                let key = text(&d["localKey"]);
-                let is_sub = d["isShare"] == true;
-                if id.is_empty() || key.is_empty() || is_sub {
-                    out.others += 1;
-                    continue;
-                }
-                if !out.lights.iter().any(|l| l.id == id) {
-                    out.lights.push(Known { id, name: text(&d["name"]), room: String::new(), key, uuid: text(&d["uuid"]) });
-                }
+            if let Value::Array(list) = devices {
+                out.extend(list);
             }
         }
         Ok(out)
+    }
+
+    /// Every light in every home of the signed-in account, with its key.
+    pub fn lights(&self) -> Result<Haul, String> {
+        let mut out = Haul::default();
+        for d in &self.devices()? {
+            let id = text(&d["devId"]);
+            let key = text(&d["localKey"]);
+            let is_sub = d["isShare"] == true;
+            if id.is_empty() || key.is_empty() || is_sub {
+                out.others += 1;
+                continue;
+            }
+            if !out.lights.iter().any(|l| l.id == id) {
+                out.lights.push(Known { id, name: text(&d["name"]), room: String::new(), key, uuid: text(&d["uuid"]) });
+            }
+        }
+        Ok(out)
+    }
+
+    /// How every device of the account is, as the server last heard.
+    pub fn seen(&self) -> Result<Vec<Seen>, String> {
+        let of = |d: &Value| Seen {
+            id: text(&d["devId"]),
+            online: d["cloudOnline"] == true,
+            points: d["dataPointInfo"]["dps"].as_object().cloned().unwrap_or_default(),
+        };
+        Ok(self.devices()?.iter().map(of).filter(|s| !s.id.is_empty()).collect())
+    }
+
+    /// Has the server pass a change on to a device. That it did is all it
+    /// says: the device's own word comes with the next [`Session::seen`].
+    pub fn publish(&self, id: &str, points: &Points) -> Result<(), String> {
+        let dps = Value::Object(points.clone()).to_string();
+        match self.call("thing.m.device.dp.publish", "1.0", Some(json!({ "gwId": id, "devId": id, "dps": dps })))? {
+            Value::Bool(false) => Err("Wipro did not pass the change on".into()),
+            _ => Ok(()),
+        }
     }
 }
 

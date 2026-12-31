@@ -11,7 +11,7 @@ function music(kept, rooms = [], more) {
   lights[1].last_state = { brightness: 50 }; // no colours
   if (more) more(lights);
   const context = {
-    rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]),
+    rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]), through: new Map(),
     localStorage: { getItem: () => kept, setItem() {} },
   };
   return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; } });', context);
