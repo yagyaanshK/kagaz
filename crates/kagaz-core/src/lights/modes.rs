@@ -7,9 +7,10 @@
 //! 25 ([`scene`]). One that does not take it is moved by Kagaz
 //! ([`Mode::at`]), for as long as that runs.
 //!
-//! Nothing flashes, as coloured light that does can bring on seizures: a
-//! colour always fades into the next, [`QUICKEST`] apart at least, and the
-//! brightness stays as it is.
+//! How often the colour changes and how long it fades are the person's to
+//! choose, over all the light can do. Fast coloured light can bring on
+//! seizures: the page says so where they choose it, and what a mode begins with
+//! is slow. The brightness stays as it is.
 
 use super::store::{read, write, StoreError};
 use super::{Colour, Mode as Kind, State};
@@ -21,8 +22,8 @@ use std::path::{Path, PathBuf};
 /// told apart in a room.
 pub const COLOURS: usize = 6;
 /// Seconds from one colour to the next, at the slowest and the quickest.
-const SLOWEST: f64 = 10.0;
-const QUICKEST: f64 = 2.5;
+const SLOWEST: f64 = 30.0;
+const QUICKEST: f64 = 1.5;
 
 /// What a light shows in a mode, or is put back to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +70,11 @@ pub enum Look {
     /// From each colour to the next, and round again.
     Moving {
         colours: Vec<Colour>,
-        /// 1 to 100.
+        /// How often the colour changes, 1 to 100.
         speed: u8,
+        /// How each fades into the next, from softly (1) to sharply (100).
+        #[serde(default = "soft")]
+        fade: u8,
         /// All lights the same colour; if not, each begins at another.
         together: bool,
     },
@@ -87,6 +91,11 @@ pub struct Mode {
     pub look: Look,
 }
 
+/// The fade that looked smoothest on real bulbs (the owner, 2027-01-02).
+fn soft() -> u8 {
+    55
+}
+
 fn mix(a: Colour, b: Colour, x: f64) -> Colour {
     // The short way round the circle.
     let way = (b.hue as f64 - a.hue as f64 + 540.0).rem_euclid(360.0) - 180.0;
@@ -100,15 +109,16 @@ fn mix(a: Colour, b: Colour, x: f64) -> Colour {
 /// soon the next comes and how long it fades (0 to 100, more is quicker),
 /// how it changes (2: fading), hue, strength and brightness, and the white's
 /// brightness and tint.
-fn scene(colours: &[Colour], speed: u8, brightness: u8) -> String {
-    let pace = pace(speed);
-    let each = colours.iter().map(|c| format!("{pace:02x}{pace:02x}02{:04x}{:04x}{:04x}00000000", c.hue % 360, c.strength.min(100) as u16 * 10, brightness.clamp(1, 100) as u16 * 10));
+fn scene(colours: &[Colour], speed: u8, fade: u8, brightness: u8) -> String {
+    let (pace, fade) = (pace(speed), pace(fade));
+    let each = colours.iter().map(|c| format!("{pace:02x}{fade:02x}02{:04x}{:04x}{:04x}00000000", c.hue % 360, c.strength.min(100) as u16 * 10, brightness.clamp(1, 100) as u16 * 10));
     format!("08{}", each.collect::<String>())
 }
-/// The light's own number for a speed of 1 to 100. It goes to 100, which is
-/// too quick for a home.
+/// The light's own number for a speed of 1 to 100: all of its range, with most
+/// of the way for the slow ones. 15 was seen to fade smoothly and 45 to look
+/// abrupt.
 fn pace(speed: u8) -> u8 {
-    5 + ((speed.clamp(1, 100) as u32 - 1) * 75 / 99) as u8
+    1 + (99.0 * (f64::from(speed.clamp(1, 100) - 1) / 99.0).powf(3.2)).round() as u8
 }
 
 impl Mode {
@@ -125,13 +135,14 @@ impl Mode {
         match &mut self.look {
             Look::White { cool } => *cool = (*cool).min(100),
             Look::Colour { colour } => whole(colour),
-            Look::Moving { colours, speed, .. } => {
+            Look::Moving { colours, speed, fade, .. } => {
                 if colours.len() < 2 {
                     return Err("choose at least two colours to move through".into());
                 }
                 colours.truncate(COLOURS);
                 colours.iter_mut().for_each(whole);
                 *speed = (*speed).clamp(1, 100);
+                *fade = (*fade).clamp(1, 100);
             }
         }
         Ok(self)
@@ -153,7 +164,7 @@ impl Mode {
         let what = match &self.look {
             Look::White { cool } => What::White { cool: Some(*cool) },
             Look::Colour { colour } => What::Colour { colour: *colour },
-            Look::Moving { speed, .. } => What::Scene { scene: scene(&self.turned(n), *speed, self.brightness) },
+            Look::Moving { speed, fade, .. } => What::Scene { scene: scene(&self.turned(n), *speed, *fade, self.brightness) },
         };
         Shade { on: Some(true), brightness: Some(self.brightness), what }
     }
@@ -161,12 +172,16 @@ impl Mode {
     /// The colour of its `n`th light `seconds` after the start, for one that
     /// does not move by itself. None: this look does not move.
     pub fn at(&self, n: usize, seconds: f64) -> Option<Shade> {
-        let Look::Moving { speed, .. } = &self.look else { return None };
+        let Look::Moving { speed, fade, .. } = &self.look else { return None };
         let all = self.turned(n);
-        let each = SLOWEST - (speed.clamp(&1, &100) - 1) as f64 / 99.0 * (SLOWEST - QUICKEST);
+        let of = |v: &u8| f64::from(v.clamp(&1, &100) - 1) / 99.0;
+        let each = SLOWEST * (QUICKEST / SLOWEST).powf(of(speed));
         let along = (seconds / each).rem_euclid(all.len().max(1) as f64);
         let (a, b) = (*all.get(along as usize)?, *all.get((along as usize + 1) % all.len())?);
-        Some(Shade { on: None, brightness: Some(self.brightness), what: What::Colour { colour: mix(a, b, along.fract()) } })
+        // The sharper, the longer a colour stays before it goes on to the next.
+        let stays = of(fade) * 0.8;
+        let x = ((along.fract() - stays) / (1.0 - stays)).max(0.0);
+        Some(Shade { on: None, brightness: Some(self.brightness), what: What::Colour { colour: mix(a, b, x) } })
     }
 
     /// Whether a light that says `s` is as this mode left it. If not, someone
@@ -221,7 +236,7 @@ impl Default for Modes {
             modes: vec![
                 mode("night", "Night", 10, Look::Colour { colour: c(28, 100) }),
                 mode("day", "Day", 100, Look::White { cool: 80 }),
-                mode("party", "Party", 80, Look::Moving { colours: vec![c(315, 90), c(265, 90), c(215, 100), c(170, 90), c(40, 100)], speed: 55, together: false }),
+                mode("party", "Party", 80, Look::Moving { colours: vec![c(315, 90), c(265, 90), c(215, 100), c(170, 90), c(40, 100)], speed: 55, fade: 55, together: false }),
             ],
             held: BTreeMap::new(),
         }
@@ -291,20 +306,22 @@ mod tests {
         let What::Scene { scene: s } = party().shade(0).what else { panic!() };
         // Its number, then 13 bytes for each colour.
         assert_eq!(s.len(), 2 + 5 * 26);
-        assert_eq!(&s[..28], "082d2d02013b0384032000000000");
+        assert_eq!(&s[..28], "080f0f02013b0384032000000000");
         let What::Scene { scene: next } = party().shade(1).what else { panic!() };
         assert_eq!((&next[2..28], next.len()), (&s[28..54], s.len()));
-        // Never at the light's own full speed, and always fading.
-        let fast = Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 1 }; 2], speed: 100, together: true }, ..party() };
+        // Each of the two by itself, over all the light can do; always fading.
+        let fast = Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 1 }; 2], speed: 100, fade: 55, together: true }, ..party() };
         let What::Scene { scene: s } = fast.shade(3).what else { panic!() };
-        assert_eq!(&s[2..8], "505002");
+        assert_eq!(&s[2..8], "640f02");
+        assert!((1..100).all(|v| pace(v) <= pace(v + 1)) && (pace(1), pace(100)) == (1, 100));
         assert_eq!(fast.shade(3), fast.shade(0));
     }
 
     #[test]
-    fn moved_by_kagaz_it_only_fades_and_never_fast() {
-        for speed in [1, 55, 100] {
-            let m = Mode { look: Look::Moving { colours: vec![Colour { hue: 350, strength: 100 }, Colour { hue: 170, strength: 80 }, Colour { hue: 20, strength: 90 }], speed, together: true }, ..party() };
+    fn moved_by_kagaz_it_fades_as_softly_as_chosen() {
+        // Degrees in a tenth of a second, at most.
+        for (speed, fade, most) in [(1, 1, 2), (55, 1, 5), (55, 55, 10), (100, 1, 14), (100, 100, 65)] {
+            let m = Mode { look: Look::Moving { colours: vec![Colour { hue: 350, strength: 100 }, Colour { hue: 170, strength: 80 }, Colour { hue: 20, strength: 90 }], speed, fade, together: true }, ..party() };
             let mut last = None::<Colour>;
             for i in 0..600 {
                 let s = m.at(0, i as f64 / 10.0).unwrap();
@@ -312,7 +329,7 @@ mod tests {
                 let What::Colour { colour: c } = s.what else { panic!() };
                 if let Some(l) = last {
                     let d = c.hue.abs_diff(l.hue);
-                    assert!(d.min(360 - d) <= 8, "{l:?} {c:?}");
+                    assert!(d.min(360 - d) <= most, "{speed} {fade}: {l:?} {c:?}");
                 }
                 last = Some(c);
             }
@@ -407,15 +424,18 @@ mod tests {
         let at = dir.join("light-modes.toml");
         let mut all = Modes::load(&at).unwrap();
         assert_eq!(all, Modes::default());
-        let mine = Mode { id: "x".into(), name: "  Film   night ".into(), brightness: 0, lights: vec!["b".into(), "a".into(), "a".into()], look: Look::Moving { colours: vec![Colour { hue: 400, strength: 200 }; 9], speed: 0, together: true } }.tidy().unwrap();
+        let mine = Mode { id: "x".into(), name: "  Film   night ".into(), brightness: 0, lights: vec!["b".into(), "a".into(), "a".into()], look: Look::Moving { colours: vec![Colour { hue: 400, strength: 200 }; 9], speed: 0, fade: 255, together: true } }.tidy().unwrap();
         assert_eq!((mine.name.as_str(), mine.brightness, mine.lights.len()), ("Film night", 1, 2));
-        assert!(matches!(&mine.look, Look::Moving { colours, speed: 1, .. } if colours.len() == COLOURS && colours[0] == Colour { hue: 40, strength: 100 }));
+        assert!(matches!(&mine.look, Look::Moving { colours, speed: 1, fade: 100, .. } if colours.len() == COLOURS && colours[0] == Colour { hue: 40, strength: 100 }));
         all.put(mine.clone()).unwrap();
         for s in [new_one(), json!({ "20": true, "21": "scene", "24": "000a03e803e8", "25": "00" })] {
             all.take(&mine, 1, "a", &state(&points(&s)).unwrap());
             all.save(&at).unwrap();
             assert_eq!(Modes::load(&at).unwrap(), all);
         }
+        // One from before the fade could be chosen still loads.
+        let old: Look = toml::from_str("kind = \"moving\"\nspeed = 40\ntogether = true\ncolours = [{ hue = 1, strength = 2 }]").unwrap();
+        assert!(matches!(old, Look::Moving { speed: 40, fade: 55, .. }));
         // All deleted stays so.
         all.modes.clear();
         all.held.clear();
@@ -424,7 +444,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // Refused: no name, one colour, the name of another.
         assert!(Mode { name: " ".into(), ..mine.clone() }.tidy().is_err());
-        assert!(Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 1 }], speed: 5, together: true }, ..mine.clone() }.tidy().is_err());
+        assert!(Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 1 }], speed: 5, fade: 5, together: true }, ..mine.clone() }.tidy().is_err());
         assert!(Modes::default().put(Mode { name: "night".into(), ..mine }).is_err());
     }
 }

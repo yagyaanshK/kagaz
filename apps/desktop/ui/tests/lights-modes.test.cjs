@@ -12,7 +12,7 @@ const all = () => ({
   modes: [
     { id: 'night', name: 'Night', brightness: 10, lights: ['a', 'b', 'gone'], look: { kind: 'colour', colour: c(28) } },
     { id: 'day', name: 'Day', brightness: 100, lights: [], look: { kind: 'white', cool: 80 } },
-    { id: 'party', name: 'Party', brightness: 80, lights: ['c'], look: { kind: 'moving', colours: [c(0), c(120)], speed: 30, together: true } },
+    { id: 'party', name: 'Party', brightness: 80, lights: ['c'], look: { kind: 'moving', colours: [c(0), c(120)], speed: 30, fade: 70, together: true } },
   ],
   on: {}, moved: [],
 });
@@ -55,6 +55,9 @@ test('a mode opened and saved unchanged is the same mode', () => {
   // Without lights yet, and a new one: all of them to begin with.
   assert.deepEqual(plain(f.modeMade(f.modePick(v.modes[1]))).lights, ['a', 'b', 'c']);
   assert.deepEqual(plain(f.modeMade(f.modePick(null))).lights, ['a', 'b', 'c']);
+  // One from before the fade could be chosen gets the soft one.
+  const old = { ...v.modes[2], look: { ...v.modes[2].look, fade: undefined } };
+  assert.deepEqual([f.modeMade(f.modePick(old)).look.fade, f.modeMade(f.modePick(old)).look.speed], [55, 30]);
   // Changing the picks does not change the mode itself.
   const p = f.modePick(v.modes[2]);
   p.colours[0].hue = 300;

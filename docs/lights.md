@@ -343,9 +343,12 @@ or deleted, and new ones made. They are kept on this device only.
   plays it, with Kagaz closed too. Lights of a room may drift apart with time.
   Kagaz looks whether the light took it; if not, it moves that light itself, in
   steps of half a second, for as long as it runs, and the page says so.
-- **Nothing flashes.** Colours always fade into each other, at most at 80 of the
-  light's own 100 for speed (2.5 seconds a colour when Kagaz moves them), and the
-  brightness stays as it is.
+- **Speed.** How often the colour changes and how softly it fades are two
+  sliders, over all of the light's own range (its two numbers from 1 to 100, with
+  most of the way for the slow ones; a colour each 30 to 1.5 seconds when Kagaz
+  moves it). They begin in the middle at the light's 15, which looked smoothest
+  on real bulbs; 45 looked abrupt. Near the quick end the window warns about
+  seizures. The brightness stays as it is.
 - **Several at once**, in different rooms. A light that goes from one mode into
   another is still put back to how it was before the first.
 - **A light changed by hand**, by a schedule, or in another app leaves its mode
@@ -421,8 +424,25 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   most of the last seconds, so soft and loud music do the same. The pitch is
   placed by how much of the last while lay below it: music mostly stays near
   its own middle, and so each colour still has its turn.
+- **The beat** (`lights/beat.rs`). What is new in the sound from one step to the
+  next, low sounds counting most, repeats with the beat: how far apart gives the
+  tempo (60 to 187 a minute; outside of that half or twice), where it falls the
+  beat. From then on Kagaz knows when the next one comes and tells the lights
+  ahead, by 0.1 s for its own hearing and what the slowest light in step takes to
+  answer, so that they change with the beat and not after it. On made-up tunes
+  from 72 to 174 a minute it was off by 18 ms at most; noise and held notes give
+  no beat, and the lights then follow the sound alone. Not yet measured on real
+  music.
 - **Showing.** Colour by pitch, or a colour each for bass, mids and treble, the
   lights of a room taking turns however many there are; in one of three moods.
+  With a beat, a light is brightest on it, and colours change on one: every 8 in
+  Relaxed, every 2 in Party, each in Rave, and not before a light can get there.
+- **Random** is like the music mode of the lights' own app: how loud it is picks
+  one of ten colours, for all lights alike, and any sound makes them hop. It does
+  not look for a beat.
+- **Fine control**, for all rooms: how much goes by the beat (not at all to
+  fully), how often colours change, and how softly they fade, each slower or
+  faster than the mood.
 - **Colours.** Each room's are the mood's own, Sunset, Ocean, Rainbow, or one's
   own for bass, mids and treble; between two of these a light goes the short
   way round the colour wheel. By pitch, Shift leans them to those of the low or
@@ -430,14 +450,12 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   least 80% strong, as a red at Relaxed's 60% would be pink.
 - **Brightness.** Each room can be dimmer or brighter than its mood: brighter
   lifts both ends, to full and about 75 to 80% at the most; dimmer keeps their
-  proportions, down to a quarter. How fast it changes stays the mood's.
+  proportions, down to a quarter.
 - **Rooms.** Each room has its own mood, or Off, in which its lights are not
   touched; within a room single lights can be left out. Rooms can be switched
   on, off or to another mood while the others go on without a break. With
   several rooms, each is Off until chosen; without rooms all lights are one.
-- **Moods and their bounds.** Fast or flashing coloured light can bring on
-  seizures, so each mood has bounds that no sound can pass, held by tests
-  against the worst sound there could be:
+- **Moods**, before the fine control, with seizure safety on:
 
   | | Relaxed | Party | Rave |
   |---|---|---|---|
@@ -451,15 +469,23 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   A light brightens as soon as the sound rises and fades more gently after it,
   so a beat is seen when it is heard.
 
-  In all of them a light brightens (by a tenth or more) at most twice a second,
-  under the three of WCAG 2.3.1; nothing flashes on a beat; and changing the
+- **Seizure safety.** Fast or flashing coloured light can bring on seizures. A
+  switch, on to begin with, holds every light within bounds that no sound, mood
+  or slider can pass, held by tests against the worst sound there could be: hue
+  and brightness change no faster than Rave's in the table, a light brightens (by
+  a tenth or more) at most twice a second, under the three of WCAG 2.3.1, so a
+  beat quicker than 97 a minute is followed every second time; and changing the
   mood or the colours glides over. Red, the riskiest colour, can be chosen in
   every mood (the owner's choice, 2026-12-30); within 35 degrees of it the hue
   turns at most 90 degrees a second, so a light comes to red at most twice a
   second. Relaxed is the default. Rave shows its
   warning and is never remembered: it is chosen anew each time. The bounds are
   for each light and lower the risk; they do not make Rave safe for someone
-  sensitive to light.
+  sensitive to light. Switched off (the owner's choice, 2027-01-02), which is
+  remembered and warned of as long as it lasts, none of these bounds hold: Party
+  and Rave go two and four times as fast, the sliders go further, and lights may
+  flash with every beat, as fast as ten orders a second allow. A light told
+  through its Wipro account is always kept slow, and does not follow the beat.
 - **Sending.** A thread and a connection for each light, at most ten orders a
   second, not waiting for answers; five to one with more than two orders not
   answered yet, as on a weak Wi-Fi. A light out of reach is tried again every

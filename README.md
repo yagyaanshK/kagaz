@@ -583,9 +583,12 @@ is awake, on the lights' Wi-Fi or with their Wipro account signed in.
 choose with the sound: what the computer or phone plays, or what its microphone
 hears. Either all
 together (colour by pitch, brightness by loudness) or taking turns at bass,
-mids and treble. The mood sets the colours and the pace: **Relaxed** (warm and
+mids and treble, or **Random**, hopping between ten colours with every change in
+loudness. Kagaz finds the beat and changes the lights on it. The mood sets the colours and the pace: **Relaxed** (warm and
 slow), **Party**, or **Rave** (strong and fast; its warning about seizures is
-meant). Each room can have its own mood while the others stay as they are. Stop
+meant). Sliders set how much they follow the beat, how often colours change and
+how softly they fade. **Seizure safety** is on until you switch it off: it keeps
+any light from flashing more than twice a second. Each room can have its own mood while the others stay as they are. Stop
 puts each light back as it was; the sound is only listened to, never kept or
 sent. Lights that are not on this network follow through their Wipro account,
 more slowly: every second or two. On a phone Android asks before Kagaz may hear what the phone

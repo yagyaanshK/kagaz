@@ -50,6 +50,18 @@ test('opened while it goes on, it shows what each room does now', () => {
   assert.deepEqual([picks.Hall.mood, picks.Den.mood], ['off', 'rave']);
 });
 
+test('the fine control and the safety switch are kept, and safe unless switched off', () => {
+  const fine = (k) => { const { style, shift, beat, speed, fade, safe } = music(k).musicKept(); return [style, shift, beat, speed, fade, safe]; };
+  for (const k of [null, '{"style":"x","beat":"y","safe":0}']) assert.deepEqual(fine(k), ['pitch', 0, 50, 0, 0, true]);
+  assert.deepEqual(fine('{"style":"random","beat":400,"speed":-300,"fade":30.4,"safe":false}'), ['random', 0, 100, -100, 30, false]);
+  const m = music(null), groups = m.musicRooms(), order = m.musicOrder(groups, m.musicPicks(m.musicKept(), groups, null), m.musicKept());
+  const { beat, speed, fade, safe } = order[0].look;
+  assert.deepEqual([beat, speed, fade, safe], [50, 0, 0, true]);
+  // The tempo, once there is one.
+  assert.match(m.musicWords(now({ tempo: 120 })), /sound · 120 beats a minute$/);
+  assert.doesNotMatch(m.musicWords(now({ tempo: 120, quiet: true })), /minute/);
+});
+
 test('only connected lights with colours are offered', () => {
   assert.deepEqual([...music(null).musical()].map((l) => l.id), ['a', 'c']);
 });

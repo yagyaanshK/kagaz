@@ -1497,6 +1497,8 @@ dialog.light-music-sheet label.light-music-row, dialog.light-day-sheet label.lig
 .light-music-which > summary { padding: 6px 0; font-size: 14px; color: var(--muted); cursor: pointer; }
 @media (pointer: coarse) { .light-music-which > summary { padding: 13px 0; } }
 /* Start and Stop stay in sight however many lights are listed. */
+/* The foot reaches the sheet's edges, and past a phone's narrower ones. */
+dialog.light-sheet { overflow-x: hidden; }
 .light-music-foot { position: sticky; bottom: -18px; z-index: 1; margin: 0 -20px -18px; padding: 4px 20px 18px; background: var(--panel); }
 .light-music-meter { height: 6px; margin: 12px 0 6px; border-radius: 3px; overflow: hidden; background: rgba(127, 127, 127, 0.25); }
 .light-music-meter > span { display: block; height: 100%; border-radius: 3px; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 0.2s linear; }

@@ -25,6 +25,7 @@ pub mod music;
 /// Lights that take on the colours of a film.
 pub mod theatre;
 pub mod looks;
+mod beat;
 mod seat;
 pub use seat::{Far, Place, Standing};
 /// Lights that follow the sun.
