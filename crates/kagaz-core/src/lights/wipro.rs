@@ -49,14 +49,14 @@ pub struct AppIdentity {
 
 impl AppIdentity {
     /// The identity from the bundled blob: environment first
-    /// (`KAGAZ_WIPRO_CLIENT_ID`, `KAGAZ_WIPRO_TTID`), else
-    /// `<KAGAZ_WIPRO_BLOB>/app-identity.toml` (`client_id`, `ttid`, and
+    /// (`KAGAZ_WIPRO_CLIENT_ID`, `KAGAZ_WIPRO_TTID`), else the blob's
+    /// `app-identity.toml` (`client_id`, `ttid`, and
     /// optional `app_version`, `endpoint`). On a phone that file is inside
     /// the app. The endpoint and app version fall back to their known
     /// defaults.
     pub fn load() -> Result<AppIdentity, String> {
         #[cfg(not(target_os = "android"))]
-        let file = std::env::var_os("KAGAZ_WIPRO_BLOB").map(|d| std::path::Path::new(&d).join("app-identity.toml")).and_then(|p| std::fs::read_to_string(p).ok());
+        let file = super::wipro_sidecar::blob().ok().and_then(|d| std::fs::read_to_string(d.join("app-identity.toml")).ok());
         #[cfg(target_os = "android")]
         let file = Some(super::wipro_android::identity()?);
         AppIdentity::from_text(file.as_deref())

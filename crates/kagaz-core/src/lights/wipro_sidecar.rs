@@ -5,18 +5,85 @@
 //! the helper when it signs in, asks it for the `chKey`, each request's
 //! `encKey` and each `sign`, and stops it when nothing needs it any more.
 //!
-//! The helper and the native blob it runs are not in the public source;
-//! they are bundled into the built app, so a download works as it is. In
-//! development they sit in a folder named by `KAGAZ_WIPRO_SIGNER` (its
-//! default is the research harness). Android does not use this: there the
-//! real library loads directly through JNI.
+//! The helper and the native blob it runs are not in the public source. A
+//! build can carry them, packed ([`carry`]); they are unpacked into the
+//! cache when first needed. In development `KAGAZ_WIPRO_SIGNER` names a
+//! folder with them instead. Android does not use this: there the real
+//! library loads directly through JNI.
+//!
+//! The folder holds `cp.txt` (the Java class path, one line), the
+//! certificate, and, when packed, its own Java (`jre`) and the native blob
+//! (`blob`: the library, its assets and the app identity).
 
 use super::wipro::Signer;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The helper packed in this build: its name, which changes with what is in
+/// it, and the `.tar.gz`.
+static CARRIED: OnceLock<(&str, &[u8])> = OnceLock::new();
+/// One unpacking at a time.
+static UNPACKING: Mutex<()> = Mutex::new(());
+
+/// Called once at startup by an app that carries the helper.
+pub fn carry(name: &'static str, packed: &'static [u8]) {
+    let _ = CARRIED.set((name, packed));
+}
+
+/// The helper's folder: the one `KAGAZ_WIPRO_SIGNER` names, else this
+/// build's own, unpacked now if it has not been.
+fn folder() -> Result<PathBuf, String> {
+    if let Some(d) = std::env::var_os("KAGAZ_WIPRO_SIGNER").filter(|d| !d.is_empty()) {
+        return Ok(d.into());
+    }
+    let (name, packed) = CARRIED.get().ok_or("this copy of Kagaz was built without the Wipro sign-in")?;
+    unpack(&crate::paths::cache_dir().join("extras"), name, packed).map_err(|e| format!("the Wipro sign-in could not be unpacked: {e}"))
+}
+
+/// The native blob's folder (`wipro::AppIdentity` is read from it too).
+pub(super) fn blob() -> Result<PathBuf, String> {
+    match std::env::var_os("KAGAZ_WIPRO_BLOB").filter(|d| !d.is_empty()) {
+        Some(d) => Ok(d.into()),
+        None => Ok(folder()?.join("blob")),
+    }
+}
+
+/// Unpacks into `<extras>/<name>`, moved into place once it is whole, so one
+/// cut short is never used. Those of other builds are removed.
+fn unpack(extras: &Path, name: &str, packed: &[u8]) -> std::io::Result<PathBuf> {
+    use std::fs;
+    let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
+    let to = extras.join(name);
+    if to.is_dir() {
+        return Ok(to);
+    }
+    fs::create_dir_all(extras)?;
+    let fresh = extras.join(format!("{name}.{}.new", std::process::id()));
+    let _ = fs::remove_dir_all(&fresh);
+    fs::create_dir(&fresh)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700))?;
+    }
+    let done = tar::Archive::new(flate2::read::GzDecoder::new(packed)).unpack(&fresh).and_then(|()| fs::rename(&fresh, &to));
+    if let Err(e) = done {
+        let _ = fs::remove_dir_all(&fresh);
+        // Another Kagaz may have put it there meanwhile.
+        return if to.is_dir() { Ok(to) } else { Err(e) };
+    }
+    for old in fs::read_dir(extras)?.flatten() {
+        let other = old.file_name();
+        if other.to_string_lossy().starts_with("wipro-helper-") && other != *name {
+            let _ = fs::remove_dir_all(old.path());
+        }
+    }
+    Ok(to)
+}
 
 /// A running signer helper. One request, one answer, under a lock so calls
 /// from different lights never cross on the pipe.
@@ -26,32 +93,37 @@ pub struct SidecarSigner {
 
 struct Pipe {
     child: Child,
-    stdin: ChildStdin,
+    /// Closed to end the helper.
+    stdin: Option<ChildStdin>,
     out: BufReader<ChildStdout>,
     next_id: u64,
+    /// What the emulator puts aside while it runs.
+    scratch: PathBuf,
 }
 
 impl SidecarSigner {
-    /// Starts the helper from the folder `KAGAZ_WIPRO_SIGNER` names, or the
-    /// research harness by default, and waits for it to be ready.
+    /// Starts the helper and waits for it to be ready.
     pub fn spawn() -> Result<SidecarSigner, String> {
-        let dir = std::env::var_os("KAGAZ_WIPRO_SIGNER").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/data/build/unidbg-lab/harness"));
-        SidecarSigner::spawn_in(&dir)
+        SidecarSigner::spawn_in(&folder()?, &blob()?)
     }
 
-    /// Starts the helper in a given folder. The folder holds `cp.txt` (the
-    /// Java class path, one line) and the certificate. The native blob (the
-    /// library and its assets) is a folder of its own: `KAGAZ_WIPRO_BLOB`
-    /// names it, else the helper's built-in default is used.
-    pub fn spawn_in(dir: &Path) -> Result<SidecarSigner, String> {
+    /// Starts the helper in a given folder, with its own Java if it has one,
+    /// else `KAGAZ_JAVA` or the system's.
+    fn spawn_in(dir: &Path, blob: &Path) -> Result<SidecarSigner, String> {
         let classpath = std::fs::read_to_string(dir.join("cp.txt")).map_err(|e| format!("the Wipro signer's class path ({}/cp.txt) could not be read: {e}", dir.display()))?;
-        let java = std::env::var_os("KAGAZ_JAVA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("java"));
+        let own = dir.join("jre/bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+        let java = if own.is_file() { own } else { std::env::var_os("KAGAZ_JAVA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("java")) };
         let cert = dir.join("wipro-cert.hex");
 
+        let scratch = std::env::temp_dir().join(format!("kagaz-wipro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&scratch).map_err(|e| format!("the Wipro signer has no place to work in: {e}"))?;
+
         let mut cmd = Command::new(java);
-        cmd.current_dir(dir).arg("-cp").arg(classpath.trim()).arg(format!("-Dcert.file={}", cert.display()));
-        if let Some(blob) = std::env::var_os("KAGAZ_WIPRO_BLOB") {
-            cmd.arg(format!("-Dblob.dir={}", Path::new(&blob).display()));
+        cmd.current_dir(dir).arg("-cp").arg(classpath.trim()).arg(format!("-Dcert.file={}", cert.display())).arg(format!("-Dblob.dir={}", blob.display())).arg(format!("-Djava.io.tmpdir={}", scratch.display()));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // no console window
         }
         let mut child = cmd
             .arg("lab.WiproSigner")
@@ -60,15 +132,17 @@ impl SidecarSigner {
             // The emulator's own chatter; kept off our clean JSON channel.
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("the Wipro signer could not be started (is Java installed?): {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_dir_all(&scratch);
+                format!("the Wipro signer could not be started (is Java installed?): {e}")
+            })?;
 
         let stdin = child.stdin.take().ok_or("the Wipro signer has no input")?;
         let out = BufReader::new(child.stdout.take().ok_or("the Wipro signer has no output")?);
-        let mut pipe = Pipe { child, stdin, out, next_id: 1 };
+        let mut pipe = Pipe { child, stdin: Some(stdin), out, next_id: 1, scratch };
         // The first line it prints says it is ready.
         let hello = pipe.read_line()?;
         if hello["ready"] != true {
-            let _ = pipe.child.kill();
             return Err("the Wipro signer did not start up".into());
         }
         Ok(SidecarSigner { pipe: Mutex::new(pipe) })
@@ -96,7 +170,8 @@ impl SidecarSigner {
 impl Pipe {
     fn write_line(&mut self, v: &Value) -> Result<(), String> {
         let line = v.to_string();
-        self.stdin.write_all(line.as_bytes()).and_then(|_| self.stdin.write_all(b"\n")).and_then(|_| self.stdin.flush()).map_err(|e| format!("could not reach the Wipro signer: {e}"))
+        let stdin = self.stdin.as_mut().ok_or("the Wipro signer has stopped")?;
+        stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).map_err(|e| format!("could not reach the Wipro signer: {e}"))
     }
 
     /// Reads one JSON object. The channel is clean, but a stray blank line
@@ -117,12 +192,18 @@ impl Pipe {
     }
 }
 
-impl Drop for SidecarSigner {
+impl Drop for Pipe {
+    /// Lets the helper end by itself, which clears up what it unpacked;
+    /// one that does not is ended.
     fn drop(&mut self) {
-        if let Ok(mut pipe) = self.pipe.lock() {
-            let _ = pipe.child.kill();
-            let _ = pipe.child.wait();
+        self.stdin = None;
+        let until = Instant::now() + Duration::from_secs(3);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
         }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.scratch);
     }
 }
 
@@ -160,6 +241,40 @@ mod tests {
     fn hex_round_trips() {
         assert_eq!(from_hex("30313233343536373839616263646566").unwrap(), b"0123456789abcdef");
         assert!(from_hex("zz").is_none() && from_hex("abc").is_none());
+    }
+
+    #[test]
+    fn a_packed_helper_is_unpacked_once_whole_and_replaces_older_ones() {
+        let extras = std::env::temp_dir().join(format!("kagaz-helper-{}", uuid::Uuid::new_v4()));
+        let packed = |text: &str| {
+            let mut t = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            let mut h = tar::Header::new_gnu();
+            h.set_size(text.len() as u64);
+            h.set_mode(0o700);
+            t.append_data(&mut h, "jre/bin/java", text.as_bytes()).unwrap();
+            t.into_inner().unwrap().finish().unwrap()
+        };
+        std::fs::create_dir_all(extras.join("go2rtc")).unwrap();
+        let (one, two) = (packed("one"), packed("two"));
+        let at = unpack(&extras, "wipro-helper-1", &one).unwrap();
+        assert_eq!(std::fs::read_to_string(at.join("jre/bin/java")).unwrap(), "one");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(at.join("jre/bin/java")).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(&at).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // Cut short: nothing is left that looks usable, and the one there stays.
+        assert!(unpack(&extras, "wipro-helper-2", &two[..two.len() / 2]).is_err());
+        let names = || {
+            let mut n: Vec<_> = std::fs::read_dir(&extras).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(), ["go2rtc", "wipro-helper-1"]);
+        unpack(&extras, "wipro-helper-2", &two).unwrap();
+        assert_eq!(names(), ["go2rtc", "wipro-helper-2"]);
+        std::fs::remove_dir_all(&extras).unwrap();
     }
 
     /// With the signer helper and the native blob in place, it signs and

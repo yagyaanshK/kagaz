@@ -1560,6 +1560,20 @@ pub async fn light_daylight_resume(app: AppHandle, id: String) -> Result<Dayligh
 mod tests {
     use base64::Engine;
 
+    /// Only in a build that carries the helper: it unpacks (into
+    /// `XDG_CACHE_HOME`), starts with its own Java, and signs.
+    #[cfg(wipro_helper)]
+    #[test]
+    #[ignore = "unpacks and runs the Wipro helper"]
+    fn the_helper_this_build_carries_signs() {
+        use kagaz_core::lights::{wipro::{AppIdentity, Signer}, wipro_sidecar::{carry, SidecarSigner}};
+        carry(env!("KAGAZ_WIPRO_HELPER_NAME"), include_bytes!(env!("KAGAZ_WIPRO_HELPER_FILE")));
+        let s = SidecarSigner::spawn().unwrap();
+        assert_eq!(s.ch_key().unwrap().len(), 8);
+        assert_eq!(s.sign("a=example||time=1700000000||v=1.0").unwrap().len(), 64);
+        assert!(AppIdentity::load().is_ok());
+    }
+
     #[test]
     fn lights_elsewhere_are_looked_at_together_every_five_minutes() {
         let mut looked = Default::default();

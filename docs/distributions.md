@@ -64,6 +64,9 @@ grouped under each; signing out of one folds its lights away.
 account, while it is signed in.
 **1.17.0** sets up a new Wipro light without the Wipro app, and has schedules
 and Daylight reach lights through their account too.
+**1.18.0** carries what the Wipro sign-in needs, so it works from the app alone,
+brings that sign-in to Android, keeps a removed light removed, and has Home by
+room ([home.md](home.md)).
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

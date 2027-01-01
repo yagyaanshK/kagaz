@@ -90,6 +90,16 @@ The light then says "via Wipro".
 
 The code is `lights/afar.rs`, over `lights/wipro.rs`.
 
+## Builds that can sign in to Wipro
+
+A Wipro account's requests have to be signed by the code of Wipro's own app.
+That code is not in this source. A build for a computer carries it, with a
+small Java to run it, when `KAGAZ_WIPRO_HELPER` names the packed file
+(`apps/desktop/build.rs`); it adds about 60 MB. Kagaz unpacks it into its
+cache (`extras/`) the first time an account is used, readable by this user
+only. Without it everything else works, and signing in says that this copy
+was built without it. Android's builds have the library in `jniLibs`.
+
 ## Taking a light off the list
 
 **Remove from Kagaz** forgets the light's key and leaves the light as it is.
@@ -118,7 +128,7 @@ without the Wipro app. With several accounts Kagaz asks which one.
   says so, and Kagaz shows it.
 - **Only this way in.** A light that blinks slowly offers its own Wi-Fi
   instead; Kagaz does not do that way, nor over Bluetooth, yet.
-- **Computers only** for now, as the Wipro sign-in is.
+- **On a phone** neither this nor the Wipro sign-in has been tried yet.
 - **Not tried on a real light yet.** Tested with a pretend light that reads
   the message back, and a pretend server.
 

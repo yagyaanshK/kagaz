@@ -35,6 +35,9 @@ pub fn start_links() {
     // The phone's Wipro sign-in signer (the real Tuya library through Kotlin).
     #[cfg(target_os = "android")]
     kagaz_core::lights::wipro_android::install(super::mobile::wipro_signer(), super::mobile::wipro_identity);
+    // A computer's: the helper this build carries, if it was built with one.
+    #[cfg(wipro_helper)]
+    kagaz_core::lights::wipro_sidecar::carry(env!("KAGAZ_WIPRO_HELPER_NAME"), include_bytes!(env!("KAGAZ_WIPRO_HELPER_FILE")));
     fans::ble::keep_links(true);
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
