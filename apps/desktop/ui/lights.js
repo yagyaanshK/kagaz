@@ -397,8 +397,8 @@ const KagazLights = (() => {
       const power = toggle(false, "On or off", (on) => tell(l, { kind: "power", value: on }));
       head.append(b, title, power);
       dlg.appendChild(head);
-      const why = el("p", "cap-warn small");
-      dlg.appendChild(why);
+      const why = el("p", "cap-warn small"), busy = el("p", "small muted");
+      dlg.append(why, busy);
 
       const controls = el("div", "light-controls");
       const block = (name, ...parts) => {
@@ -496,16 +496,22 @@ const KagazLights = (() => {
         why.hidden = !w;
         power.checked = ok && s.on;
         power.disabled = !ok;
-        controls.hidden = !ok;
-        if (!ok) return;
+        // In a show a bar could only say how the light was before it.
+        const show = inShow(l), going = returning(l);
+        busy.hidden = !show;
+        busy.textContent = inMusic(l) ? "Its brightness and colour follow the music. Choosing one here, or switching it off, takes it out." : "Its brightness and colour follow the screen. Choosing one here, or switching it off, takes it out.";
+        controls.hidden = !ok || going;
+        if (!ok || going) return;
         const both = s.cool != null && !!s.colour;
         const shown = side || (s.mode === "colour" ? "colour" : "white");
         tabs.hidden = !both;
         tabWhite.setAttribute("aria-pressed", String(shown === "white"));
         tabColour.setAttribute("aria-pressed", String(shown === "colour"));
-        brightBox.hidden = s.brightness == null;
+        brightBox.hidden = s.brightness == null || show;
         coolBox.hidden = s.cool == null || (both && shown !== "white");
-        hueBox.hidden = strongBox.hidden = !s.colour || (both && shown !== "colour");
+        hueBox.hidden = !s.colour || (both && shown !== "colour");
+        strongBox.hidden = hueBox.hidden || show;
+        cool.hidden = hue.hidden = show;
         if (s.brightness != null) setSlider(bright, s.brightness);
         bright.style.setProperty("--glow", glow(s));
         if (s.cool != null) setSlider(cool, s.cool);
@@ -514,11 +520,19 @@ const KagazLights = (() => {
           setSlider(strong, s.colour.strength);
           strong.style.setProperty("--full", `hsl(${s.colour.hue} 100% 58%)`);
         }
-        for (const p of [...whites.children, ...picks.children]) p.setAttribute("aria-pressed", String(s.on && p._is(s)));
+        for (const p of [...whites.children, ...picks.children]) p.setAttribute("aria-pressed", String(s.on && !show && p._is(s)));
       }
       dressSheet();
       sheetPaint = (id) => { if (id === l.id) dressSheet(); };
-      dlg.addEventListener("close", () => { sheetPaint = null; held = false; if (redraw) render(); });
+      // The light as it is now, and for as long as this is open: opened from
+      // Home, nothing else asks it. Over the internet only once.
+      const ask = () => {
+        if (document.hidden || held || !connected.has(l.id) || (away.get(l.id) || {}).why === "key") return;
+        if (inShow(l) || returning(l)) askShows(); else read(l);
+      };
+      ask();
+      const asking = setInterval(() => { if (!visible() && !through.has(l.id)) ask(); }, 5000);
+      dlg.addEventListener("close", () => { clearInterval(asking); sheetPaint = null; held = false; if (redraw) render(); });
     });
   }
 

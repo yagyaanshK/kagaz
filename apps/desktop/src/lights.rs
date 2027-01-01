@@ -16,6 +16,7 @@ use kagaz_core::accounts::{Account, Accounts};
 use kagaz_core::lights::afar::{Afar, Door};
 use kagaz_core::lights::daylight::{Day, Daylight, Do, Follow, Tone};
 use kagaz_core::lights::connect::{self, Haul, QrSignIn, Refused};
+use kagaz_core::lights::looks::Looks;
 use kagaz_core::lights::music::{self, Look, Music, Source};
 use kagaz_core::lights::pair;
 use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
@@ -26,9 +27,9 @@ use kagaz_core::lights::wire::Trouble;
 use kagaz_core::lights::{self, Command, Found, Lights, Standing, State, Talk};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 /// Every change to the list or the keys is load, change, save in one go.
@@ -898,7 +899,10 @@ fn tell_afar(account: &Account, id: &str, command: &Command) -> Result<State, Fa
         with_signer(|signer| afar(&account.id()).send(&Door { signer, send: &wipro::send, identity, sign_in: &sign_in }, id, command))
     });
     match far {
-        Ok(Ok(state)) => Ok(state),
+        Ok(Ok(state)) => {
+            chosen(id, command);
+            Ok(state)
+        }
         Ok(Err(Trouble::Away)) => Err(Failed { why: "offline", text: "This light is not on this network, and Wipro cannot reach it either. Is it switched on at the wall, and is its Wi-Fi working?".into() }),
         Ok(Err(e)) => Err(not_through(&e.to_string())),
         Err(e) => Err(not_through(&e)),
@@ -907,6 +911,14 @@ fn tell_afar(account: &Account, id: &str, command: &Command) -> Result<State, Fa
 
 fn not_through(e: &str) -> Failed {
     Failed { why: "away", text: format!("This light is not on this network, and could not be reached through your Wipro account: {e}") }
+}
+
+/// A light was told something: from now on it is to be so, and not as it was
+/// before a show that was cut off.
+fn chosen(id: &str, command: &Command) {
+    if *command != Command::Read {
+        Looks::default_place().forget(id);
+    }
 }
 
 /// Tells a light something, on this network only.
@@ -934,11 +946,17 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
     if let Some(t) = talk.as_mut() {
         match t.send(command) {
             Err(Trouble::Away | Trouble::WrongKey) => *talk = None,
-            done => return done,
+            done => {
+                if done.is_ok() {
+                    chosen(id, command);
+                }
+                return done;
+            }
         }
     }
     let mut t = Talk::open(&light, &key)?;
     let state = t.send(command)?;
+    chosen(id, command);
     *talk = Some(t);
     Ok(state)
 }
@@ -1043,7 +1061,49 @@ pub fn lights_shows() -> Shows {
             }
         }
     }
+    drop(show);
+    out.returning.extend(RETURNING.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
     out
+}
+
+/// The lights being put back that a show cut off left behind.
+static RETURNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// How many more times those out of reach are tried, one a minute: after
+/// Kagaz starts, and after a show. Then not until the next of these.
+static TRIES: AtomicU32 = AtomicU32::new(10);
+
+/// Puts those back, if it is time for a try.
+fn bring_back() {
+    if TRIES.fetch_sub(1, Ordering::Relaxed) == 0 {
+        TRIES.store(0, Ordering::Relaxed);
+        return;
+    }
+    // A light of the show that is on now has one kept too.
+    let ids: Vec<String> = Looks::default_place().waiting().into_iter().filter(|id| !show_now().is_some_and(|m| m.has(id))).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let each: Vec<_> = places(&ids.iter().collect::<Vec<_>>()).unwrap_or_default().into_values().collect();
+    RETURNING.lock().unwrap_or_else(|e| e.into_inner()).extend(each.iter().map(|p| p.id.clone()));
+    for p in each {
+        std::thread::spawn(move || {
+            // Whoever wants the light meanwhile waits here.
+            let slot = slot(&p.id);
+            let mut talk = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if !show_now().is_some_and(|m| m.has(&p.id)) {
+                *talk = None; // many lights take one connection only
+                if let Ok(Some(state)) = Looks::default_place().put_back(&p) {
+                    let _list = LIST.lock();
+                    let _ = Lights::update(&Lights::default_path(), |l| {
+                        l.note_state(&p.id, &state);
+                        Ok(())
+                    });
+                }
+            }
+            RETURNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| *id != p.id);
+        });
+    }
 }
 
 /// The listed lights Kagaz has the keys of, by where they are.
@@ -1057,8 +1117,13 @@ fn places(ids: &[&String]) -> Result<HashMap<String, lights::Place>, String> {
     Ok(ids.iter().filter_map(of).collect())
 }
 
-/// Many lights take one connection only: the kept ones make way.
+/// Many lights take one connection only: the kept ones make way, and one
+/// that is just being put back is let finish.
 fn make_way(places: &HashMap<String, lights::Place>) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && RETURNING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|id| places.contains_key(id)) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     if let Some(talks) = TALKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         talks.retain(|id, _| !places.contains_key(id));
     }
@@ -1113,13 +1178,13 @@ pub async fn lights_music_set(app: tauri::AppHandle, source: Source, rooms: Vec<
             let _asking = ASKING.try_lock().map_err(|_| "your phone is still asking; answer it first")?;
             let (sound, listening) = super::hearing::listen(&app, source)?;
             make_way(&places);
-            put_on(|| Ok(Show::Music(Music::start_with(parts(), source, sound, listening)?)))
+            put_on(|| Ok(Show::Music(Music::start_with(parts(), source, sound, listening, Some(Looks::default_place()))?)))
         }
         #[cfg(not(target_os = "android"))]
         {
             let _ = app;
             make_way(&places);
-            put_on(|| Ok(Show::Music(Music::start(parts(), source)?)))
+            put_on(|| Ok(Show::Music(Music::start(parts(), source, Some(Looks::default_place()))?)))
         }
     })
     .await
@@ -1164,7 +1229,7 @@ pub async fn lights_theatre_set(rooms: Vec<TheatreRoom>) -> Result<Shows, String
         let _asking = ASKING.try_lock().map_err(|_| "your desktop is still asking which screen to share")?;
         let pictures = theatre::screen()?;
         make_way(&places);
-        put_on(|| Ok(Show::Theatre(Theatre::start(parts(), pictures)?)))
+        put_on(|| Ok(Show::Theatre(Theatre::start(parts(), pictures, Some(Looks::default_place()))?)))
     })
     .await
 }
@@ -1191,6 +1256,7 @@ pub async fn lights_show_stop() -> Result<Stopped, String> {
 pub fn end_show(wait: Duration) {
     let Some(m) = show_now() else { return };
     let after = m.stop(wait);
+    TRIES.store(10, Ordering::Relaxed);
     if m.over() {
         SHOW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|now| Arc::ptr_eq(now, &m));
     }
@@ -1243,6 +1309,7 @@ pub fn light_forget(id: String) -> Result<View, String> {
         let at = Keys::default_path();
         let mut keys = Keys::load(&at).map_err(|e| e.to_string())?;
         keys.forget(&id);
+        Looks::default_place().forget(&id);
         keys.save(&at).map_err(|e| e.to_string())?;
     }
     update(|l| l.forget(&id))
@@ -1426,6 +1493,7 @@ fn run_due(app: &AppHandle) {
 /// nothing until the person has set one of them.
 pub fn start_schedules(app: AppHandle) {
     std::thread::spawn(move || loop {
+        bring_back();
         run_due(&app);
         follow_all(&app);
         std::thread::sleep(Duration::from_secs(60));
@@ -1533,7 +1601,7 @@ fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
     let Some(follow) = followed(id) else { return false };
     let mut f = follow.lock().unwrap_or_else(|e| e.into_inner());
     // A show puts it back as it was before, which may be hours ago.
-    if show_now().is_some_and(|m| m.has(id)) {
+    if show_now().is_some_and(|m| m.has(id)) || RETURNING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == id) {
         f.lost();
         return false;
     }

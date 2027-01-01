@@ -15,6 +15,7 @@
 //! than twice, whatever the pictures do. The bounds are applied last of all, in
 //! [`Lamp::step`].
 
+use super::looks::Looks;
 use super::seat::{held, Answer, lifted, wheel, Calm, Place, Shade, Stage, Standing, RED_NEAR, STEP};
 use super::State;
 use serde::{Deserialize, Serialize};
@@ -408,11 +409,11 @@ pub fn screen() -> Result<Box<dyn Pictures>, String> {
 }
 
 impl Theatre {
-    pub fn start(parts: Vec<Part>, pictures: Box<dyn Pictures>) -> Result<Theatre, String> {
+    pub fn start(parts: Vec<Part>, pictures: Box<dyn Pictures>, looks: Option<Looks>) -> Result<Theatre, String> {
         if parts.is_empty() {
             return Err("choose at least one light".into());
         }
-        let shared = Arc::new(Shared { seen: Mutex::default(), why: Mutex::new(None), stage: Stage::new() });
+        let shared = Arc::new(Shared { seen: Mutex::default(), why: Mutex::new(None), stage: Stage::new(looks) });
         let theatre = Theatre { shared: shared.clone() };
         theatre.set(parts)?;
         std::thread::Builder::new().name("kagaz-theatre".into()).spawn(move || watch(&shared, pictures)).map_err(|e| e.to_string())?;
@@ -744,7 +745,7 @@ mod tests {
         };
         let film = Arc::new(Mutex::new(Ok(paint(|x, _| if x < WIDTH / 2 { RED } else { BLUE }))));
         let is = |i: usize, h: f32| hue(i).is_some_and(|v| apart(v, h) < 15.0);
-        let t = Theatre::start(parts([Side::Left, Side::Right, Side::Whole]), Box::new(Reel(film.clone(), vec![], 0))).unwrap();
+        let t = Theatre::start(parts([Side::Left, Side::Right, Side::Whole]), Box::new(Reel(film.clone(), vec![], 0)), None).unwrap();
         soon("a side each", &|| is(0, 0.0) && is(1, 226.0) && hue(2).is_some());
         assert_eq!((t.doing().now, t.doing().rooms.len(), t.doing().sides.len()), (Now::Playing, 1, 2));
         // Another scene, and the sides changed while it goes on.

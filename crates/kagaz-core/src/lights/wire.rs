@@ -612,6 +612,8 @@ pub(crate) mod stand_in {
         pub when: Arc<Mutex<Vec<Instant>>>,
         /// How many milliseconds it takes to come to an order.
         pub slow: Arc<AtomicUsize>,
+        /// Asked, it says what it was before the last order.
+        pub behind: Arc<std::sync::atomic::AtomicBool>,
     }
 
     pub fn bulb(version: Version, key: Key, points: Value) -> Bulb {
@@ -621,8 +623,8 @@ pub(crate) mod stand_in {
         let weak = Arc::new(AtomicUsize::new(0));
         let told = Arc::new(Mutex::new(Vec::new()));
         let (when, slow) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-        let bulb = Bulb { at, points, weak, told, when, slow };
-        let own = Bulb { at, points: bulb.points.clone(), weak: bulb.weak.clone(), told: bulb.told.clone(), when: bulb.when.clone(), slow: bulb.slow.clone() };
+        let bulb = Bulb { at, points, weak, told, when, slow, behind: Arc::default() };
+        let own = Bulb { at, points: bulb.points.clone(), weak: bulb.weak.clone(), told: bulb.told.clone(), when: bulb.when.clone(), slow: bulb.slow.clone(), behind: bulb.behind.clone() };
         std::thread::spawn(move || {
             for tcp in l.incoming().flatten() {
                 serve(tcp, version, key, &own);
@@ -658,13 +660,14 @@ pub(crate) mod stand_in {
     }
 
     fn serve(mut tcp: TcpStream, version: Version, own: Key, bulb: &Bulb) {
-        let Bulb { points, weak, told, when, slow, .. } = bulb;
+        let Bulb { points, weak, told, when, slow, behind, .. } = bulb;
         let (mut key, mut inbox, mut buf) = (own, Vec::new(), [0u8; 4096]);
         let mut words: Option<([u8; 16], [u8; 16])> = None;
         let mut agreed = version == Version::V33;
         let mut number = 0;
         // What this side has been told of the light.
         let mut known = points.lock().unwrap().clone();
+        let mut before = known.clone();
         loop {
             let said = match take(version, &key, &mut inbox) {
                 Ok(Some(s)) => s,
@@ -701,7 +704,7 @@ pub(crate) mod stand_in {
                 }
                 word::QUERY | word::QUERY_NEW => {
                     assert!(agreed);
-                    let all = json!({ "dps": *points.lock().unwrap() }).to_string();
+                    let all = json!({ "dps": if behind.load(Ordering::Relaxed) { before.clone() } else { points.lock().unwrap().clone() } }).to_string();
                     say(&key, said.word, all.as_bytes(), false);
                 }
                 word::CONTROL | word::CONTROL_NEW => {
@@ -715,6 +718,7 @@ pub(crate) mod stand_in {
                     told.lock().unwrap().push(new.clone());
                     let now = {
                         let mut p = points.lock().unwrap();
+                        before = p.clone();
                         p.extend(new.clone());
                         p.clone()
                     };

@@ -693,7 +693,7 @@ mod tests {
             side: *side,
             light: crate::lights::Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key: KEY },
         });
-        let theatre = Theatre::start(parts.collect(), Box::new(screen)).unwrap();
+        let theatre = Theatre::start(parts.collect(), Box::new(screen), None).unwrap();
         let hue = |i: usize| -> Option<i32> {
             let p = bulbs[i].1.points.lock().unwrap();
             (p["21"] == "colour").then(|| i32::from_str_radix(&p["24"].as_str().unwrap()[..4], 16).unwrap())
