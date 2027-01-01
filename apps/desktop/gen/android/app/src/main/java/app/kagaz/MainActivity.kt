@@ -9,6 +9,8 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Rational
 import android.view.KeyEvent
 import android.view.View
@@ -52,9 +54,10 @@ class MainActivity : TauriActivity() {
    *  app was closed while its process stayed (the doorbell line runs on). */
   private external fun kagazShown()
 
-  /** And that this activity goes: one that Android opened meanwhile, as
-   *  after an update, gets the window then. */
+  /** And that this activity goes, and then that its page is cleaned up: one
+   *  that Android opened meanwhile, as after an update, gets the window then. */
   private external fun kagazGone()
+  private external fun kagazCleaned()
 
   override fun onCreate(savedInstanceState: Bundle?) {
     KagazNative.attach(this)
@@ -189,6 +192,8 @@ class MainActivity : TauriActivity() {
   override fun onDestroy() {
     kagazGone()
     super.onDestroy()
+    // The page library has sent itself a message to clean up, on this thread.
+    Handler(Looper.getMainLooper()).postDelayed({ kagazCleaned() }, 100)
   }
 
   override fun onNewIntent(intent: Intent) {

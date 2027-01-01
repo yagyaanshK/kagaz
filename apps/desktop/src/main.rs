@@ -1852,59 +1852,108 @@ fn main() {
     run()
 }
 
+/// When Android's activity has to be given the app's window anew.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct Windows {
+    /// The app's last window closed, and its process stayed.
+    closed: bool,
+    /// The activities there are to show it in.
+    activities: usize,
+    /// Those going away whose page is not cleaned up yet. That goes by the
+    /// page's name, so a new page of that name would be cleaned up with it.
+    leaving: usize,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Windows {
+    /// Something changed; whether a window is to be opened now.
+    fn after(&mut self, change: impl FnOnce(&mut Windows)) -> bool {
+        change(self);
+        let open = self.closed && self.activities > 0 && self.leaving == 0;
+        self.closed &= !open;
+        open
+    }
+    fn shown(&mut self) {
+        self.activities += 1;
+    }
+    fn gone(&mut self) {
+        self.activities = self.activities.saturating_sub(1);
+        self.leaving += 1;
+    }
+    fn cleaned(&mut self) {
+        self.leaving = self.leaving.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_window_is_opened_again_once_the_old_one_is_cleaned_up() {
+    let close = |w: &mut Windows| w.closed = true;
+    // Opened, closed, and opened again later.
+    let mut w = Windows::default();
+    assert!(!w.after(Windows::shown) && !w.after(Windows::gone) && !w.after(close) && !w.after(Windows::cleaned));
+    assert!(w.after(Windows::shown));
+    // Android opens it anew before the old one goes, as after an update.
+    assert!(!w.after(Windows::shown) && !w.after(Windows::gone) && !w.after(close));
+    assert!(w.after(Windows::cleaned));
+    // The same, told of the closing last.
+    assert!(!w.after(Windows::shown) && !w.after(Windows::gone) && !w.after(Windows::cleaned));
+    assert!(w.after(close));
+    // An activity made anew with its window kept: nothing to open.
+    assert!(!w.after(Windows::gone) && !w.after(Windows::shown) && !w.after(Windows::cleaned));
+}
+
 /// Android: closing Kagaz (swiping it away) destroys its window, which
 /// would end the app and with it the doorbell line. While the person wants
 /// to be rung, the process stays (the line's foreground service keeps it),
 /// and the next time Kagaz is opened its new activity gets a new window.
+/// Android can also open the app anew before it takes the old activity away,
+/// as after an update: the new one gets its window when the old one is gone.
 #[cfg(target_os = "android")]
 mod reopen {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::OnceLock;
+    use super::Windows;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use tauri::{AppHandle, Manager};
 
     pub static APP: OnceLock<AppHandle> = OnceLock::new();
-    /// The app's last window closed, and its process stayed.
-    static CLOSED: AtomicBool = AtomicBool::new(false);
-    /// How many of Android's activities there are for it to be shown in.
-    static ACTIVITIES: AtomicUsize = AtomicUsize::new(0);
+    static WINDOWS: Mutex<Windows> = Mutex::new(Windows { closed: false, activities: 0, leaving: 0 });
+
+    fn windows() -> MutexGuard<'static, Windows> {
+        WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// Called by MainActivity.onCreate (after the activity is registered).
     #[no_mangle]
-    pub extern "system" fn Java_app_kagaz_MainActivity_kagazShown(
-        _env: *mut std::ffi::c_void,
-        _this: *mut std::ffi::c_void,
-    ) {
-        ACTIVITIES.fetch_add(1, Ordering::SeqCst);
-        fill();
+    pub extern "system" fn Java_app_kagaz_MainActivity_kagazShown(_env: *mut c_void, _this: *mut c_void) {
+        after(Windows::shown);
     }
 
     /// Called by MainActivity.onDestroy, before its window closes.
     #[no_mangle]
-    pub extern "system" fn Java_app_kagaz_MainActivity_kagazGone(
-        _env: *mut std::ffi::c_void,
-        _this: *mut std::ffi::c_void,
-    ) {
-        let _ = ACTIVITIES.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    pub extern "system" fn Java_app_kagaz_MainActivity_kagazGone(_env: *mut c_void, _this: *mut c_void) {
+        after(Windows::gone);
+    }
+
+    /// And once its page has been cleaned up.
+    #[no_mangle]
+    pub extern "system" fn Java_app_kagaz_MainActivity_kagazCleaned(_env: *mut c_void, _this: *mut c_void) {
+        after(Windows::cleaned);
     }
 
     /// Whether an activity is there though the last window has closed.
-    /// Android can open the app anew before it takes the old activity away,
-    /// as after an update: the new one is then without a window, a blank page.
     pub fn empty_activity() -> bool {
-        ACTIVITIES.load(Ordering::SeqCst) > 0
+        windows().activities > 0
     }
 
     /// The last window has closed and the process stays.
     pub fn closed() {
-        CLOSED.store(true, Ordering::SeqCst);
-        if empty_activity() {
-            fill();
-        }
+        after(|w| w.closed = true);
     }
 
-    /// Gives the activity on the screen the app's window, if that had closed.
-    fn fill() {
-        if !CLOSED.swap(false, Ordering::SeqCst) {
+    fn after(change: impl FnOnce(&mut Windows)) {
+        if !windows().after(change) {
             return;
         }
         let Some(app) = APP.get().cloned() else {
