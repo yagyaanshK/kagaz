@@ -42,6 +42,9 @@ const HOP: usize = RATE / 50;
 /// Near to red ([`RED_NEAR`]) a hue turns no faster than this a second: to red
 /// and away again then takes over half a second.
 const RED_TURN: f32 = 90.0;
+/// How much of its time to follow a change a light takes when the sound
+/// rises.
+const RISE: f32 = 0.1;
 
 /// How the lights feel, from the calmest to the strongest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,9 +118,9 @@ impl Mood {
     fn bounds(self) -> Bounds {
         match self {
             // Candle to gold.
-            Mood::Relaxed => Bounds { hues: Hues { path: [24.0, 35.0, 46.0], bands: [24.0, 35.0, 46.0] }, colour: 600, bright: (350.0, 600.0), rest: 380.0, turn: 6.0, glide: 60.0, ease: 1.2 },
+            Mood::Relaxed => Bounds { hues: Hues { path: [24.0, 35.0, 46.0], bands: [24.0, 35.0, 46.0] }, colour: 600, bright: (350.0, 600.0), rest: 380.0, turn: 6.0, glide: 60.0, ease: 0.8 },
             // Teal, violet, pink.
-            Mood::Party => Bounds { hues: Hues { path: [170.0, 242.5, 315.0], bands: [315.0, 170.0, 265.0] }, colour: 800, bright: (300.0, 800.0), rest: 380.0, turn: 60.0, glide: 300.0, ease: 0.5 },
+            Mood::Party => Bounds { hues: Hues { path: [170.0, 242.5, 315.0], bands: [315.0, 170.0, 265.0] }, colour: 800, bright: (300.0, 800.0), rest: 380.0, turn: 90.0, glide: 600.0, ease: 0.25 },
             // Green, blue, hot pink.
             Mood::Rave => Bounds { hues: Hues { path: [120.0, 220.0, 320.0], bands: [320.0, 120.0, 230.0] }, colour: 1000, bright: (150.0, 1000.0), rest: 380.0, turn: 200.0, glide: 1600.0, ease: 0.12 },
         }
@@ -434,7 +437,9 @@ impl Lamp {
         let (hue, bright) = if h.quiet { rest(&b) } else { (hue, b.bright.0 + (b.bright.1 - b.bright.0) * loud) };
         let near = |ease: f32| 1.0 - (-STEP / ease).exp();
         self.to.0 += (hue - self.to.0) * near(ease);
-        self.to.1 += (bright - self.to.1) * near(b.ease);
+        // Up at once, down gently: a beat is seen when it is heard. How fast
+        // the light itself goes stays within the bounds below.
+        self.to.1 += (bright - self.to.1) * near(if bright > self.to.1 { b.ease * RISE } else { b.ease });
         // The bounds, whatever came before. Coming from other colours a light
         // glides over at Party's pace, never jumps.
         let outside = |v: f32, (lo, hi): (f32, f32)| v < lo - 0.5 || v > hi + 0.5;
@@ -937,6 +942,27 @@ mod tests {
         assert!(b[0].hues.ends().0 >= 20.0 && b[0].hues.ends().1 <= 50.0);
     }
 
+    /// How long after the sound jumps a light has visibly moved (5% of full),
+    /// and how far it goes along with a beat twice a second.
+    fn answer(look: &Look) -> (f32, f32) {
+        let at = |v: f32| Heard { quiet: false, level: v, bands: [v; 3], pitch: 7.0 + v };
+        let mut show = Show::new(1, look);
+        let low = (0..1000).map(|_| show.step(&at(0.0), look)[0]).last().unwrap().bright;
+        let soon = (0..500).position(|_| show.step(&at(1.0), look)[0].bright >= low + 50).unwrap();
+        let mut show = Show::new(1, look);
+        let beat: Vec<u16> = (0..2000).map(|i| show.step(&at((-((i % 25) as f32) * STEP * 8.0).exp()), look)[0].bright).skip(1000).collect();
+        let swing: Vec<f32> = beat.chunks(50).map(|c| (c.iter().max().unwrap() - c.iter().min().unwrap()) as f32).collect();
+        (soon as f32 * STEP, swing.iter().sum::<f32>() / swing.len() as f32)
+    }
+    #[test]
+    fn a_beat_is_seen_when_it_is_heard() {
+        for (mood, by, far) in [(Mood::Relaxed, 1.0, 12.0), (Mood::Party, 0.15, 100.0), (Mood::Rave, 0.05, 200.0)] {
+            let (soon, swing) = answer(&plain(Style::Pitch, mood));
+            println!("{mood:?}: after {soon:.2} s, {swing:.0} of 1000 with the beat");
+            assert!(soon <= by && swing >= far, "{mood:?} {soon} {swing}");
+        }
+    }
+
     #[test]
     fn it_moves_with_the_sound_and_rests_without() {
         for mood in MOODS {
@@ -1025,6 +1051,9 @@ mod tests {
             assert_eq!((&p["20"], &p["21"]), (&json!(true), &json!("colour")));
         }
         assert!(colours.len() > 4, "it moved: {}", colours.len());
+        let orders = bulbs[0].told.lock().unwrap().len();
+        println!("{orders} orders in 3 s");
+        assert!(orders > 18, "one that answers at once is told more than five times a second: {orders}");
         let d = m.doing();
         assert_eq!(d.lights.iter().map(|l| l.1).collect::<Vec<_>>(), [Standing::Playing, Standing::Playing, Standing::Playing, Standing::Plain]);
         assert!(!d.quiet);

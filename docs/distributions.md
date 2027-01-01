@@ -67,6 +67,8 @@ and Daylight reach lights through their account too.
 **1.18.0** carries what the Wipro sign-in needs, so it works from the app alone,
 brings that sign-in to Android, keeps a removed light removed, and has Home by
 room ([home.md](home.md)).
+**1.19.0** brings Music to Android, with the microphone or the phone's own sound,
+and has lights answer the music sooner on every device.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

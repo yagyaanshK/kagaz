@@ -283,6 +283,8 @@ pub struct Link {
     number: u32,
     inbox: Vec<u8>,
     used: Instant,
+    /// Orders pushed and not answered yet.
+    waiting: usize,
 }
 
 impl Link {
@@ -309,7 +311,7 @@ impl Link {
         let tcp = TcpStream::connect_timeout(&at, WAIT).map_err(|_| Trouble::Away)?;
         tcp.set_nodelay(true).ok();
         tcp.set_write_timeout(Some(WAIT)).ok();
-        let mut l = Link { tcp, id: id.to_string(), version, key: *key, number: 0, inbox: Vec::new(), used: Instant::now() };
+        let mut l = Link { tcp, id: id.to_string(), version, key: *key, number: 0, inbox: Vec::new(), used: Instant::now(), waiting: 0 };
         if version != Version::V33 {
             l.agree()?;
         }
@@ -410,13 +412,22 @@ impl Link {
     /// Tells it without waiting for its answer, for changes that follow one
     /// another fast. Brings what it said of itself since the last time.
     pub fn push(&mut self, points: &Points) -> Result<Points, Trouble> {
-        self.order(points)?;
+        let word = self.order(points)?;
+        self.waiting += 1;
         let mut heard = Points::new();
         let end = Instant::now() + Duration::from_millis(1);
         while let Some(s) = self.next(end)? {
+            if s.word == word {
+                self.waiting = self.waiting.saturating_sub(1);
+            }
             heard.extend(points_in(&s.body).unwrap_or_default());
         }
         Ok(heard)
+    }
+
+    /// How many pushed orders the light had not answered at the last look.
+    pub fn unanswered(&self) -> usize {
+        self.waiting
     }
 
     /// Sends the order; the word its answer will have.

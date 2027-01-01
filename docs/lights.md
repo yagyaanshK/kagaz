@@ -364,8 +364,12 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   | Its own colours | candle to gold | teal, violet, pink | green, blue, hot pink |
   | Strength of colour | 60% | 80% | 100% |
   | Its own brightness | 35 to 60% | 30 to 80% | 15 to 100% |
-  | Hue turns at most, a second | 6 degrees | 60 | 200 |
-  | Brightness changes at most, a second | 6% | 30% | 160% |
+  | Hue turns at most, a second | 6 degrees | 90 | 200 |
+  | Brightness changes at most, a second | 6% | 60% | 160% |
+  | Goes along with a beat (two a second) | 1 to 2% | 13% | 23% |
+
+  A light brightens as soon as the sound rises and fades more gently after it,
+  so a beat is seen when it is heard.
 
   In all of them a light brightens (by a tenth or more) at most twice a second,
   under the three of WCAG 2.3.1; nothing flashes on a beat; and changing the
@@ -376,8 +380,9 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   warning and is never remembered: it is chosen anew each time. The bounds are
   for each light and lower the risk; they do not make Rave safe for someone
   sensitive to light.
-- **Sending.** A thread and a connection for each light, at most five orders a
-  second, not waiting for answers. A light out of reach is tried again every
+- **Sending.** A thread and a connection for each light, at most ten orders a
+  second, not waiting for answers; five to one with more than two orders not
+  answered yet, as on a weak Wi-Fi. A light out of reach is tried again every
   two seconds.
 - **Putting back.** How each light stood is read before the first order,
   written back at the end and read again to see that it took. If the light does
@@ -441,8 +446,10 @@ changing a light holds for both (`lights/seat.rs`).
   every bulb back as it was at the end. On a weak Wi-Fi (answers after 0.2 to
   1.7 seconds) an earlier version left three bulbs in the music's colour; the
   repeated tries made for that are tested against a pretend light only.
-- Music on Android has been tried on the page with pretend lights and compiled
-  for the phone; listening on a real phone is not tried yet.
+- Music on a real phone (Android 17) with the owner's bulbs: both the microphone
+  and the phone's own sound are heard, one can be changed for the other while it
+  goes on, and the lights go on with the phone locked. They were slow to answer;
+  the quicker answer made for that has been measured on made-up beats only.
 - Daylight on the same four: bulbs that are off stay off, one switched on
   takes the tone of the moment, one changed by hand is paused until Resume, and
   at a made-up sunrise all come on at their dimmest amber and begin to turn.

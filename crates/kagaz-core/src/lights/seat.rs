@@ -15,8 +15,12 @@ use std::time::{Duration, Instant};
 
 /// A show's step, in seconds.
 pub(super) const STEP: f32 = 0.02;
-/// Between two orders to one light.
-const EVERY: Duration = Duration::from_millis(200);
+/// Between two orders to one light that keeps up with them.
+const EVERY: Duration = Duration::from_millis(100);
+/// And to one that does not, as on a weak Wi-Fi: with more than `BEHIND`
+/// orders not answered yet, more would only wait in line.
+const SLOWER: Duration = Duration::from_millis(200);
+const BEHIND: usize = 2;
 
 /// The least time between two brightenings of a light, in seconds.
 const APART: f32 = 0.6;
@@ -252,7 +256,8 @@ impl<T: Send + Sync + 'static> Seat<T> {
                     self.stands(Standing::Playing);
                 }
             }
-            sleep(EVERY.saturating_sub(round.elapsed()));
+            let every = if link.unanswered() > BEHIND { SLOWER } else { EVERY };
+            sleep(every.saturating_sub(round.elapsed()));
         }
         self.stands(Standing::Leaving);
         self.put_back(&mut link, n, was)?;
