@@ -353,6 +353,8 @@ pub struct Room {
 pub struct Doing {
     pub rooms: Vec<Room>,
     pub lights: Vec<(String, Standing)>,
+    /// How long each takes to answer, in milliseconds, once that is known.
+    pub answers: Vec<(String, u16)>,
     /// Those that show one side only.
     pub sides: Vec<(String, Side)>,
     pub now: Now,
@@ -438,7 +440,7 @@ impl Theatre {
             }
         }
         let (now, tints) = *held(&self.shared.seen);
-        Doing { rooms, lights: self.shared.stage.lights(), sides, now, tints }
+        Doing { rooms, lights: self.shared.stage.lights(), answers: self.shared.stage.answers(), sides, now, tints }
     }
     /// Why it ended, when nobody here stopped it.
     pub fn why(&self) -> Option<String> {
@@ -520,12 +522,14 @@ fn watch(shared: &Shared, mut pictures: Box<dyn Pictures>) {
         let (now, tints) = *held(&shared.seen);
         // As many steps as time has gone by, whatever the sleeping made of it;
         // after a computer's sleep not all of the night's.
-        let due = (start.elapsed().as_secs_f32() / STEP) as u64;
+        Stage::in_step(&seats, |own| held(&own.room).0.clone());
+        let time = Instant::now();
+        let due = (time.duration_since(start).as_secs_f32() / STEP) as u64;
         for _ in 0..(due - steps).min(25) {
             for seat in &seats {
                 let (_, look, side) = held(&seat.own.room).clone();
                 let shade = held(&seat.own.lamp).step(now, tints.of(side), &look);
-                seat.tell(shade);
+                seat.tell(time, shade);
             }
         }
         steps = due;

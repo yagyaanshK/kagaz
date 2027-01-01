@@ -613,6 +613,20 @@ const KagazLights = (() => {
     const same = of.every((r) => r.mood === of[0].mood);
     return ` \u00b7 ${same ? name(of[0].mood) : of.map((r) => `${roomTitle(r.room)}: ${name(r.mood)}`).join(", ")}`;
   }
+  // How soon a light answers, once Kagaz has seen it. Those of a room wait for
+  // its slowest, but not for one slower than this (seat.rs, LATE).
+  const LATE = 300;
+  function answerWords(now, l) {
+    const ms = ((now && now.answers) || []).filter(([id]) => id === l.id).map(([, t]) => t)[0];
+    if (ms === undefined) return "";
+    return ms > LATE ? `Answers in ${ms} ms, too slow for the others to wait for` : `Answers in ${ms} ms`;
+  }
+  function answerLine(l) {
+    const words = el("span", "light-words", l.name), line = el("span", "small muted light-answer");
+    words.appendChild(line);
+    words._dress = (now) => { line.textContent = answerWords(now, l); };
+    return words;
+  }
   function musicWords(now) {
     const playing = now.lights.filter(([, s]) => s === "playing").length;
     const gone = now.lights.filter(([, s]) => s === "away").length;
@@ -788,9 +802,9 @@ const KagazLights = (() => {
       source.hidden = source.children.length < 2; // an older phone has only its microphone
       const sourceNote = el("p", "small muted light-music-note");
       block("Listen to", source, sourceNote);
-      const row = (name, on, change) => {
+      const row = (words, name, on, change) => {
         const r = el("label", "light-music-row");
-        r.append(el("span", "light-words", name), toggle(on, name, change));
+        r.append(words, toggle(on, name, change));
         return r;
       };
       // Each room: its mood, or Off, and which of its lights.
@@ -801,7 +815,8 @@ const KagazLights = (() => {
         moodNote.setAttribute("aria-live", "polite");
         const which = el("details", "light-music-which"), summary = el("summary", "");
         const list = el("div", "light-music-lights");
-        for (const l of inside) list.appendChild(row(l.name, !p.out.has(l.id), (v) => { if (v) p.out.delete(l.id); else p.out.add(l.id); changed(); }));
+        const answers = inside.map(answerLine);
+        inside.forEach((l, i) => list.appendChild(row(answers[i], l.name, !p.out.has(l.id), (v) => { if (v) p.out.delete(l.id); else p.out.add(l.id); changed(); })));
         which.append(summary, list);
         // Its colours, and below them which sounds get which.
         const palettes = el("div", "light-picks light-palettes");
@@ -853,6 +868,7 @@ const KagazLights = (() => {
             b.firstChild.style.background = l ? hues(l) : blocksOf(p.own);
           }
           each.forEach((s, i) => setSlider(s, p.own[i]));
+          answers.forEach((a) => a._dress(shows.music));
           ends.replaceChildren(...(pick.style === "bands" ? ["Bass", "Mids", "Treble"] : ["Low sounds", "High sounds"]).map((w) => el("span", "", w)));
           if (!colours.hidden) scale();
           const m = MOODS.find(([id]) => id === p.mood), n = inside.length - p.out.size;
@@ -989,9 +1005,10 @@ const KagazLights = (() => {
         const brightness = sheetBrightness(several ? `Brightness in ${title}` : "Brightness", p, changed);
         // Which side of the picture each light shows.
         const which = el("details", "light-music-which"), summary = el("summary", ""), list = el("div", "light-music-lights");
-        const tabs = inside.map((l) => {
+        const answers = inside.map(answerLine);
+        const tabs = inside.map((l, i) => {
           const t = sheetTabs(`What ${l.name} shows`, SIDES, p.sides, l.id, changed), line = el("div", "light-side");
-          line.append(el("span", "light-words", l.name), t);
+          line.append(answers[i], t);
           list.appendChild(line);
           return t;
         });
@@ -1012,6 +1029,7 @@ const KagazLights = (() => {
           brightness.box.hidden = which.hidden = !f;
           feel._dress();
           tabs.forEach((t) => t._dress());
+          answers.forEach((a) => a._dress(shows.theatre));
           setSlider(brightness.slider, p.bright);
           feelNote.textContent = f ? f[2] : "Its lights stay as they are.";
           summary.textContent = n !== inside.length ? `${n} of ${inside.length} lights` : n === 1 ? "Side of the picture" : n === 2 ? "Both lights" : `All ${n} lights`;

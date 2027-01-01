@@ -10,6 +10,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -274,6 +275,73 @@ fn since_epoch() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// An order pushed to a light, until it answers.
+struct Order {
+    at: Instant,
+    points: Points,
+    /// The light has shown it, and only its answer is still to come.
+    shown: bool,
+}
+
+/// Of how many orders a light's usual answer time is made, and from how many on.
+const LAGS: usize = 16;
+const LAGS_LEAST: usize = 4;
+/// An order with no answer for this long will not get one.
+const LOST: Duration = Duration::from_secs(1);
+
+/// The orders a light has not answered, and how long it took for the others.
+#[derive(Default)]
+struct Orders {
+    open: VecDeque<Order>,
+    lags: VecDeque<Duration>,
+}
+
+impl Orders {
+    fn sent(&mut self, points: &Points, now: Instant) {
+        // Nothing was ordered for a while, so what is open now was lost: it
+        // must not be taken for what the next answers belong to.
+        if self.open.back().is_some_and(|o| now - o.at >= LOST) {
+            self.open.clear();
+        }
+        // And with orders all the time, a light that only shows them.
+        while self.open.front().is_some_and(|o| o.shown && now - o.at >= LOST) {
+            self.open.pop_front();
+        }
+        self.open.push_back(Order { at: now, points: points.clone(), shown: false });
+    }
+    /// It tells everyone how it is now. That says which order it has come to,
+    /// so those before it that are still open have been passed over.
+    fn shows(&mut self, now_is: &Points, now: Instant) {
+        let is = |o: &Order| {
+            let mut said = o.points.iter().filter_map(|(k, v)| now_is.get(k).map(|n| n == v)).peekable();
+            !o.shown && said.peek().is_some() && said.all(|same| same)
+        };
+        let Some(i) = self.open.iter().position(is) else { return };
+        self.open[i].shown = true;
+        self.took(now - self.open[i].at);
+        let mut at = 0;
+        self.open.retain(|o| (o.shown || at >= i, at += 1).0);
+    }
+    /// It answers the oldest order.
+    fn answers(&mut self, now: Instant) {
+        if let Some(o) = self.open.pop_front().filter(|o| !o.shown) {
+            self.took(now - o.at);
+        }
+    }
+    fn took(&mut self, lag: Duration) {
+        if self.lags.len() == LAGS {
+            self.lags.pop_front();
+        }
+        self.lags.push_back(lag);
+    }
+    /// The middle one of the last: a single late one does not count.
+    fn lag(&self) -> Option<Duration> {
+        let mut l: Vec<Duration> = self.lags.iter().copied().collect();
+        l.sort_unstable();
+        (l.len() >= LAGS_LEAST).then(|| l[l.len() / 2])
+    }
+}
+
 /// An open connection to one light.
 pub struct Link {
     tcp: TcpStream,
@@ -283,8 +351,8 @@ pub struct Link {
     number: u32,
     inbox: Vec<u8>,
     used: Instant,
-    /// Orders pushed and not answered yet.
-    waiting: usize,
+    /// Those pushed, for [`Link::push`].
+    orders: Orders,
 }
 
 impl Link {
@@ -311,7 +379,7 @@ impl Link {
         let tcp = TcpStream::connect_timeout(&at, WAIT).map_err(|_| Trouble::Away)?;
         tcp.set_nodelay(true).ok();
         tcp.set_write_timeout(Some(WAIT)).ok();
-        let mut l = Link { tcp, id: id.to_string(), version, key: *key, number: 0, inbox: Vec::new(), used: Instant::now(), waiting: 0 };
+        let mut l = Link { tcp, id: id.to_string(), version, key: *key, number: 0, inbox: Vec::new(), used: Instant::now(), orders: Orders::default() };
         if version != Version::V33 {
             l.agree()?;
         }
@@ -410,24 +478,39 @@ impl Link {
     }
 
     /// Tells it without waiting for its answer, for changes that follow one
-    /// another fast. Brings what it said of itself since the last time.
-    pub fn push(&mut self, points: &Points) -> Result<Points, Trouble> {
-        let word = self.order(points)?;
-        self.waiting += 1;
+    /// another fast. [`Link::hear`] takes the answers.
+    pub fn push(&mut self, points: &Points) -> Result<(), Trouble> {
+        self.order(points)?;
+        self.orders.sent(points, Instant::now());
+        Ok(())
+    }
+
+    /// Listens until `end`, and brings what the light said of itself. How long
+    /// it took to answer what was pushed is measured here, so it has to be
+    /// listening when the answer comes.
+    pub fn hear(&mut self, end: Instant) -> Result<Points, Trouble> {
         let mut heard = Points::new();
-        let end = Instant::now() + Duration::from_millis(1);
         while let Some(s) = self.next(end)? {
-            if s.word == word {
-                self.waiting = self.waiting.saturating_sub(1);
+            let now = Instant::now();
+            if let Some(p) = points_in(&s.body) {
+                self.orders.shows(&p, now);
+                heard.extend(p);
             }
-            heard.extend(points_in(&s.body).unwrap_or_default());
+            if matches!(s.word, word::CONTROL | word::CONTROL_NEW) {
+                self.orders.answers(now);
+            }
         }
         Ok(heard)
     }
 
-    /// How many pushed orders the light had not answered at the last look.
+    /// How many pushed orders the light has not come to yet.
     pub fn unanswered(&self) -> usize {
-        self.waiting
+        self.orders.open.iter().filter(|o| !o.shown).count()
+    }
+
+    /// How long the light takes to answer, as a rule; None until it is known.
+    pub fn lag(&self) -> Option<Duration> {
+        self.orders.lag()
     }
 
     /// Sends the order; the word its answer will have.
@@ -485,6 +568,10 @@ pub(crate) mod stand_in {
         pub weak: Arc<AtomicUsize>,
         /// Every order it was given.
         pub told: Arc<Mutex<Vec<Points>>>,
+        /// And when it came to each.
+        pub when: Arc<Mutex<Vec<Instant>>>,
+        /// How many milliseconds it takes to come to an order.
+        pub slow: Arc<AtomicUsize>,
     }
 
     pub fn bulb(version: Version, key: Key, points: Value) -> Bulb {
@@ -493,13 +580,15 @@ pub(crate) mod stand_in {
         let points = Arc::new(Mutex::new(points.as_object().unwrap().clone()));
         let weak = Arc::new(AtomicUsize::new(0));
         let told = Arc::new(Mutex::new(Vec::new()));
-        let (p, w, t) = (points.clone(), weak.clone(), told.clone());
+        let (when, slow) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+        let bulb = Bulb { at, points, weak, told, when, slow };
+        let own = Bulb { at, points: bulb.points.clone(), weak: bulb.weak.clone(), told: bulb.told.clone(), when: bulb.when.clone(), slow: bulb.slow.clone() };
         std::thread::spawn(move || {
             for tcp in l.incoming().flatten() {
-                serve(tcp, version, key, &p, &w, &t);
+                serve(tcp, version, key, &own);
             }
         });
-        Bulb { at, points, weak, told }
+        bulb
     }
 
     fn answer(version: Version, key: &Key, number: u32, word: u32, said: &[u8], label: bool) -> Vec<u8> {
@@ -528,7 +617,8 @@ pub(crate) mod stand_in {
         out
     }
 
-    fn serve(mut tcp: TcpStream, version: Version, own: Key, points: &Mutex<Points>, weak: &AtomicUsize, told: &Mutex<Vec<Points>>) {
+    fn serve(mut tcp: TcpStream, version: Version, own: Key, bulb: &Bulb) {
+        let Bulb { points, weak, told, when, slow, .. } = bulb;
         let (mut key, mut inbox, mut buf) = (own, Vec::new(), [0u8; 4096]);
         let mut words: Option<([u8; 16], [u8; 16])> = None;
         let mut agreed = version == Version::V33;
@@ -580,6 +670,8 @@ pub(crate) mod stand_in {
                         assert!(said.body.starts_with(version.label()));
                     }
                     let new = points_in(&said.body).unwrap();
+                    std::thread::sleep(Duration::from_millis(slow.load(Ordering::Relaxed) as u64));
+                    when.lock().unwrap().push(Instant::now());
                     told.lock().unwrap().push(new.clone());
                     let now = {
                         let mut p = points.lock().unwrap();
@@ -649,6 +741,54 @@ mod tests {
         }
         let mut junk = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         assert!(take(Version::V35, &KEY, &mut junk).is_err());
+    }
+
+    #[test]
+    fn a_light_s_answer_time_is_measured_even_if_it_passes_orders_over() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let order = |n: u64| json!({ "24": n.to_string() }).as_object().unwrap().clone();
+        // Says it shows each, answers each; only shows; only answers.
+        for (shows, answers) in [(true, true), (true, false), (false, true)] {
+            let mut o = Orders::default();
+            for n in 0..30 {
+                let at = start + ms(100 * n);
+                o.sent(&order(n), at);
+                if shows {
+                    o.shows(&order(n), at + ms(40));
+                }
+                if answers {
+                    o.answers(at + ms(45));
+                }
+                assert_eq!(o.lag().is_some(), n >= 3);
+            }
+            assert_eq!(o.lag(), Some(ms(if shows { 40 } else { 45 })));
+            assert!(o.open.len() <= 11, "{}", o.open.len());
+        }
+        // Three orders on their way at any time, and every fifth passed over.
+        let mut o = Orders::default();
+        for n in 0..60 {
+            let at = start + ms(100 * n);
+            o.sent(&order(n), at);
+            if let Some(m) = n.checked_sub(2).filter(|m| m % 5 != 0) {
+                o.shows(&order(m), at + ms(50));
+                o.answers(at + ms(51));
+            }
+        }
+        assert_eq!(o.lag(), Some(ms(250)));
+        // A light that only answers and passed one over is right again after a pause.
+        let mut o = Orders::default();
+        for n in 0..60 {
+            let at = start + ms(100 * n + if n < 30 { 0 } else { 1500 });
+            o.sent(&order(n), at);
+            if n != 7 {
+                o.answers(at + ms(30));
+            }
+            if n == 29 {
+                assert_eq!(o.lag(), Some(ms(130)));
+            }
+        }
+        assert_eq!(o.lag(), Some(ms(30)));
     }
 
     #[test]

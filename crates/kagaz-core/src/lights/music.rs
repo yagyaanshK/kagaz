@@ -516,6 +516,8 @@ pub struct Doing {
     pub source: Source,
     pub rooms: Vec<Room>,
     pub lights: Vec<(String, Standing)>,
+    /// How long each takes to answer, in milliseconds, once that is known.
+    pub answers: Vec<(String, u16)>,
     /// Nothing is playing (or nothing reaches the microphone).
     pub quiet: bool,
     /// The app that plays lets no other hear it (on a phone).
@@ -606,7 +608,7 @@ impl Music {
                 rooms.push(Room { room, look });
             }
         }
-        Doing { source: self.shared.source, rooms, lights: self.shared.stage.lights(), quiet: h.quiet, kept: self.shared.sound.kept.load(Ordering::Relaxed), level: h.level }
+        Doing { source: self.shared.source, rooms, lights: self.shared.stage.lights(), answers: self.shared.stage.answers(), quiet: h.quiet, kept: self.shared.sound.kept.load(Ordering::Relaxed), level: h.level }
     }
 
     /// Why it ended, when nobody here stopped it.
@@ -668,12 +670,14 @@ fn conduct(shared: &Shared) {
         // Each light's turn among those of its room.
         let rooms: Vec<(String, Look)> = seats.iter().map(|s: &Arc<Seat<Player>>| held(&s.own.room).clone()).collect();
         let turn = |i: usize| (rooms[..i].iter().filter(|r| r.0 == rooms[i].0).count(), rooms.iter().filter(|r| r.0 == rooms[i].0).count());
+        Stage::in_step(&seats, |own| held(&own.room).0.clone());
+        let time = Instant::now();
         for heard in now {
             *held(&shared.heard) = heard;
             for (i, seat) in seats.iter().enumerate() {
                 let (at, of) = turn(i);
                 let shade = held(&seat.own.lamp).step(&heard, &rooms[i].1, at, of);
-                seat.tell(shade);
+                seat.tell(time, shade);
             }
         }
     }

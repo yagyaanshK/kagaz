@@ -14,7 +14,7 @@ function music(kept, rooms = [], more, OS = 'gnome') {
     OS, rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]), through: new Map(),
     localStorage: { getItem: () => kept, setItem() {} },
   };
-  return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; }, from: (l) => { shows.music_from = l; } });', context);
+  return vm.runInNewContext(source + '\n({ musicKept, answerWords, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; }, from: (l) => { shows.music_from = l; } });', context);
 }
 const plain = (v) => JSON.parse(JSON.stringify(v));
 const now = (more) => ({ source: 'computer', quiet: false, rooms: [], lights: [['a', 'playing'], ['b', 'playing']], ...more });
@@ -104,4 +104,11 @@ test('a phone starts with its microphone, and speaks of itself', () => {
   assert.equal(own.musicKept().source, 'computer');
   own.from(['microphone']);
   assert.equal(own.musicKept().source, 'microphone');
+});
+
+test('each light says how soon it answers, once that is known', () => {
+  const { answerWords } = music(null), on = now({ answers: [['a', 42], ['b', 420]] });
+  assert.equal(answerWords(on, { id: 'a' }), 'Answers in 42 ms');
+  assert.match(answerWords(on, { id: 'b' }), /^Answers in 420 ms, too slow/);
+  assert.deepEqual([answerWords(on, { id: 'c' }), answerWords(now(), { id: 'a' }), answerWords(null, { id: 'a' })], ['', '', '']);
 });

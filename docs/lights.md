@@ -384,6 +384,15 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   second, not waiting for answers; five to one with more than two orders not
   answered yet, as on a weak Wi-Fi. A light out of reach is tried again every
   two seconds.
+- **In step.** All lights of a show are told on one clock, ten ticks a second,
+  each what there was to show at that tick. Kagaz measures how long each takes
+  to answer (the middle of its last 16) and holds the quick ones back until the
+  slowest of their room has answered too, by 150 ms at most; rooms do not wait
+  for each other. A light that takes more than 300 ms is not waited for. The
+  sheet shows each light's time. What this cannot even out: an answer that is
+  late just once, and how long a light itself takes to fade to a new colour,
+  which it does not say. Two pretend lights that answer after 10 and 80 ms
+  change within a few milliseconds of each other; real ones have not been tried.
 - **Putting back.** How each light stood is read before the first order,
   written back at the end and read again to see that it took. If the light does
   not answer, as on a weak Wi-Fi, it is tried again for 40 seconds (8 when
