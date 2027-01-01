@@ -613,13 +613,15 @@ const KagazLights = (() => {
     const same = of.every((r) => r.mood === of[0].mood);
     return ` \u00b7 ${same ? name(of[0].mood) : of.map((r) => `${roomTitle(r.room)}: ${name(r.mood)}`).join(", ")}`;
   }
-  // How soon a light answers, once Kagaz has seen it. Those of a room wait for
-  // its slowest, but not for one slower than this (seat.rs, LATE).
-  const LATE = 300;
+  // How soon a light answers, once Kagaz has seen it, and whether the others of
+  // its room wait for it (seat.rs).
   function answerWords(now, l) {
-    const ms = ((now && now.answers) || []).filter(([id]) => id === l.id).map(([, t]) => t)[0];
-    if (ms === undefined) return "";
-    return ms > LATE ? `Answers in ${ms} ms, too slow for the others to wait for` : `Answers in ${ms} ms`;
+    if (!now) return "";
+    if (now.lights.some(([id, s]) => id === l.id && s === "away")) return "Not reachable. Trying again\u2026";
+    const a = (now.answers || []).find((a) => a.id === l.id);
+    if (!a) return "";
+    if (a.ms === null) return "Not answering just now";
+    return `Answers in ${a.ms} ms${a.late ? ", too slow for the others to wait for" : ""}`;
   }
   function answerLine(l) {
     const words = el("span", "light-words", l.name), line = el("span", "small muted light-answer");

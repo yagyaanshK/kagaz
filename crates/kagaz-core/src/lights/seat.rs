@@ -28,10 +28,11 @@ const TICK: Duration = Duration::from_millis(100);
 const SLOWER: u32 = 2;
 const BEHIND: usize = 2;
 
-/// The longest a light is held back for a slower one of its room.
-const HELD: Duration = Duration::from_millis(150);
-/// A light that takes longer than this to answer is not waited for.
-const LATE: Duration = Duration::from_millis(300);
+/// The longest a light is held back for a slower one of its room, and by how
+/// much a light may be slower than most there for them to wait for it.
+const HELD: Duration = Duration::from_millis(100);
+/// A light silent for this long is connected to anew.
+const GONE: Duration = Duration::from_secs(6);
 /// How fast that may change, from one order to the next: not to be seen.
 const SLIDE: Duration = Duration::from_millis(4);
 /// How long what was to be shown is remembered: longer than `HELD` and a tick.
@@ -40,11 +41,31 @@ const KEPT: Duration = Duration::from_millis(600);
 const SURE: Duration = Duration::from_millis(5);
 
 /// How long each light is to be held back, by its room and its answer time:
-/// until the slowest of its room has answered too. One whose time is not known
-/// is neither waited for nor held.
-fn holds(lights: &[(String, Option<Duration>)]) -> Vec<Duration> {
-    let slowest = |room: &str| lights.iter().filter(|l| l.0 == room).filter_map(|l| l.1).filter(|l| *l <= LATE).max().unwrap_or_default();
-    lights.iter().map(|(room, lag)| lag.map_or(Duration::ZERO, |l| slowest(room).saturating_sub(l).min(HELD))).collect()
+/// until the slowest of its room has answered too. None for one that is too
+/// slow to be waited for (waiting would delay all and it would still be late).
+/// One whose time is not known is neither waited for nor held.
+fn holds(lights: &[(String, Option<Duration>)]) -> Vec<Option<Duration>> {
+    let of = |room: &str| {
+        let mut l: Vec<Duration> = lights.iter().filter(|l| l.0 == room).filter_map(|l| l.1).collect();
+        l.sort_unstable();
+        let most = l.get(l.len().saturating_sub(1) / 2).map_or(HELD, |middle| *middle + HELD);
+        (most, l.into_iter().rfind(|l| *l <= most).unwrap_or_default())
+    };
+    lights.iter().map(|(room, lag)| {
+        let Some(lag) = *lag else { return Some(Duration::ZERO) };
+        let (most, slowest) = of(room);
+        (lag <= most).then(|| slowest.saturating_sub(lag).min(HELD))
+    }).collect()
+}
+
+/// How a light that takes part answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Answer {
+    pub id: String,
+    /// How long it takes, in milliseconds; None when it has fallen silent.
+    pub ms: Option<u16>,
+    /// Too slow for the others of its room to wait for it.
+    pub late: bool,
 }
 
 /// The least time between two brightenings of a light, in seconds.
@@ -146,8 +167,11 @@ pub(super) struct Seat<T> {
     want: Mutex<VecDeque<(Instant, Shade)>>,
     /// How long it takes to answer, once that is known.
     lag: Mutex<Option<Duration>>,
-    /// How long it is to be held back, for the others of its room.
-    hold: Mutex<Duration>,
+    /// It was told something and says nothing.
+    silent: AtomicBool,
+    /// How long it is to be held back, for the others of its room; None when
+    /// they do not wait for it.
+    hold: Mutex<Option<Duration>>,
     leave: AtomicBool,
     /// Someone waits for it to be out: little time to put it back.
     hurry: AtomicBool,
@@ -181,7 +205,8 @@ impl<T: Send + Sync + 'static> Seat<T> {
             clock,
             want: Mutex::default(),
             lag: Mutex::new(None),
-            hold: Mutex::new(Duration::ZERO),
+            silent: AtomicBool::new(false),
+            hold: Mutex::new(Some(Duration::ZERO)),
             leave: AtomicBool::new(false),
             hurry: AtomicBool::new(false),
             out: AtomicBool::new(false),
@@ -220,6 +245,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
         *held(&self.standing) = s;
         if s != Standing::Playing {
             *held(&self.lag) = None;
+            self.silent.store(false, Ordering::Relaxed);
         }
     }
     pub fn left(&self) -> bool {
@@ -286,7 +312,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
             // The next tick, or a later one if this thread was kept from it.
             let step = if link.unanswered() > BEHIND { SLOWER } else { 1 };
             tick = ((tick / step) + 1) * step;
-            let goal = *held(&self.hold);
+            let goal = held(&self.hold).unwrap_or_default();
             hold = goal.clamp(hold.saturating_sub(SLIDE), hold + SLIDE);
             let due = loop {
                 let due = self.clock + TICK * tick + hold;
@@ -304,10 +330,16 @@ impl<T: Send + Sync + 'static> Seat<T> {
                 }
             }
             if told.is_some() {
-                *held(&self.lag) = link.lag();
+                let silent = link.silent();
+                self.silent.store(silent.is_some(), Ordering::Relaxed);
+                *held(&self.lag) = link.lag().filter(|_| silent.is_none());
+                // Its connection may be dead without anyone having said so.
+                if silent.is_some_and(|s| s >= GONE) {
+                    return Err(Trouble::Away);
+                }
             }
             sleep(due.saturating_duration_since(Instant::now()));
-            let Some(want) = self.shade(self.clock + TICK * tick).filter(|_| !self.left()) else { continue };
+            let Some(want) = self.shade(self.clock + TICK * tick).filter(|_| !self.left() && link.room()) else { continue };
             if told.is_some_and(|(t, at)| t.hue.abs_diff(want.hue) < 2 && t.strength.abs_diff(want.strength) < 20 && t.bright.abs_diff(want.bright) < 12 && at.elapsed() < Duration::from_secs(5)) {
                 continue;
             }
@@ -395,9 +427,12 @@ impl<T: Send + Sync + 'static> Stage<T> {
         self.seats().iter().map(|s| (s.id.clone(), *held(&s.standing))).collect()
     }
 
-    /// How long each light takes to answer, in milliseconds, of those known.
-    pub fn answers(&self) -> Vec<(String, u16)> {
-        self.seats().iter().filter_map(|s| Some((s.id.clone(), held(&s.lag).as_ref()?.as_millis() as u16))).collect()
+    /// How each light answers, of those of which it is known.
+    pub fn answers(&self) -> Vec<Answer> {
+        self.seats().iter().filter_map(|s| {
+            let ms = held(&s.lag).map(|l| l.as_millis() as u16);
+            (ms.is_some() || s.silent.load(Ordering::Relaxed)).then(|| Answer { id: s.id.clone(), ms, late: ms.is_some() && held(&s.hold).is_none() })
+        }).collect()
     }
 
     /// Has the lights of each room change together: see [`holds`].
@@ -499,11 +534,15 @@ mod tests {
     fn a_light_is_held_back_for_the_slowest_of_its_room() {
         let ms = Duration::from_millis;
         let of = |l: &[(&str, Option<u64>)]| holds(&l.iter().map(|(r, l)| (r.to_string(), l.map(ms))).collect::<Vec<_>>());
-        assert_eq!(of(&[("Hall", Some(20)), ("Hall", Some(90)), ("Study", Some(35))]), [ms(70), ms(0), ms(0)]);
-        // One not known yet, and one far too slow, are not waited for; nor is
-        // any waited for too long.
-        assert_eq!(of(&[("Hall", None), ("Hall", Some(20)), ("Hall", Some(60)), ("Hall", Some(900))]), [ms(0), ms(40), ms(0), ms(0)]);
-        assert_eq!(of(&[("Hall", Some(20)), ("Hall", Some(280))]), [HELD, ms(0)]);
+        let by = |l: u64| Some(ms(l));
+        assert_eq!(of(&[("Hall", Some(20)), ("Hall", Some(90)), ("Study", Some(35))]), [by(70), by(0), by(0)]);
+        // One not known yet, and one far slower than most, are not waited for.
+        assert_eq!(of(&[("Hall", None), ("Hall", Some(20)), ("Hall", Some(60)), ("Hall", Some(900))]), [by(0), by(40), by(0), None]);
+        assert_eq!(of(&[("Hall", Some(20)), ("Hall", Some(280))]), [by(0), None]);
+        let real = [54, 51, 59, 61, 299].map(|l| ("Hall", Some(l)));
+        assert_eq!(of(&real), [by(7), by(10), by(2), by(0), None]);
+        // Most are slow: the quick one comes as near as it may.
+        assert_eq!(of(&[("Hall", Some(20)), ("Hall", Some(280)), ("Hall", Some(290))]), [Some(HELD), by(10), by(0)]);
         assert!(of(&[]).is_empty());
     }
 
@@ -544,7 +583,7 @@ mod tests {
             seats.iter().for_each(|s| s.tell(now, Shade { hue, strength: 1000, bright: 500 }));
             sleep(Duration::from_millis(10));
         }
-        let lags: Vec<u16> = stage.answers().into_iter().map(|a| a.1).collect();
+        let lags: Vec<u16> = stage.answers().into_iter().filter_map(|a| a.ms).collect();
         println!("they answer after {lags:?} ms");
         assert!(lags.len() == 3 && (8..60).contains(&lags[0]) && (75..130).contains(&lags[1]), "{lags:?}");
         // By how much one was later than the other to show the same.
@@ -565,6 +604,50 @@ mod tests {
         assert!(study > 45.0, "one in another room is not held: {study}");
         stage.stop(Duration::from_secs(5));
         for (_, b) in &bulbs {
+            assert_eq!(Value::Object(b.points.lock().unwrap().clone()), white);
+        }
+    }
+
+    #[test]
+    fn a_light_that_falls_silent_is_not_waited_for_and_comes_back() {
+        let key = *b"0123456789abcdef";
+        let white = json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" });
+        let bulbs = [10, 70].map(|slow| {
+            let b = stand_in::bulb(Version::V35, key, white.clone());
+            b.slow.store(slow, Ordering::Relaxed);
+            b
+        });
+        let stage: Stage<String> = Stage::new();
+        let parts = bulbs.iter().enumerate().map(|(i, b)| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key }, "Hall".to_string()));
+        assert!(stage.set(parts.collect(), |_, _| ()).unwrap());
+        let start = Instant::now();
+        let play = |till: &dyn Fn(&[Answer]) -> bool, what: &str| {
+            let end = Instant::now() + Duration::from_secs(8);
+            while !till(&stage.answers()) {
+                let (seats, now) = (stage.playing().unwrap(), Instant::now());
+                assert!(now < end, "{what}: {:?}", stage.answers());
+                Stage::in_step(&seats, String::clone);
+                let hue = (now.duration_since(start).as_millis() / 20 * 3 % 360) as u16;
+                seats.iter().for_each(|s| s.tell(now, Shade { hue, strength: 1000, bright: 500 }));
+                sleep(Duration::from_millis(10));
+            }
+        };
+        let hold = |i: usize| *held(&stage.seats()[i].hold);
+        play(&|a| a.len() == 2 && a.iter().all(|a| a.ms.is_some()), "both answer");
+        play(&|_| hold(0) > Some(Duration::from_millis(40)), "the quick one waits");
+        // It hangs in the middle of an order for some seconds.
+        bulbs[1].slow.store(3500, Ordering::Relaxed);
+        play(&|a| a.iter().any(|a| a.id == "1" && a.ms.is_none()), "it is silent");
+        play(&|_| hold(0) == Some(Duration::ZERO), "the quick one waits no more");
+        bulbs[1].slow.store(20, Ordering::Relaxed);
+        let before = bulbs[1].told.lock().unwrap().len();
+        play(&|a| a.iter().all(|a| a.ms.is_some_and(|m| m < 60)) && a.len() == 2, "both again");
+        // What had piled up was little.
+        let when = bulbs[1].when.lock().unwrap()[before..].to_vec();
+        let burst = when.iter().filter(|w| w.duration_since(when[0]) < Duration::from_millis(250)).count();
+        assert!(burst <= 9, "{burst} at once");
+        stage.stop(Duration::from_secs(5));
+        for b in &bulbs {
             assert_eq!(Value::Object(b.points.lock().unwrap().clone()), white);
         }
     }

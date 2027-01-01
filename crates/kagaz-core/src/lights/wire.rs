@@ -289,15 +289,42 @@ const LAGS_LEAST: usize = 4;
 /// An order with no answer for this long will not get one.
 const LOST: Duration = Duration::from_secs(1);
 
+/// With orders and not a word from it for this long, a light is silent.
+const SILENT: Duration = Duration::from_secs(2);
+/// With more orders than this on their way, no other is sent: a light that
+/// comes back would show them all at once.
+const FULL: usize = 5;
+
 /// The orders a light has not answered, and how long it took for the others.
 #[derive(Default)]
 struct Orders {
     open: VecDeque<Order>,
     lags: VecDeque<Duration>,
+    /// Since when it owes a word.
+    owes: Option<Instant>,
 }
 
 impl Orders {
+    fn silent(&self, now: Instant) -> bool {
+        self.owes.is_some_and(|t| now.saturating_duration_since(t) >= SILENT)
+    }
+    /// Whether another order can go.
+    fn room(&self, now: Instant) -> bool {
+        let open = self.open.iter().filter(|o| !o.shown).count();
+        // Full though it answers: some were passed over. They are forgotten
+        // after a pause (see `sent`).
+        !self.silent(now) && (open <= FULL || self.owes.is_none() && self.open.back().is_some_and(|o| now.saturating_duration_since(o.at) >= LOST))
+    }
+    /// A word from it, whatever it is. How fast it was before it fell silent
+    /// says nothing any more.
+    fn heard(&mut self, now: Instant) {
+        if self.silent(now) {
+            self.lags.clear();
+        }
+        self.owes = None;
+    }
     fn sent(&mut self, points: &Points, now: Instant) {
+        self.owes.get_or_insert(now);
         // Nothing was ordered for a while, so what is open now was lost: it
         // must not be taken for what the next answers belong to.
         if self.open.back().is_some_and(|o| now - o.at >= LOST) {
@@ -492,6 +519,7 @@ impl Link {
         let mut heard = Points::new();
         while let Some(s) = self.next(end)? {
             let now = Instant::now();
+            self.orders.heard(now);
             if let Some(p) = points_in(&s.body) {
                 self.orders.shows(&p, now);
                 heard.extend(p);
@@ -511,6 +539,18 @@ impl Link {
     /// How long the light takes to answer, as a rule; None until it is known.
     pub fn lag(&self) -> Option<Duration> {
         self.orders.lag()
+    }
+
+    /// For how long it has said nothing, though it was told something; None
+    /// if that is not long.
+    pub fn silent(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.orders.owes.filter(|_| self.orders.silent(now)).map(|t| now - t)
+    }
+
+    /// Whether another order can be pushed, or too many are on their way.
+    pub fn room(&self) -> bool {
+        self.orders.room(Instant::now())
     }
 
     /// Sends the order; the word its answer will have.
@@ -789,6 +829,31 @@ mod tests {
             }
         }
         assert_eq!(o.lag(), Some(ms(30)));
+    }
+
+    #[test]
+    fn a_silent_light_is_noticed_and_not_sent_more() {
+        let (ms, start) = (Duration::from_millis, Instant::now());
+        let order = |n: u64| json!({ "24": n.to_string() }).as_object().unwrap().clone();
+        let mut o = Orders::default();
+        let mut sent = 0;
+        for n in 0..100 {
+            let at = start + ms(100 * n);
+            if o.room(at) {
+                o.sent(&order(n), at);
+                sent += 1;
+                if n < 20 {
+                    o.heard(at + ms(40));
+                    o.answers(at + ms(40));
+                }
+            }
+            assert_eq!(o.silent(at), n >= 40, "{n}");
+        }
+        assert_eq!(sent, 26);
+        // It speaks again: what it took before is forgotten.
+        assert!(o.lag().is_some());
+        o.heard(start + ms(10_000));
+        assert!(o.lag().is_none() && !o.silent(start + ms(10_000)) && o.room(start + ms(10_000)));
     }
 
     #[test]

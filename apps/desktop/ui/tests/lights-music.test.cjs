@@ -107,8 +107,10 @@ test('a phone starts with its microphone, and speaks of itself', () => {
 });
 
 test('each light says how soon it answers, once that is known', () => {
-  const { answerWords } = music(null), on = now({ answers: [['a', 42], ['b', 420]] });
+  const { answerWords } = music(null), on = now({ answers: [{ id: 'a', ms: 42, late: false }, { id: 'b', ms: 420, late: true }, { id: 'd', ms: null, late: false }] });
   assert.equal(answerWords(on, { id: 'a' }), 'Answers in 42 ms');
   assert.match(answerWords(on, { id: 'b' }), /^Answers in 420 ms, too slow/);
+  assert.equal(answerWords(on, { id: 'd' }), 'Not answering just now');
+  assert.match(answerWords(now({ lights: [['a', 'away']] }), { id: 'a' }), /^Not reachable/);
   assert.deepEqual([answerWords(on, { id: 'c' }), answerWords(now(), { id: 'a' }), answerWords(null, { id: 'a' })], ['', '', '']);
 });

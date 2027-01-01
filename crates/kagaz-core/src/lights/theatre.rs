@@ -15,7 +15,7 @@
 //! than twice, whatever the pictures do. The bounds are applied last of all, in
 //! [`Lamp::step`].
 
-use super::seat::{held, lifted, wheel, Calm, Place, Shade, Stage, Standing, RED_NEAR, STEP};
+use super::seat::{held, Answer, lifted, wheel, Calm, Place, Shade, Stage, Standing, RED_NEAR, STEP};
 use super::State;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -353,8 +353,8 @@ pub struct Room {
 pub struct Doing {
     pub rooms: Vec<Room>,
     pub lights: Vec<(String, Standing)>,
-    /// How long each takes to answer, in milliseconds, once that is known.
-    pub answers: Vec<(String, u16)>,
+    /// How each answers, once that is known.
+    pub answers: Vec<Answer>,
     /// Those that show one side only.
     pub sides: Vec<(String, Side)>,
     pub now: Now,

@@ -25,7 +25,7 @@
 //! cannot flash red either ([`RED_TURN`]). The bounds are applied in one place,
 //! last of all, in [`Lamp::step`].
 
-use super::seat::{held, lifted, wheel, Calm, Place, Seat, Shade, Stage, Standing, RED_NEAR, STEP};
+use super::seat::{held, Answer, lifted, wheel, Calm, Place, Seat, Shade, Stage, Standing, RED_NEAR, STEP};
 use super::State;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -516,8 +516,8 @@ pub struct Doing {
     pub source: Source,
     pub rooms: Vec<Room>,
     pub lights: Vec<(String, Standing)>,
-    /// How long each takes to answer, in milliseconds, once that is known.
-    pub answers: Vec<(String, u16)>,
+    /// How each answers, once that is known.
+    pub answers: Vec<Answer>,
     /// Nothing is playing (or nothing reaches the microphone).
     pub quiet: bool,
     /// The app that plays lets no other hear it (on a phone).
