@@ -155,6 +155,24 @@ mod jvm {
         })
     }
 
+    /// KagazLan.allowed: may Kagaz reach devices on this network?
+    pub fn lan_allowed() -> Result<bool, String> {
+        call(|env, class| env.call_static_method(class, "lanAllowed", "()Z", &[])?.z())
+    }
+
+    /// KagazLan.ask: Android's question, answered "ok", "no" or "blocked".
+    pub fn lan_ask() -> Result<String, String> {
+        call(|env, class| {
+            let out = env.call_static_method(class, "lanAsk", "()Ljava/lang/String;", &[])?;
+            text(env, out)
+        })
+    }
+
+    /// KagazLan.settings: Kagaz's page in Android's settings.
+    pub fn lan_settings() -> Result<(), String> {
+        call(|env, class| env.call_static_method(class, "lanSettings", "()V", &[])?.v())
+    }
+
     /// KagazBle.allowed: may Kagaz look for Bluetooth devices now?
     pub fn ble_allowed() -> Result<bool, String> {
         call(|env, class| env.call_static_method(class, "bleAllowed", "()Z", &[])?.z())
@@ -271,6 +289,14 @@ pub fn secret_delete(name: &str) -> Result<(), String> {
         Err("this phone's secure storage is not available".into())
     }
 }
+
+/// The network permission's state, question and settings page (`lan.rs`).
+#[cfg(target_os = "android")]
+pub fn lan_allowed() -> bool {
+    jvm::lan_allowed().unwrap_or(true)
+}
+#[cfg(target_os = "android")]
+pub use jvm::{lan_ask, lan_settings};
 
 /// May Kagaz look for Bluetooth devices without asking anything first
 /// (permission given, Bluetooth on)?

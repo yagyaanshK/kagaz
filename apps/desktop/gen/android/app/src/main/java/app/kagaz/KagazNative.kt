@@ -99,6 +99,14 @@ object KagazNative {
         return KagazBle.sweep(context, millis, ask)
     }
 
+    // ---- Rust to Android: devices on this network (KagazLan).
+
+    @JvmStatic fun lanAllowed(): Boolean = app?.let { KagazLan.allowed(it) } ?: true
+
+    @JvmStatic fun lanAsk(): String = app?.let { KagazLan.ask(it) } ?: "no"
+
+    @JvmStatic fun lanSettings() { app?.let { KagazLan.settings(it) } }
+
     /** May Kagaz look for Bluetooth devices now (permission given, Bluetooth on)? */
     @JvmStatic
     fun bleAllowed(): Boolean {

@@ -18,6 +18,7 @@ mod bluetooth;
 mod calls;
 mod doorbell;
 mod fans;
+mod lan;
 mod lights;
 mod wipro_credentials;
 mod media;
@@ -2241,6 +2242,9 @@ pub fn run() {
             lights::lights_show_stop,
             fans::fans_saved,
             fans::fans_scan,
+            lan::lan_allowed,
+            lan::lan_ask,
+            lan::lan_settings,
             fans::fans_bluetooth_ready,
             bluetooth::ble_nearby,
             fans::fan_add,

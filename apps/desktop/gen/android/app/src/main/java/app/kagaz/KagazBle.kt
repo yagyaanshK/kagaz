@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit
 object KagazBle {
     const val ASK_PERMISSION = 42
     const val ASK_TURN_ON = 43
+    const val ASK_LAN = 44 // KagazLan
 
     private class Failed(val code: String, message: String) : Exception(message)
 
@@ -61,11 +62,11 @@ object KagazBle {
 
     /** MainActivity: the person answered a question Kagaz asked here. */
     fun answered(requestCode: Int) {
-        if (requestCode == ASK_PERMISSION || requestCode == ASK_TURN_ON) answered?.countDown()
+        if (requestCode == ASK_PERMISSION || requestCode == ASK_TURN_ON || requestCode == ASK_LAN) answered?.countDown()
     }
 
     /** Ask on the window (when it is on screen) and wait for the answer. */
-    private fun ask(ask: (Activity) -> Unit): Boolean {
+    internal fun ask(ask: (Activity) -> Unit): Boolean {
         val activity = MainActivity.onScreen() ?: return false
         val latch = CountDownLatch(1)
         answered = latch

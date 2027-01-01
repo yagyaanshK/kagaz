@@ -965,6 +965,7 @@ button, [role="button"], .set-door { transition: background-color 120ms ease-out
   align-items: flex-start;
   flex-wrap: wrap;
 }
+:where([data-os="android"] #main) .rings-off-text { flex-basis: calc(100% - 64px); }
 :where([data-os="android"] #main) .rings-off > button {
   margin-left: auto;
   border: 0;
