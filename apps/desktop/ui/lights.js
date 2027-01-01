@@ -527,7 +527,8 @@ const KagazLights = (() => {
   // Lights that move with the sound, or with the screen (theatre, below): one
   // of the two at a time. Off until started here; what was chosen last is
   // offered again. The page asks how it goes while it shows.
-  let shows = { music_can: false, music: null, theatre_can: false, theatre: null, returning: [], why: null };
+  let shows = { music_can: false, music_from: [], music: null, theatre_can: false, theatre: null, returning: [], why: null };
+  const PHONE = OS === "android" || OS === "ios", HERE = PHONE ? "phone" : "computer";
   const MUSIC_KEPT = "kagaz.lights.music";
   const showNow = () => shows.music || shows.theatre;
   const takesPart = (now, l) => !!now && now.lights.some(([id, s]) => id === l.id && s !== "left" && s !== "leaving" && s !== "plain");
@@ -545,7 +546,8 @@ const KagazLights = (() => {
       // Rave is chosen anew each time, its warning in sight.
       if (r) picks[room] = { mood: r.mood === "party" || r.mood === "off" ? r.mood : "relaxed", out: Array.isArray(r.out) ? r.out : [], ...musicColours(r) };
     }
-    return { source: k.source === "microphone" ? "microphone" : "computer", style: k.style === "bands" ? "bands" : "pitch", shift: musicShift(k.shift), rooms: picks };
+    const from = shows.music_from && shows.music_from.length ? shows.music_from : ["computer", "microphone"];
+    return { source: from.includes(k.source) ? k.source : from[0], style: k.style === "bands" ? "bands" : "pitch", shift: musicShift(k.shift), rooms: picks };
   }
   // What was kept or is going on, made whole.
   const musicShift = (v) => (Number.isFinite(v) ? Math.max(-100, Math.min(100, Math.round(v))) : 0);
@@ -616,8 +618,12 @@ const KagazLights = (() => {
     const gone = now.lights.filter(([, s]) => s === "away").length;
     if (!playing) return gone ? "The lights cannot be reached" : "Starting\u2026";
     const n = `${playing} light${playing === 1 ? "" : "s"}`;
-    const quiet = now.source === "computer" ? "nothing is playing on this computer" : "the microphone hears nothing";
-    return `${now.quiet ? `${n} waiting: ${quiet}` : `${n} moving with ${now.source === "computer" ? "this computer\u2019s sound" : "the microphone"}`}${moodName(now)}${gone ? ` \u00b7 ${gone} not reachable` : ""}`;
+    // `kept`: silence though something plays (this phone), or though a
+    // microphone always gives some noise.
+    const quiet = now.source === "computer"
+      ? now.kept ? "the app that plays keeps its sound to itself. Try the microphone" : `nothing is playing on this ${HERE}`
+      : now.kept ? "the microphone gives nothing. It may be switched off, or in use" : "the microphone hears nothing";
+    return `${now.quiet ? `${n} waiting: ${quiet}` : `${n} moving with ${now.source === "computer" ? `this ${HERE}\u2019s sound` : "the microphone"}`}${moodName(now)}${gone ? ` \u00b7 ${gone} not reachable` : ""}`;
   }
   function drawShows() {
     const back = lights.filter(returning).length;
@@ -777,7 +783,9 @@ const KagazLights = (() => {
       // While it goes on, a change shows at once; the other rooms go on.
       const changed = () => { keep(); dress(); if (shows.music) foot._apply(); };
       const tabs = (label, options, on, key) => sheetTabs(label, options, on, key, changed);
-      const source = tabs("Listen to", [["computer", "This computer"], ["microphone", "Microphone"]], pick, "source");
+      const from = { computer: `This ${HERE}`, microphone: "Microphone" };
+      const source = tabs("Listen to", (shows.music_from || []).map((id) => [id, from[id]]), pick, "source");
+      source.hidden = source.children.length < 2; // an older phone has only its microphone
       const sourceNote = el("p", "small muted light-music-note");
       block("Listen to", source, sourceNote);
       const row = (name, on, change) => {
@@ -869,7 +877,14 @@ const KagazLights = (() => {
       meter.appendChild(el("span"));
       const foot = sheetFoot(finish, meter, {
         now: () => shows.music, words: musicWords, any: () => order().length > 0, none: several ? "Choose a mood for a room to begin." : "Choose at least one light.",
-        send: () => invoke("lights_music_set", { source: pick.source, rooms: order() }), waiting: "", dress: () => dress(),
+        send: async () => {
+          try { return await invoke("lights_music_set", { source: pick.source, rooms: order() }); } catch (e) {
+            // Not allowed to hear the other: the one before goes on.
+            if (shows.music) { pick.source = shows.music.source; keep(); }
+            throw e;
+          }
+        },
+        waiting: PHONE ? "Your phone may ask you first." : "", dress: () => dress(),
       });
       dlg.append(el("h3", "ask-title", "Music"), el("p", "small muted light-music-intro", `Lights that move with the sound, which is only listened to, never kept or sent. ${several ? "Each room can have its own mood. " : ""}Stop puts each light back as it was.`), body, foot);
 
@@ -879,7 +894,9 @@ const KagazLights = (() => {
         style._dress();
         shiftBox.hidden = pick.style !== "pitch";
         setSlider(shift, pick.shift);
-        sourceNote.textContent = pick.source === "computer" ? "Whatever plays here: music, films, a browser tab." : "What the room hears, from this computer\u2019s microphone.";
+        sourceNote.textContent = pick.source === "microphone" ? `What the room hears, from this ${HERE}\u2019s microphone.${PHONE ? " Any music works, from a speaker or a TV too." : ""}`
+          : PHONE ? "Whatever plays on this phone, with headphones too. Android asks each time as if to share your screen: Kagaz takes only the sound. Some apps keep their sound to themselves."
+          : "Whatever plays here: music, films, a browser tab.";
         styleNote.textContent = pick.style === "pitch" ? "All lights together: colour by how high the sound is for that music, brightness by how loud." : order().some((r) => r.ids.length > 1) ? "The lights of a room take turns, each its own colour: bass, mids, treble." : "A colour each for bass, mids and treble, whichever stands out.";
         if (shows.music) meter.firstChild.style.transform = `scaleX(${shows.music.quiet ? 0 : Math.max(0.02, shows.music.level)})`;
         foot._dress();

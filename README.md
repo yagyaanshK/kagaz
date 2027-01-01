@@ -574,13 +574,15 @@ by themselves at sunrise. A light you change yourself keeps that until the next
 sunrise or for an hour, as you choose. It needs Kagaz open on a computer that
 is awake, on the lights' Wi-Fi or with their Wipro account signed in.
 
-**Music**, at the top of the page on Linux, moves the lights you choose with
-the sound: what the computer plays, or what its microphone hears. Either all
+**Music**, at the top of the page on Linux and Android, moves the lights you
+choose with the sound: what the computer or phone plays, or what its microphone
+hears. Either all
 together (colour by pitch, brightness by loudness) or taking turns at bass,
 mids and treble. The mood sets the colours and the pace: **Relaxed** (warm and
 slow), **Party**, or **Rave** (strong and fast; its warning about seizures is
 meant). Each room can have its own mood while the others stay as they are. Stop puts each light back as it was; the sound is only listened to,
-never kept or sent.
+never kept or sent. On a phone Android asks before Kagaz may hear what the phone
+plays, and some apps do not let it; the microphone works with everything.
 
 Not tried yet: the scan with a brand's own app, which may refuse it with
 "please use the designated app" (Tuya Smart and Smart Life accept the code),

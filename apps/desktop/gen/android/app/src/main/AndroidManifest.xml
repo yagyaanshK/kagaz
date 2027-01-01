@@ -13,7 +13,8 @@
     <!-- Android 17: any connection to a device on the phone's own network
          (KagazLan.kt asks; part of "Nearby devices"). -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
-    <!-- Doorbell calls: the microphone, and the phone's speaker setup. -->
+    <!-- Doorbell calls: the microphone, and the phone's speaker setup.
+         Music mode: what the microphone hears or the phone plays. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- The camera on a video call (only when the person turns it on). -->
     <uses-permission android:name="android.permission.CAMERA" />
@@ -25,8 +26,9 @@
          once to be left out of it. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <!-- During an answered call: the microphone keeps working when the
-         person leaves Kagaz for another app. -->
+    <!-- During an answered call, and while lights move with the music: the
+         microphone keeps working when the person leaves Kagaz for another
+         app. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- Showing the phone's screen on a TV (KagazCastService), only after
          Android's own prompt each time. -->
@@ -106,6 +108,13 @@
             android:name=".KagazCastService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- While lights move with the sound: the microphone, or what the
+             phone plays (KagazHear.kt). -->
+        <service
+            android:name=".KagazHearService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaProjection" />
 
         <!-- A mirroring session's switches as quick-panel tiles
              (KagazTvTiles.kt); the person adds them from the panel's edit

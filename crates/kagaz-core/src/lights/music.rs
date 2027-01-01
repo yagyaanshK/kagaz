@@ -1,5 +1,5 @@
-//! Lights that move with the sound: what this computer plays, or what its
-//! microphone hears. The sound is only listened to: nothing of it is kept
+//! Lights that move with the sound: what this computer or phone plays, or what
+//! its microphone hears. The sound is only listened to: nothing of it is kept
 //! or sent. It runs from when the person starts it to when they stop it,
 //! and each light is then put back as it was.
 //!
@@ -29,6 +29,7 @@ use super::seat::{held, lifted, wheel, Calm, Place, Seat, Shade, Stage, Standing
 use super::State;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -262,7 +263,14 @@ impl Ear {
             window: std::iter::repeat_n(0.0, WINDOW).collect(),
             hann: (0..WINDOW).map(|i| 0.5 - 0.5 * circle(i).cos()).collect(),
             turns: (0..WINDOW / 2).map(|i| (circle(i).cos(), -circle(i).sin())).collect(),
-            hush: if source == Source::Computer { 0.0005 } else { 0.004 },
+            hush: match source {
+                Source::Computer => 0.0005,
+                // A phone's own level for speech recognition: 90 dB in the
+                // room is 0.076 (Android's compatibility rules), so this is
+                // about 52 dB, a quiet talk.
+                Source::Microphone if cfg!(target_os = "android") => 0.001,
+                Source::Microphone => 0.004,
+            },
             // In decibels.
             level: Range::new(9.0),
             bands: [Range::new(9.0), Range::new(9.0), Range::new(9.0)],
@@ -457,8 +465,38 @@ struct Player {
     lamp: Mutex<Lamp>,
 }
 
-/// The sound on its way from the system to the ear.
-type Queue = Arc<Mutex<VecDeque<i16>>>;
+/// The sound on its way from the system to the ear, and how the listening
+/// stands. Whoever listens fills it.
+#[derive(Default)]
+pub struct Sound {
+    queue: Mutex<VecDeque<i16>>,
+    kept: AtomicBool,
+    ended: Mutex<Option<String>>,
+}
+
+impl Sound {
+    /// More sound: 48000 a second, left and right in turn.
+    pub fn push(&self, sound: &[i16]) {
+        let mut q = held(&self.queue);
+        q.extend(sound);
+        // A quarter of a second waiting is old: the lights follow the present.
+        let most = RATE / 2;
+        if q.len() > most {
+            let extra = q.len() - most;
+            q.drain(..extra);
+        }
+    }
+
+    /// Whether the app that plays keeps its sound from others (on a phone).
+    pub fn keep(&self, kept: bool) {
+        self.kept.store(kept, Ordering::Relaxed);
+    }
+
+    /// Nothing more comes, and `why`: the lights then go back.
+    pub fn end(&self, why: &str) {
+        held(&self.ended).get_or_insert_with(|| why.into());
+    }
+}
 
 /// A room taking part, and how it looks. The lights in none are "".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -475,6 +513,8 @@ pub struct Doing {
     pub lights: Vec<(String, Standing)>,
     /// Nothing is playing (or nothing reaches the microphone).
     pub quiet: bool,
+    /// The app that plays lets no other hear it (on a phone).
+    pub kept: bool,
     /// 0 to 1, for the page's meter.
     pub level: f32,
 }
@@ -482,6 +522,9 @@ pub struct Doing {
 struct Shared {
     source: Source,
     heard: Mutex<Heard>,
+    sound: Arc<Sound>,
+    /// Why it ended, when nobody here stopped it.
+    why: Mutex<Option<String>>,
     stage: Stage<Player>,
 }
 
@@ -490,7 +533,8 @@ pub struct Music {
     shared: Arc<Shared>,
 }
 
-/// Whether this computer can do it: so far, one with PipeWire.
+/// Whether this computer can do it: so far, one with PipeWire. (A phone's
+/// sound comes from its own side of the app, to [`Music::start_with`].)
 pub fn available() -> bool {
     #[cfg(target_os = "linux")]
     return crate::tv::pw::loads_source();
@@ -498,19 +542,10 @@ pub fn available() -> bool {
     false
 }
 
-fn listen(source: Source, to: Queue) -> Result<Box<dyn Send>, String> {
+/// Listens until what it gives is dropped.
+fn listen(source: Source, to: Arc<Sound>) -> Result<Box<dyn Send>, String> {
     #[cfg(target_os = "linux")]
-    return crate::tv::pw::VideoStream::sound_heard(source == Source::Computer, move |s| {
-        let mut q = held(&to);
-        q.extend(s);
-        // A quarter of a second waiting is old: the lights follow the present.
-        let most = RATE / 2;
-        if q.len() > most {
-            let extra = q.len() - most;
-            q.drain(..extra);
-        }
-    })
-    .map(|s| Box::new(s) as Box<dyn Send>);
+    return crate::tv::pw::VideoStream::sound_heard(source == Source::Computer, move |s| to.push(s)).map(|s| Box::new(s) as Box<dyn Send>);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (source, to);
@@ -520,23 +555,24 @@ fn listen(source: Source, to: Queue) -> Result<Box<dyn Send>, String> {
 
 impl Music {
     pub fn start(parts: Vec<Part>, source: Source) -> Result<Music, String> {
-        Music::start_with(parts, source, |q| listen(source, q))
+        let sound = Arc::new(Sound::default());
+        let listening = listen(source, sound.clone())?;
+        Music::start_with(parts, source, sound, listening)
     }
 
-    fn start_with(parts: Vec<Part>, source: Source, listen: impl FnOnce(Queue) -> Result<Box<dyn Send>, String>) -> Result<Music, String> {
+    /// With `sound` that someone else fills for as long as `listening` is kept.
+    pub fn start_with(parts: Vec<Part>, source: Source, sound: Arc<Sound>, listening: Box<dyn Send>) -> Result<Music, String> {
         if parts.is_empty() {
             return Err("choose at least one light".into());
         }
-        let queue = Queue::default();
-        let sound = listen(queue.clone())?;
-        let shared = Arc::new(Shared { source, heard: Mutex::new(Heard { quiet: true, ..Heard::default() }), stage: Stage::new() });
+        let shared = Arc::new(Shared { source, heard: Mutex::new(Heard { quiet: true, ..Heard::default() }), sound, why: Mutex::new(None), stage: Stage::new() });
         let music = Music { shared: shared.clone() };
         music.set(parts)?;
         std::thread::Builder::new()
             .name("kagaz-music".into())
             .spawn(move || {
-                conduct(&shared, &queue);
-                drop(sound);
+                conduct(&shared);
+                drop(listening);
             })
             .map_err(|e| e.to_string())?;
         Ok(music)
@@ -565,7 +601,12 @@ impl Music {
                 rooms.push(Room { room, look });
             }
         }
-        Doing { source: self.shared.source, rooms, lights: self.shared.stage.lights(), quiet: h.quiet, level: h.level }
+        Doing { source: self.shared.source, rooms, lights: self.shared.stage.lights(), quiet: h.quiet, kept: self.shared.sound.kept.load(Ordering::Relaxed), level: h.level }
+    }
+
+    /// Why it ended, when nobody here stopped it.
+    pub fn why(&self) -> Option<String> {
+        held(&self.shared.why).clone()
     }
 
     /// See [`Stage`] for these.
@@ -593,15 +634,20 @@ impl Drop for Music {
 }
 
 /// Turns the sound into shades for the lights until the end.
-fn conduct(shared: &Shared, queue: &Queue) {
+fn conduct(shared: &Shared) {
     let mut ear = Ear::new(shared.source);
     let mut last = Instant::now();
     loop {
         let Some(seats) = shared.stage.playing() else { return };
+        if let Some(why) = held(&shared.sound.ended).clone() {
+            *held(&shared.why) = Some(why);
+            shared.stage.stop(Duration::ZERO);
+            return;
+        }
         sleep(Duration::from_millis(10));
         let mut hops = Vec::new();
         {
-            let mut q = held(queue);
+            let mut q = held(&shared.sound.queue);
             while q.len() >= HOP * 2 {
                 hops.push(q.drain(..HOP * 2).collect::<Vec<i16>>());
             }
@@ -912,16 +958,53 @@ mod tests {
     }
     /// Music of pretend sound: a tone that comes and goes.
     fn play(parts: Vec<Part>) -> Music {
-        Music::start_with(parts, Source::Computer, |q| {
-            std::thread::spawn(move || {
-                for i in 0..500 {
-                    held(&q).extend(tone(if i / 20 % 2 == 0 { 100.0 } else { 3000.0 }, 0.4, i * HOP));
-                    sleep(Duration::from_millis(20));
-                }
-            });
-            Ok(Box::new(()))
-        })
-        .unwrap()
+        play_to(parts, Arc::default())
+    }
+    fn play_to(parts: Vec<Part>, sound: Arc<Sound>) -> Music {
+        let q = sound.clone();
+        std::thread::spawn(move || {
+            for i in 0..500 {
+                q.push(&tone(if i / 20 % 2 == 0 { 100.0 } else { 3000.0 }, 0.4, i * HOP));
+                sleep(Duration::from_millis(20));
+            }
+        });
+        Music::start_with(parts, Source::Computer, sound, Box::new(())).unwrap()
+    }
+
+    #[test]
+    fn when_the_sound_is_taken_away_it_says_why_and_the_lights_go_back() {
+        let white = json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" });
+        let b = stand_in::bulb(Version::V35, KEY, white.clone());
+        let sound = Arc::new(Sound::default());
+        let m = play_to(vec![part("a", b.at, "3.5")], sound.clone());
+        sound.keep(true);
+        for _ in 0..50 {
+            sleep(Duration::from_millis(50));
+            if b.points.lock().unwrap()["21"] == json!("colour") {
+                break;
+            }
+        }
+        assert_eq!(b.points.lock().unwrap()["21"], json!("colour"));
+        assert!(m.doing().kept && m.why().is_none());
+        sound.end("no longer shared");
+        sound.end("something later");
+        for _ in 0..100 {
+            sleep(Duration::from_millis(50));
+            if m.over() {
+                break;
+            }
+        }
+        assert_eq!((m.over(), m.ended(), m.why().as_deref()), (true, true, Some("no longer shared")));
+        assert_eq!(Value::Object(b.points.lock().unwrap().clone()), white);
+    }
+    #[test]
+    fn old_sound_is_left_out() {
+        let sound = Sound::default();
+        for i in 0..100 {
+            sound.push(&[i; HOP * 2]);
+        }
+        let q = held(&sound.queue);
+        assert_eq!((q.len(), q.back()), (RATE / 2, Some(&99)));
     }
 
     #[test]

@@ -1426,6 +1426,7 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-sheet .light-slider { height: 40px; border-radius: 10px; }
 .light-tabs { display: flex; padding: 3px; border-radius: 10px; background: rgba(127, 127, 127, 0.16); }
 .light-tabs .light-tab { flex: 1 1 0; min-height: 34px; padding: 0 12px; border: none; border-radius: 8px; background: none; color: var(--text); font-weight: 500; }
+[data-os="android"] .light-tabs .light-tab { min-height: 42px; }
 .light-tabs .light-tab[aria-pressed="true"] { background: var(--accent-soft); color: var(--nav-active-fg, var(--text)); font-weight: 600; }
 .light-picks { display: flex; gap: 8px; }
 .light-picks .light-pick-white { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: 1 1 0; min-width: 0; min-height: 64px; padding: 8px 2px; border: 1px solid var(--line); border-radius: 10px; background: none; color: var(--text); font-size: 13px; font-weight: 400; }

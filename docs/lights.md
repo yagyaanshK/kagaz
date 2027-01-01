@@ -317,13 +317,24 @@ What was chosen is in `<config>/light-daylight.toml`.
 
 ## Music
 
-Lights that move with the sound (`lights/music.rs`), on Linux so far. Off
+Lights that move with the sound (`lights/music.rs`), on Linux and Android. Off
 until started from the Lights page, and over with Stop, or when Kagaz quits.
 
 - **Sound.** Through PipeWire: what the default output plays (its monitor,
   taken in as an internal stream, so no microphone sign shows), or the default
   microphone (which does show the sign). It follows the system when the
   default changes. Nothing is kept or sent.
+- **On Android** (`KagazHear.kt`, `hearing.rs`) the microphone comes first: it
+  hears any music, from a speaker or a TV too. It is taken as for speech
+  recognition, which leaves the level as it is, so loud and soft stay apart.
+  The other choice is what the phone plays, from Android 10. Android gives that
+  only as part of sharing the screen and asks each time; Kagaz makes no
+  picture of it. Apps can keep their sound from others, and then only silence
+  comes: after four seconds of it while something plays, the page says so and
+  suggests the microphone. It goes on in other apps and with the phone locked,
+  under a notification with Stop. A doorbell call has the microphone first, and
+  the lights rest meanwhile. If Android ends the sharing, as when the phone is
+  shown on a TV, the lights go back and the page says why.
 - **Listening.** Every 20 ms, a 43 ms window: loudness, bass (30 to 250 Hz),
   mids (to 2 kHz), treble (to 10 kHz) and the middle of the spectrum for
   pitch. Loudness and the three are placed between the least and the
@@ -430,6 +441,8 @@ changing a light holds for both (`lights/seat.rs`).
   every bulb back as it was at the end. On a weak Wi-Fi (answers after 0.2 to
   1.7 seconds) an earlier version left three bulbs in the music's colour; the
   repeated tries made for that are tested against a pretend light only.
+- Music on Android has been tried on the page with pretend lights and compiled
+  for the phone; listening on a real phone is not tried yet.
 - Daylight on the same four: bulbs that are off stay off, one switched on
   takes the tone of the moment, one changed by hand is paused until Resume, and
   at a made-up sunrise all come on at their dimmest amber and begin to turn.

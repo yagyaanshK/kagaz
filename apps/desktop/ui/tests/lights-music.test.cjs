@@ -6,15 +6,15 @@ const vm = require('node:vm');
 const page = fs.readFileSync(path.join(__dirname, '../lights.js'), 'utf8');
 const source = page.slice(page.indexOf('  // ---------- music ----------'), page.indexOf('  function drawShows() {'));
 
-function music(kept, rooms = [], more) {
+function music(kept, rooms = [], more, OS = 'gnome') {
   const lights = ['a', 'b', 'c', 'd'].map((id) => ({ id, last_state: { colour: { hue: 0, strength: 100 } } }));
   lights[1].last_state = { brightness: 50 }; // no colours
   if (more) more(lights);
   const context = {
-    rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]), through: new Map(),
+    OS, rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]), through: new Map(),
     localStorage: { getItem: () => kept, setItem() {} },
   };
-  return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; } });', context);
+  return vm.runInNewContext(source + '\n({ musicKept, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; }, from: (l) => { shows.music_from = l; } });', context);
 }
 const plain = (v) => JSON.parse(JSON.stringify(v));
 const now = (more) => ({ source: 'computer', quiet: false, rooms: [], lights: [['a', 'playing'], ['b', 'playing']], ...more });
@@ -88,4 +88,20 @@ test('each room has colours of its own, kept and shown as they are', () => {
   const going = now({ rooms: [{ room: 'Hall', mood: 'rave', style: 'pitch', colours: 'rainbow', own: [0, 0, 0], shift: 0 }], lights: [['a', 'playing']] });
   m.set(going);
   assert.deepEqual(look(m.musicPicks(k, groups, going)), [['Hall', 'rainbow', [10, 20, 300], 30]]);
+});
+
+test('a phone starts with its microphone, and speaks of itself', () => {
+  const m = music(null, [], undefined, 'android');
+  m.from(['microphone', 'computer']);
+  assert.equal(m.musicKept().source, 'microphone');
+  assert.equal(m.musicWords(now()), '2 lights moving with this phone\u2019s sound');
+  assert.match(m.musicWords(now({ quiet: true })), /nothing is playing on this phone/);
+  assert.match(m.musicWords(now({ quiet: true, kept: true })), /keeps its sound to itself\. Try the microphone/);
+  assert.match(m.musicWords(now({ quiet: true, kept: true, source: 'microphone' })), /the microphone gives nothing/);
+  // What was chosen stays, where the phone can still do it.
+  const own = music('{"source":"computer"}', [], undefined, 'android');
+  own.from(['microphone', 'computer']);
+  assert.equal(own.musicKept().source, 'computer');
+  own.from(['microphone']);
+  assert.equal(own.musicKept().source, 'microphone');
 });

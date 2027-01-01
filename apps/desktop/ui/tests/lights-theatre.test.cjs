@@ -9,7 +9,7 @@ const source = part('  // ---------- music ----------', '  function drawShows() 
 
 function theatre(kept, rooms = ['Hall', 'Den']) {
   const lights = [['a', 'Hall'], ['b', 'Hall'], ['c', 'Den']].map(([id, room]) => ({ id, room, last_state: { colour: { hue: 0, strength: 100 } } }));
-  const context = {
+  const context = { OS: 'gnome',
     rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map(), through: new Map(),
     localStorage: { getItem: () => kept, setItem() {} },
   };

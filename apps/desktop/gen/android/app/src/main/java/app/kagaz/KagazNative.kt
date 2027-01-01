@@ -45,6 +45,17 @@ object KagazNative {
     /** What the call's microphone is doing (CallMic), as JSON, for the page. */
     @JvmStatic external fun micState(json: String)
 
+    /** Music mode's sound (KagazHear, hearing.rs), by the listening's number:
+     *  48 kHz 16-bit stereo; only silence comes though something plays; it
+     *  ended, and why; Stop was tapped on its notification. */
+    @JvmStatic external fun hearPcm(id: Int, data: ShortArray)
+
+    @JvmStatic external fun hearKept(id: Int, kept: Boolean)
+
+    @JvmStatic external fun hearEnded(id: Int, why: String)
+
+    @JvmStatic external fun hearStopAsked(id: Int)
+
     fun sendPip(on: Boolean) {
         try {
             pip(on)
@@ -72,6 +83,7 @@ object KagazNative {
             KagazCallService.ring(context, if (phase == "ringing") peer else null, tone, silent, vibrate)
             val talking = phase != "idle" && phase != "ringing"
             KagazCallService.microphone(talking)
+            KagazHear.calling = talking
             MainActivity.inCall(talking)
             if (phase == "idle") MainActivity.callOver()
         }
@@ -106,6 +118,12 @@ object KagazNative {
     @JvmStatic fun lanAsk(): String = app?.let { KagazLan.ask(it) } ?: "no"
 
     @JvmStatic fun lanSettings() { app?.let { KagazLan.settings(it) } }
+
+    // ---- Rust to Android: music mode's listening (KagazHear).
+
+    @JvmStatic fun hearOwn(): Boolean = KagazHear.own()
+
+    @JvmStatic fun hearStop(id: Int) = KagazHear.stop(id)
 
     /** May Kagaz look for Bluetooth devices now (permission given, Bluetooth on)? */
     @JvmStatic

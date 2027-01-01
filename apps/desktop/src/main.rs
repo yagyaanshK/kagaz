@@ -18,6 +18,8 @@ mod bluetooth;
 mod calls;
 mod doorbell;
 mod fans;
+#[cfg(target_os = "android")]
+mod hearing;
 mod lan;
 mod lights;
 mod wipro_credentials;
@@ -2049,6 +2051,8 @@ pub fn run() {
         .plugin(os_plugin());
     #[cfg(any(windows, target_os = "macos"))]
     let builder = builder.plugin(tvs::shortcuts());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(hearing::init());
     builder.plugin(tvs::init())
         .setup(|app| {
             #[cfg(target_os = "linux")]
@@ -2399,13 +2403,14 @@ pub fn run() {
             panic!("error while building the Kagaz window: {error}");
         })
         .run(|app, event| {
-            // Android: the window was closed; keep the doorbell line.
+            // Android: the window was closed; keep the doorbell line, and
+            // lights that move with the sound.
             #[cfg(target_os = "android")]
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
-                if calls::wanted() {
+                if calls::wanted() || hearing::on() {
                     api.prevent_exit();
                     reopen::CLOSED.store(true, std::sync::atomic::Ordering::Release);
-                    eprintln!("kagaz: window closed; the doorbell line stays");
+                    eprintln!("kagaz: window closed; the doorbell line or the music stays");
                     return;
                 }
             }

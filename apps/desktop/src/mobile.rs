@@ -173,6 +173,16 @@ mod jvm {
         call(|env, class| env.call_static_method(class, "lanSettings", "()V", &[])?.v())
     }
 
+    /// KagazHear.own: can it hear what the phone plays?
+    pub fn hear_own() -> Result<bool, String> {
+        call(|env, class| env.call_static_method(class, "hearOwn", "()Z", &[])?.z())
+    }
+
+    /// KagazHear.stop: the listening `id` is over.
+    pub fn hear_stop(id: i32) -> Result<(), String> {
+        call(|env, class| env.call_static_method(class, "hearStop", "(I)V", &[JValue::Int(id)])?.v())
+    }
+
     /// KagazBle.allowed: may Kagaz look for Bluetooth devices now?
     pub fn ble_allowed() -> Result<bool, String> {
         call(|env, class| env.call_static_method(class, "bleAllowed", "()Z", &[])?.z())
@@ -297,6 +307,16 @@ pub fn lan_allowed() -> bool {
 }
 #[cfg(target_os = "android")]
 pub use jvm::{lan_ask, lan_settings};
+
+/// The phone's listening for music mode (`hearing.rs`).
+#[cfg(target_os = "android")]
+pub fn hear_own() -> bool {
+    jvm::hear_own().unwrap_or(false)
+}
+#[cfg(target_os = "android")]
+pub fn hear_stop(id: i32) {
+    let _ = jvm::hear_stop(id);
+}
 
 /// May Kagaz look for Bluetooth devices without asking anything first
 /// (permission given, Bluetooth on)?

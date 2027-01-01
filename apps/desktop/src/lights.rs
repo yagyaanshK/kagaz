@@ -883,6 +883,8 @@ fn show_now() -> Option<Arc<Show>> {
 #[derive(Default, Serialize)]
 pub struct Shows {
     music_can: bool,
+    /// What it can listen to here, the one to offer first at the front.
+    music_from: Vec<Source>,
     music: Option<music::Doing>,
     theatre_can: bool,
     theatre: Option<theatre::Doing>,
@@ -892,14 +894,29 @@ pub struct Shows {
     why: Option<String>,
 }
 
+/// A phone hears any music with its microphone, and its own sound only after
+/// Android's question each time; a computer hears itself without one.
+fn music_from() -> Vec<Source> {
+    #[cfg(target_os = "android")]
+    return if super::hearing::own() { vec![Source::Microphone, Source::Computer] } else { vec![Source::Microphone] };
+    #[cfg(not(target_os = "android"))]
+    if music::available() {
+        vec![Source::Computer, Source::Microphone]
+    } else {
+        Vec::new()
+    }
+}
+
 #[tauri::command]
 pub fn lights_shows() -> Shows {
-    let mut out = Shows { music_can: music::available(), theatre_can: theatre::available(), ..Shows::default() };
+    let from = music_from();
+    let mut out = Shows { music_can: !from.is_empty(), music_from: from, theatre_can: theatre::available(), ..Shows::default() };
     let mut show = SHOW.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = show.clone() {
-        if let Show::Theatre(t) = &*s {
-            out.why = t.why();
-        }
+        out.why = match &*s {
+            Show::Music(m) => m.why(),
+            Show::Theatre(t) => t.why(),
+        };
         if s.over() {
             *show = None;
         } else if s.ended() {
@@ -955,22 +972,40 @@ pub struct MusicRoom {
 }
 
 /// Starts it, or changes who takes part and how while it goes on: the
-/// rooms that stay do so without a break.
+/// rooms that stay do so without a break. A phone may ask the person first;
+/// what is on goes on until they have answered.
 #[tauri::command]
-pub async fn lights_music_set(source: Source, rooms: Vec<MusicRoom>) -> Result<Shows, String> {
+pub async fn lights_music_set(app: tauri::AppHandle, source: Source, rooms: Vec<MusicRoom>) -> Result<Shows, String> {
     blocking(move || {
         let places = places(&rooms.iter().flat_map(|r| &r.ids).collect::<Vec<_>>())?;
         let parts = || -> Vec<music::Part> {
             let of = |r: &MusicRoom, id: &String| Some(music::Part { room: r.room.clone(), look: r.look, light: places.get(id)?.clone() });
             rooms.iter().flat_map(|r| r.ids.iter().filter_map(move |id| of(r, id))).collect()
         };
-        make_way(&places);
         if let Some(Show::Music(m)) = show_now().as_deref() {
-            if !m.ended() && m.source() == source && m.set(parts())? {
-                return Ok(lights_shows());
+            if !m.ended() && m.source() == source {
+                make_way(&places);
+                if m.set(parts())? {
+                    return Ok(lights_shows());
+                }
             }
         }
-        put_on(|| Ok(Show::Music(Music::start(parts(), source)?)))
+        if places.is_empty() {
+            return Err("choose at least one light".into());
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _asking = ASKING.try_lock().map_err(|_| "your phone is still asking; answer it first")?;
+            let (sound, listening) = super::hearing::listen(&app, source)?;
+            make_way(&places);
+            put_on(|| Ok(Show::Music(Music::start_with(parts(), source, sound, listening)?)))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = app;
+            make_way(&places);
+            put_on(|| Ok(Show::Music(Music::start(parts(), source)?)))
+        }
     })
     .await
 }
