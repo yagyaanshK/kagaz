@@ -98,7 +98,8 @@ small Java to run it, when `KAGAZ_WIPRO_HELPER` names the packed file
 (`apps/desktop/build.rs`); it adds about 60 MB. Kagaz unpacks it into its
 cache (`extras/`) the first time an account is used, readable by this user
 only. Without it everything else works, and signing in says that this copy
-was built without it. Android's builds have the library in `jniLibs`.
+was built without it. Android's builds have the library in `jniLibs`, and
+signing in to Wipro on a phone has been tried and works.
 
 ## Taking a light off the list
 
@@ -128,7 +129,8 @@ without the Wipro app. With several accounts Kagaz asks which one.
   says so, and Kagaz shows it.
 - **Only this way in.** A light that blinks slowly offers its own Wi-Fi
   instead; Kagaz does not do that way, nor over Bluetooth, yet.
-- **On a phone** neither this nor the Wipro sign-in has been tried yet.
+- **On a phone** the Wipro sign-in works; setting up a new light this way
+  has not been tried on a phone yet.
 - **Not tried on a real light yet.** Tested with a pretend light that reads
   the message back, and a pretend server.
 

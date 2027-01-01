@@ -29,9 +29,11 @@ object KagazWipro {
     private const val CLIENT_ASSET = "wipro/app-identity.toml"
     private const val CERT_ASSET = "wipro/cert.b64"
 
-    // The spoofed package name only has to be non-empty and stable; the
-    // whitebox keys off the certificate bytes, not the name. Kept generic.
-    private const val SPOOF_PACKAGE = "com.wipro.smartlife"
+    // The whitebox folds the package name into the signing key, so it must be
+    // exactly the one the real Wipro app uses ("wipro.com" — the value the
+    // desktop signer's emulator reports, which the server accepts). A wrong
+    // name produces a signature Tuya rejects with "Invalid client".
+    private const val SPOOF_PACKAGE = "wipro.com"
 
     private var appId: String = ""
     private var appSecret: String = ""
