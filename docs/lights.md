@@ -446,8 +446,15 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   written back at the end and read again to see that it took. If the light does
   not answer, as on a weak Wi-Fi, it is tried again for 40 seconds (8 when
   Kagaz closes), and the page says so meanwhile. A light that was off is told so
-  with every order, so it does not light up on the way. If Kagaz is killed, the lights stay as they were at
-  that moment.
+  with every order, so it does not light up on the way. How each light
+  stood is also kept in `light-looks.toml` (readable by this user only) until it
+  is back so. If Kagaz is cut off during a show, by an update, a crash or an
+  empty battery, it puts those lights back when it runs again: at once, then
+  each minute for ten minutes, then the next time. The same goes for a light that
+  could not be reached when a show ended. Not if the light is off or no
+  longer in a colour, if it was told something by hand since, or after a day:
+  then someone wants it as it is. A colour chosen in another app meanwhile looks
+  like the show's and is not noticed.
 - **Someone else.** Changing a light in Kagaz, or a schedule doing so, takes
   that light out of the music first. One switched off from its own app or by
   voice stays off and leaves.

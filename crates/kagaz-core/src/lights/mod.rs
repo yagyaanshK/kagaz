@@ -24,6 +24,7 @@ pub mod wipro_android;
 pub mod music;
 /// Lights that take on the colours of a film.
 pub mod theatre;
+pub mod looks;
 mod seat;
 pub use seat::{Place, Standing};
 /// Lights that follow the sun.
@@ -303,7 +304,13 @@ impl Talk {
             // Nothing to order: a light that is off, and is to stay so.
             _ => match orders(&now, command)? {
                 o if o.is_empty() => now,
-                o => self.link.tell(&o)?,
+                // It took the order, yet says at times what it was a moment
+                // ago: a bar would jump back under the finger.
+                o => {
+                    let mut all = self.link.tell(&o)?;
+                    all.extend(o);
+                    all
+                }
             },
         };
         let s = state(&now).ok_or_else(|| Trouble::Other("this is not a light Kagaz knows how to control".into()))?;
@@ -439,6 +446,10 @@ mod tests {
         assert_eq!(t.send(&Command::Brightness(30)).unwrap().brightness, Some(30));
         let s = t.send(&Command::Colour(Colour { hue: 120, strength: 80 })).unwrap();
         assert_eq!((s.mode, s.colour, s.brightness), (Mode::Colour, Some(Colour { hue: 120, strength: 80 }), Some(30)));
+        // What it was told counts, not what it says it was a moment ago.
+        b.behind.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(t.send(&Command::Brightness(70)).unwrap().brightness, Some(70));
+        b.behind.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(!t.send(&Command::Power(false)).unwrap().on);
         let tone = daylight::Tone { cool: 100, amber: None, brightness: 90 };
         assert!(!t.send(&Command::Daylight { tone, wake: false }).unwrap().on);

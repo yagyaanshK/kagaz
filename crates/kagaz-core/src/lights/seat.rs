@@ -9,7 +9,7 @@
 //! slowest (see [`holds`]).
 
 use super::wire::{Key, Link, Points, Trouble, Version, PORT};
-use super::{state, Numbers, State};
+use super::{looks::Looks, state, Numbers, State};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -154,6 +154,13 @@ pub struct Place {
     pub key: Key,
 }
 
+impl Place {
+    /// An address with its port is a test's.
+    pub(super) fn at(&self) -> Option<SocketAddr> {
+        self.address.parse().ok().or_else(|| self.address.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, PORT)))
+    }
+}
+
 /// A light taking part, and what the show keeps for it (`own`).
 pub(super) struct Seat<T> {
     pub id: String,
@@ -163,6 +170,8 @@ pub(super) struct Seat<T> {
     key: Key,
     /// The start of the clock all lights of the show are told by.
     clock: Instant,
+    /// Where its look is kept, should the show be cut off.
+    looks: Option<Looks>,
     /// What it was to show of late, and since when.
     want: Mutex<VecDeque<(Instant, Shade)>>,
     /// How long it takes to answer, once that is known.
@@ -194,15 +203,15 @@ const HURRIED: Duration = Duration::from_secs(5);
 impl<T: Send + Sync + 'static> Seat<T> {
     /// Takes a light. Its thread begins once `first`, the one that had it
     /// before, has put it back.
-    fn take(p: Place, own: T, clock: Instant, first: Option<JoinHandle<()>>) -> Result<Arc<Seat<T>>, String> {
+    fn take(p: Place, own: T, clock: Instant, looks: Option<Looks>, first: Option<JoinHandle<()>>) -> Result<Arc<Seat<T>>, String> {
         let seat = Arc::new(Seat {
-            // An address with its port is a test's.
-            at: p.address.parse().ok().or_else(|| p.address.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, PORT))),
+            at: p.at(),
             id: p.id,
             version: p.version,
             key: p.key,
             own,
             clock,
+            looks,
             want: Mutex::default(),
             lag: Mutex::new(None),
             silent: AtomicBool::new(false),
@@ -256,12 +265,22 @@ impl<T: Send + Sync + 'static> Seat<T> {
         Link::open(self.at.ok_or(Trouble::Away)?, &self.id, v, &self.key)
     }
 
+    /// It is as it was, or as someone wants it.
+    fn back(&self) {
+        if let Some(l) = &self.looks {
+            l.forget(&self.id);
+        }
+    }
+
     /// The light's own thread, from taking it to putting it back.
     fn play(&self) {
         let mut before: Option<(Numbers, Points)> = None;
         while !self.left() {
             match self.turn(&mut before) {
-                Ok(end) => return self.stands(end),
+                Ok(end) => {
+                    self.back();
+                    return self.stands(end);
+                }
                 Err(_) => {
                     self.stands(Standing::Away);
                     for _ in 0..20 {
@@ -280,6 +299,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
             let (end, mut soon) = (Instant::now() + RETURN, None);
             loop {
                 if self.open().and_then(|mut l| self.put_back(&mut l, n, was)).is_ok() {
+                    self.back();
                     break;
                 }
                 if self.hurry.load(Ordering::Relaxed) {
@@ -300,7 +320,13 @@ impl<T: Send + Sync + 'static> Seat<T> {
         if before.is_none() {
             let p = link.read()?;
             match Numbers::of(&p) {
-                Some(n) if p.get(n.colour).and_then(Value::as_str).is_some_and(|s| n.colour(s).is_some()) => *before = Some((n, p)),
+                Some(n) if p.get(n.colour).and_then(Value::as_str).is_some_and(|s| n.colour(s).is_some()) => {
+                    let p = match &self.looks {
+                        Some(l) => l.take(&self.id, &n, p),
+                        None => p,
+                    };
+                    *before = Some((n, p));
+                }
                 _ => return Ok(Standing::Plain),
             }
         }
@@ -360,65 +386,70 @@ impl<T: Send + Sync + 'static> Seat<T> {
         Ok(Standing::Left)
     }
 
-    /// As it was before, and seen to be. The colour it remembers goes first,
-    /// on its own: a light told its colour shows it, so its mode has to come
-    /// after. All of it is written once whatever the light says of itself, which
-    /// may be old; after that only what still differs.
     fn put_back(&self, link: &mut Link, n: &Numbers, was: &Points) -> Result<(), Trouble> {
-        let mode = was.get(n.mode).and_then(Value::as_str);
-        let keys: &[&str] = match mode {
-            Some("colour") => &[n.mode, n.colour],
-            Some("white") | None => &[n.mode, n.bright, n.cool],
-            // A scene of its own app, with what the scene is.
-            Some(_) => &[n.mode, "25"],
-        };
-        let on = was.get(n.on) == Some(&json!(true));
-        // One that was off goes off with the first word: told its white first,
-        // it would light up the room with it.
-        let told = |mut p: Points| {
-            if !on {
-                p.insert(n.on.into(), json!(false));
-            }
-            p
-        };
-        let mut now = link.read()?;
-        // A light that answers yet keeps to something else is left at that.
-        for go in 0..3 {
-            let differs = |now: &Points, k: &str| was.get(k).is_some_and(|v| now.get(k) != Some(v));
-            if was.contains_key(n.colour) && (go == 0 || differs(&now, n.colour)) && mode != Some("colour") {
-                now = link.tell(&told([(n.colour.to_string(), was[n.colour].clone())].into_iter().collect()))?;
-            }
-            if go == 0 || keys.iter().any(|k| differs(&now, k)) || now.get(n.on) != Some(&json!(on)) {
-                let look: Points = keys.iter().filter_map(|k| Some((k.to_string(), was.get(*k)?.clone()))).collect();
-                now = link.tell(&told(look))?;
-            }
-            // It says at times what it was a moment ago.
-            sleep(Duration::from_millis(300));
-            now = {
-                let mut all = now;
-                all.extend(link.read()?);
-                all
-            };
-            if ![n.on, n.colour].iter().chain(keys).any(|k| differs(&now, k)) {
-                break;
-            }
-        }
-        *held(&self.after) = state(&now);
+        *held(&self.after) = put_back(link, n, was)?;
         Ok(())
     }
+}
+
+/// As it was before, and seen to be. The colour it remembers goes first,
+/// on its own: a light told its colour shows it, so its mode has to come
+/// after. All of it is written once whatever the light says of itself, which
+/// may be old; after that only what still differs.
+pub(super) fn put_back(link: &mut Link, n: &Numbers, was: &Points) -> Result<Option<State>, Trouble> {
+    let mode = was.get(n.mode).and_then(Value::as_str);
+    let keys: &[&str] = match mode {
+        Some("colour") => &[n.mode, n.colour],
+        Some("white") | None => &[n.mode, n.bright, n.cool],
+        // A scene of its own app, with what the scene is.
+        Some(_) => &[n.mode, "25"],
+    };
+    let on = was.get(n.on) == Some(&json!(true));
+    // One that was off goes off with the first word: told its white first,
+    // it would light up the room with it.
+    let told = |mut p: Points| {
+        if !on {
+            p.insert(n.on.into(), json!(false));
+        }
+        p
+    };
+    let mut now = link.read()?;
+    // A light that answers yet keeps to something else is left at that.
+    for go in 0..3 {
+        let differs = |now: &Points, k: &str| was.get(k).is_some_and(|v| now.get(k) != Some(v));
+        if was.contains_key(n.colour) && (go == 0 || differs(&now, n.colour)) && mode != Some("colour") {
+            now = link.tell(&told([(n.colour.to_string(), was[n.colour].clone())].into_iter().collect()))?;
+        }
+        if go == 0 || keys.iter().any(|k| differs(&now, k)) || now.get(n.on) != Some(&json!(on)) {
+            let look: Points = keys.iter().filter_map(|k| Some((k.to_string(), was.get(*k)?.clone()))).collect();
+            now = link.tell(&told(look))?;
+        }
+        // It says at times what it was a moment ago.
+        sleep(Duration::from_millis(300));
+        now = {
+            let mut all = now;
+            all.extend(link.read()?);
+            all
+        };
+        if ![n.on, n.colour].iter().chain(keys).any(|k| differs(&now, k)) {
+            break;
+        }
+    }
+    Ok(state(&now))
 }
 
 /// The lights of a show, from its start to its end.
 pub(super) struct Stage<T> {
     clock: Instant,
+    looks: Option<Looks>,
     end: AtomicBool,
     /// None once it is over: no light can join any more.
     seats: Mutex<Option<Vec<Arc<Seat<T>>>>>,
 }
 
 impl<T: Send + Sync + 'static> Stage<T> {
-    pub fn new() -> Stage<T> {
-        Stage { clock: Instant::now(), end: AtomicBool::new(false), seats: Mutex::new(Some(Vec::new())) }
+    pub fn new(looks: Option<Looks>) -> Stage<T> {
+        Stage { clock: Instant::now(), looks, end: AtomicBool::new(false), seats: Mutex::new(Some(Vec::new())) }
     }
     pub fn seats(&self) -> Vec<Arc<Seat<T>>> {
         held(&self.seats).clone().unwrap_or_default()
@@ -475,10 +506,10 @@ impl<T: Send + Sync + 'static> Stage<T> {
             match seats.iter().position(|s| s.id == p.id) {
                 Some(i) if seats[i].out.load(Ordering::Relaxed) => {
                     let first = held(&seats[i].thread).take();
-                    seats[i] = Seat::take(p, own, self.clock, first)?;
+                    seats[i] = Seat::take(p, own, self.clock, self.looks.clone(), first)?;
                 }
                 Some(i) => take(&seats[i].own, &own),
-                None => seats.push(Seat::take(p, own, self.clock, None)?),
+                None => seats.push(Seat::take(p, own, self.clock, self.looks.clone(), None)?),
             }
         }
         Ok(true)
@@ -549,7 +580,7 @@ mod tests {
     #[test]
     fn what_was_to_be_shown_is_known_for_a_while() {
         let place = Place { id: "a".into(), address: String::new(), version: String::new(), key: [0; 16] };
-        let (seat, ms) = (Seat::take(place, (), Instant::now(), None).unwrap(), Duration::from_millis);
+        let (seat, ms) = (Seat::take(place, (), Instant::now(), None, None).unwrap(), Duration::from_millis);
         let (start, shade) = (Instant::now(), |hue| Shade { hue, strength: 1000, bright: 500 });
         assert_eq!(seat.shade(start), None);
         (0..200).for_each(|i| seat.tell(start + ms(20 * i), shade(i as u16)));
@@ -572,7 +603,7 @@ mod tests {
             b.slow.store(slow, Ordering::Relaxed);
             (room, b)
         });
-        let stage: Stage<String> = Stage::new();
+        let stage: Stage<String> = Stage::new(None);
         let parts = bulbs.iter().enumerate().map(|(i, (room, b))| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key }, room.to_string()));
         assert!(stage.set(parts.collect(), |_, _| ()).unwrap());
         let start = Instant::now();
@@ -617,7 +648,7 @@ mod tests {
             b.slow.store(slow, Ordering::Relaxed);
             b
         });
-        let stage: Stage<String> = Stage::new();
+        let stage: Stage<String> = Stage::new(None);
         let parts = bulbs.iter().enumerate().map(|(i, b)| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key }, "Hall".to_string()));
         assert!(stage.set(parts.collect(), |_, _| ()).unwrap());
         let start = Instant::now();

@@ -25,6 +25,7 @@
 //! cannot flash red either ([`RED_TURN`]). The bounds are applied in one place,
 //! last of all, in [`Lamp::step`].
 
+use super::looks::Looks;
 use super::seat::{held, Answer, lifted, wheel, Calm, Place, Seat, Shade, Stage, Standing, RED_NEAR, STEP};
 use super::State;
 use serde::{Deserialize, Serialize};
@@ -561,18 +562,18 @@ fn listen(source: Source, to: Arc<Sound>) -> Result<Box<dyn Send>, String> {
 }
 
 impl Music {
-    pub fn start(parts: Vec<Part>, source: Source) -> Result<Music, String> {
+    pub fn start(parts: Vec<Part>, source: Source, looks: Option<Looks>) -> Result<Music, String> {
         let sound = Arc::new(Sound::default());
         let listening = listen(source, sound.clone())?;
-        Music::start_with(parts, source, sound, listening)
+        Music::start_with(parts, source, sound, listening, looks)
     }
 
     /// With `sound` that someone else fills for as long as `listening` is kept.
-    pub fn start_with(parts: Vec<Part>, source: Source, sound: Arc<Sound>, listening: Box<dyn Send>) -> Result<Music, String> {
+    pub fn start_with(parts: Vec<Part>, source: Source, sound: Arc<Sound>, listening: Box<dyn Send>, looks: Option<Looks>) -> Result<Music, String> {
         if parts.is_empty() {
             return Err("choose at least one light".into());
         }
-        let shared = Arc::new(Shared { source, heard: Mutex::new(Heard { quiet: true, ..Heard::default() }), sound, why: Mutex::new(None), stage: Stage::new() });
+        let shared = Arc::new(Shared { source, heard: Mutex::new(Heard { quiet: true, ..Heard::default() }), sound, why: Mutex::new(None), stage: Stage::new(looks) });
         let music = Music { shared: shared.clone() };
         music.set(parts)?;
         std::thread::Builder::new()
@@ -998,7 +999,7 @@ mod tests {
                 sleep(Duration::from_millis(20));
             }
         });
-        Music::start_with(parts, Source::Computer, sound, Box::new(())).unwrap()
+        Music::start_with(parts, Source::Computer, sound, Box::new(()), None).unwrap()
     }
 
     #[test]
