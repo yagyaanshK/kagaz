@@ -216,6 +216,50 @@ The data points are the same as over Wi-Fi (20 on, 22 brightness, and so on);
 only the transport and the sealing differ, so the same reading of a light and
 the same working-out of a change serve both.
 
+## Alexa on Ubuntu
+
+**Connect with Alexa** on the Lights connection sheet uses the Amazon account
+that already controls the lights. Select its marketplace (initially
+`amazon.in`), enter the account email or phone number, and complete Amazon's
+sign-in and verification in the browser. Return to Kagaz: the account's lights
+appear on the ordinary Lights page, with switches and brightness sliders.
+Their original app bindings are preserved. Internet access is required, and
+the state says **via Alexa**. Only light endpoints are imported.
+
+The authorized session, including cookies and refresh tokens, is kept in the
+operating system's credential store. No Amazon password is saved. A locked or
+unavailable store produces an error rather than quietly saving plaintext or
+claiming that the session was remembered. Reopening Kagaz restores the saved
+session through AlexaPy's normal validation and refresh. **Reconnect Alexa**
+opens browser sign-in again; **Sign out** removes the saved session and stops
+its helper. The lights stay listed, folded away, and their original pairing
+is unchanged. Lights removed from Kagaz stay removed during account refresh.
+
+This first integration provides the physically verified controls: **on/off
+and brightness**. Colour, colour temperature, Daylight and light shows are
+not exposed for Alexa-only endpoints. Ubuntu is the initial target; the
+Alexa option is not shown on Windows or phones. It uses the unofficial
+[AlexaPy client](https://alexapy.readthedocs.io/en/latest/api/alexaapi/smart-home.html)
+and may need updating when Amazon changes its service.
+
+An Ubuntu distribution must carry the optional helper; Python and pip are not
+required on the user's computer. On a Linux filesystem outside the checkout,
+make a virtualenv, install `scripts/lights-alexa-requirements.txt` and
+`PyInstaller==6.22.3`, then run that environment's Python with:
+
+```sh
+python scripts/build-alexa-helper.py --output /tmp/kagaz-alexa-bundle
+KAGAZ_ALEXA_HELPER=/tmp/kagaz-alexa-bundle/kagaz-alexa-helper \
+  cargo build --release -p kagaz-desktop
+```
+
+For development, `KAGAZ_ALEXA_PYTHON` may point to an isolated environment's
+Python with the pinned requirements installed. The process communicates with
+Rust through private stdin/stdout pipes; the browser handles only sign-in.
+Its cookie serialization is pinned to AlexaPy 1.41.0 and is tested for
+round-tripping without writing session files. The shared adapter is also used
+by the separate compatibility probe below.
+
 ## Optional Alexa compatibility probe
 
 For lights already linked from Wipro to Alexa, `scripts/lights-alexa-probe.py`

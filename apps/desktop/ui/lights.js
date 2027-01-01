@@ -80,7 +80,7 @@ const KagazLights = (() => {
     return words(l.last_state) + (through.has(l.id) ? ` \u00b7 via\u00a0${through.get(l.id)}` : "");
   }
   const usable = (l) => connected.has(l.id) && !away.has(l.id) && !!l.last_state;
-  const accountName = (a) => a.label || a.login;
+  const accountName = (a) => a.label || (a.brand === "alexa" ? `Alexa · ${a.login}` : a.login);
   const some = (n) => `${n} light${n === 1 ? "" : "s"}`;
   const homeWords = (l) => [l.room, l.last_state ? words(l.last_state) : ""].filter(Boolean).join(" · ") || "Not reached yet";
 
@@ -477,7 +477,7 @@ const KagazLights = (() => {
       row("tag", "Name", l.name, () => rename(l));
       row("home", "Room", l.room || "None yet", () => chooseRoom(l));
       const mine = schedulesFor(l);
-      row("clock", "Schedules", [pausedUntil(l) ? `Daylight ${pauseText(pausedUntil(l)).replace("Paused", "paused")}` : follows(l) ? "Daylight" : "", mine.length ? `${mine.length} set` : ""].filter(Boolean).join(" \u00b7 ") || "At a time, sunrise or sunset", () => openSchedules(l));
+      if (!l.id.startsWith("alexa:")) row("clock", "Schedules", [pausedUntil(l) ? `Daylight ${pauseText(pausedUntil(l)).replace("Paused", "paused")}` : follows(l) ? "Daylight" : "", mine.length ? `${mine.length} set` : ""].filter(Boolean).join(" \u00b7 ") || "At a time, sunrise or sunset", () => openSchedules(l));
       row("bin", "Remove from Kagaz", "", () => forget(l), true);
       dlg.appendChild(list);
       const actions = el("div", "actions");
@@ -1065,7 +1065,7 @@ const KagazLights = (() => {
   let daylight = null;
   const follows = (l) => !!daylight && daylight.can && daylight.set.on && daylight.set.lights.includes(l.id);
   const pausedUntil = (l) => (follows(l) && daylight.set.paused[l.id]) || 0;
-  const dayable = () => lights.filter((l) => connected.has(l.id)).sort(byName);
+  const dayable = () => lights.filter((l) => connected.has(l.id) && !l.id.startsWith("alexa:")).sort(byName);
   const minuteText = (t) => clockText(((Math.round(t) % 1440) + 1440) % 1440);
   const toneName = (t) => (t.amber ? "Amber" : whiteName(t.cool));
   function pauseText(until) {
@@ -1611,6 +1611,11 @@ const KagazLights = (() => {
       dlg.append(title, body, note, actions);
       let step = 0; // answers that come after the step they were for are dropped
       let poll = null;
+      let alexaAttempt = null;
+      const stopAlexa = () => {
+        if (alexaAttempt) invoke("lights_alexa_cancel", { attempt: alexaAttempt });
+        alexaAttempt = null;
+      };
       const press = (cls, text, go) => {
         const b = el("button", cls, text);
         b.type = "button";
@@ -1623,6 +1628,7 @@ const KagazLights = (() => {
         note.classList.toggle("working", !!working);
       };
       function page(name, parts, buttons) {
+        stopAlexa();
         step++;
         clearTimeout(poll);
         title.textContent = name;
@@ -1777,7 +1783,7 @@ const KagazLights = (() => {
       function byKey() {
         const pick = el("label", "light-field", "Light");
         const sel = el("select");
-        const open = [...found.map((f) => [f.id, `${f.address} (${f.id.slice(-4)})`]), ...lights.map((l) => [l.id, l.name])];
+        const open = [...found.map((f) => [f.id, `${f.address} (${f.id.slice(-4)})`]), ...lights.filter((l) => !l.id.startsWith("alexa:")).map((l) => [l.id, l.name])];
         for (const [id, name] of open) sel.appendChild(Object.assign(el("option", "", name), { value: id }));
         pick.appendChild(sel);
         const key = field("Its key (16 characters)", true);
@@ -1816,8 +1822,9 @@ const KagazLights = (() => {
           }
           list.appendChild(el("div", "tv-way-section", "Add lights"));
         }
-        if (accounts.some((a) => !a.folded)) row("plus", "Set up a new light", "Out of its box, or reset: put it on your Wi-Fi", () => newLight());
+        if (accounts.some((a) => !a.folded && a.brand !== "alexa")) row("plus", "Set up a new light", "Out of its box, or reset: put it on your Wi-Fi", () => newLight());
         row(accounts.length ? "enter" : "bulb", accounts.length ? "Another Wipro account" : "Your Wipro account", "Email and password — Kagaz stays signed in and syncs", () => wiproSignIn());
+        if (OS === "gnome" || OS === "linux") row("enter", "Connect with Alexa", "Lights already linked to Alexa · keeps your current pairings", () => alexaSignIn());
         row("qr", "Smart Life or Tuya Smart app", "Scan a code from the app that has your lights", () => first());
         row("tools", "Other ways", "A light's own key, or a Tuya developer project", others);
         const buttons = [cancel()];
@@ -1841,6 +1848,59 @@ const KagazLights = (() => {
         }
         page(accounts.length ? "Accounts and lights" : "Connect your lights", [list], buttons);
         if (says) tellNote(says, bad);
+      }
+
+      function alexaSignIn(a) {
+        invoke("lights_qr_stop");
+        const email = field("Amazon account email or phone number");
+        email.input.autocomplete = "username";
+        if (a) { email.input.value = a.login; email.input.readOnly = true; }
+        const market = el("select");
+        market.setAttribute("aria-label", "Amazon marketplace");
+        for (const name of ["amazon.in", "amazon.com", "amazon.co.uk", "amazon.de", "amazon.ca", "amazon.com.au", "amazon.fr", "amazon.it", "amazon.es", "amazon.co.jp", "amazon.com.br", "amazon.com.mx"]) market.appendChild(Object.assign(el("option", "", name), { value: name }));
+        market.value = (a && a.marketplace) || "amazon.in";
+        const marketLabel = el("label", "light-field", "Amazon marketplace");
+        marketLabel.appendChild(market);
+        const room = field("Room for new lights (optional)");
+        if (a) room.input.value = a.room || "";
+        const ok = press("accent", "Continue in browser", () => go());
+        const go = async () => {
+          if (!email.input.value.trim()) { tellNote("Enter your Amazon account email or phone number.", true); return; }
+          ok.disabled = true;
+          const mine = step;
+          tellNote("Opening Amazon sign-in…", false, true);
+          let started;
+          try {
+            started = await invoke("lights_alexa_start", { email: email.input.value.trim(), marketplace: market.value, room: room.input.value.trim() });
+            if (mine !== step) { invoke("lights_alexa_cancel", { attempt: started.attempt }); return; }
+            alexaAttempt = started.attempt;
+            await invoke("open_web", { url: started.url });
+            if (mine !== step) return;
+            tellNote("Complete Amazon sign-in in your browser, then return here. Your lights will appear automatically.", false, true);
+            const check = async () => {
+              try {
+                const got = await invoke("lights_alexa_check", { attempt: started.attempt });
+                if (mine !== step) return;
+                if (!got) { poll = setTimeout(check, 1500); return; }
+                alexaAttempt = null;
+                settle(got);
+                accountLater();
+                page("Alexa connected", [el("p", "light-done", `${some(got.lights_now)} available through Alexa. On/off and brightness work over the internet. Your existing bulb pairings stay in place.`), el("p", "small muted", "Your Alexa session is saved in this device’s secure credential store. Kagaz does not save your Amazon password. Colour, Daylight and light shows require a local light connection.")], [press("accent", "Done", () => finish(null))]);
+                render(); refresh();
+                if (typeof KagazHome !== "undefined" && KagazHome.devicesChanged) KagazHome.devicesChanged();
+              } catch (e) {
+                if (mine !== step) return;
+                stopAlexa(); ok.disabled = false; tellNote(String(e), true);
+              }
+            };
+            poll = setTimeout(check, 1500);
+          } catch (e) {
+            if (mine !== step) return;
+            stopAlexa(); ok.disabled = false; tellNote(String(e), true);
+          }
+        };
+        page(a ? "Reconnect Alexa" : "Connect with Alexa", [el("p", "small muted", "Use the Amazon account that already controls your lights in Alexa. Sign in and complete any verification in your browser. Kagaz saves the authorized session securely, without changing your Wipro or other bulb pairings."), form([marketLabel, email.label, room.label, hiddenSubmit()], go)], [press("", "Back", () => a ? accountPage(a.id) : chooseConnect()), ok]);
+        setTimeout(() => email.input.focus(), 0);
       }
 
       // `a` is an account to sign in to again; none for another one.
@@ -1875,12 +1935,14 @@ const KagazLights = (() => {
         const wrong = !a.folded && trouble.get(id);
         const parts = [el("p", "", `${a.label ? `${a.login} · ` : ""}${a.folded ? "Signed out" : "Signed in"} · ${some(lightsOf(a))}`)];
         if (wrong) parts.push(el("p", "small cap-warn", wrong));
-        parts.push(el("p", "small muted", a.folded
+        parts.push(el("p", "small muted", a.brand === "alexa"
+          ? "These lights are controlled through Alexa over the internet. Signing out removes the saved Alexa session; reconnect to control them again. Their original pairings stay in place."
+          : a.folded
           ? "Its lights are folded away on the Lights page and still work. Sign in to bring them back and keep them up to date."
           : "New lights in this account appear here on their own. If you sign out, its lights are folded away and still work."));
         const { list, row } = rows();
         row("tag", "Name", a.label || "Shown by its email", () => nameAccount(a));
-        if (a.folded || wrong) row("enter", "Sign in again", "With its password", () => wiproSignIn(a));
+        if (a.folded || wrong || a.brand === "alexa") row("enter", a.folded || wrong ? "Sign in again" : "Reconnect Alexa", a.brand === "alexa" ? "In your browser" : "With its password", () => a.brand === "alexa" ? alexaSignIn(a) : wiproSignIn(a));
         if (!a.folded) row("leave", "Sign out", "Keeps its lights, folded away", () => signOut(a));
         parts.push(list);
         const gone = a.folded ? [] : removed.filter((l) => l.account === a.id);
@@ -1938,7 +2000,7 @@ const KagazLights = (() => {
       // A light that is on no Wi-Fi yet, into one of the accounts: asked
       // each time when there are several.
       function newLight() {
-        const mine = accounts.filter((a) => !a.folded);
+        const mine = accounts.filter((a) => !a.folded && a.brand !== "alexa");
         if (mine.length === 1) { setUp(mine[0], () => chooseConnect()); return; }
         const { list, row } = rows();
         for (const a of mine) row("bulb", accountName(a), some(lightsOf(a)), () => setUp(a, () => newLight()));
@@ -2061,7 +2123,7 @@ const KagazLights = (() => {
       }
 
       if (open) accountPage(open); else chooseConnect();
-      dlg.addEventListener("close", () => { step++; clearTimeout(poll); invoke("lights_qr_stop"); invoke("lights_setup_stop"); });
+      dlg.addEventListener("close", () => { step++; clearTimeout(poll); stopAlexa(); invoke("lights_qr_stop"); invoke("lights_setup_stop"); });
     });
   }
 
@@ -2075,6 +2137,7 @@ const KagazLights = (() => {
     removed = v.removed || [];
     connected = new Set(v.connected);
     lights = v.lights.map((l) => {
+      if (l.id.startsWith("alexa:")) through.set(l.id, "Alexa");
       const o = old.get(l.id);
       return o ? Object.assign(o, l, { last_state: o.last_state || l.last_state }) : l;
     });

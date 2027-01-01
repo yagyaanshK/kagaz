@@ -22,6 +22,7 @@ mod fans;
 mod hearing;
 mod lan;
 mod lights;
+mod alexa;
 mod wipro_credentials;
 mod media;
 mod onetouch;
@@ -2290,6 +2291,9 @@ pub fn run() {
             lights::lights_saved,
             lights::lights_scan,
             lights::lights_qr_start,
+            lights::lights_alexa_start,
+            lights::lights_alexa_check,
+            lights::lights_alexa_cancel,
             lights::lights_qr_check,
             lights::lights_qr_stop,
             lights::lights_project,
@@ -2499,6 +2503,7 @@ pub fn run() {
             // Stop the camera engine when the window goes away, and let
             // go of the fans (a kept connection would block them).
             if let tauri::RunEvent::Exit = event {
+                alexa::shutdown();
                 fans::close_links();
                 lights::end_show(std::time::Duration::from_secs(8));
                 #[cfg(not(mobile))]

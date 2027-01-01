@@ -69,6 +69,12 @@ brings that sign-in to Android, keeps a removed light removed, and has Home by
 room ([home.md](home.md)).
 **1.19.0** brings Music to Android, with the microphone or the phone's own sound,
 and has lights answer the music sooner on every device.
+**1.20.0** adds Alexa as an additional Ubuntu Lights connection: browser
+sign-in, OS-vault session persistence, switches and brightness using existing
+Alexa-linked bulbs, without changing their original pairings. The Ubuntu
+build carries its Alexa helper; Windows and Android support come later.
+The separate browser prototype's on/off and brightness have been physically
+verified; the integrated build remains a candidate until tested in Kagaz.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

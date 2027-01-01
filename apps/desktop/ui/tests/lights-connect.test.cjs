@@ -28,7 +28,7 @@ function fixture({ accounts = [], lights = [], trouble = [], answers = {}, remov
   const el = (tag, cls, text) => Object.assign(new Element(tag, text), { className: cls });
   const context = {
     el, icon: () => el('span'), OS: 'linux', found: [], lights, accounts, removed, trouble: new Map(trouble), turned: new Map(), connected: new Set(), away: new Map(),
-    render() {}, rescan() {}, accountLater() {}, settle: value => imports.push(value),
+    render() {}, rescan() {}, refresh() {}, accountLater() {}, settle: value => imports.push(value),
     take: value => { context.accounts = value.accounts; context.lights = value.lights || context.lights; context.removed = value.removed || []; },
     syncAccounts: () => answers.sync(context),
     setTimeout: (run, delay) => { const id = ++timer; timers.set(id, { run, delay }); return id; },
@@ -57,8 +57,8 @@ function fixture({ accounts = [], lights = [], trouble = [], answers = {}, remov
     row: label => all(dlg).find(n => n.tag === 'button' && text(n).includes(label)).events.click(),
     labels: () => all(dlg).filter(n => n.className === 'tv-way').map(text),
     last: command => calls.filter(c => c.command === command).at(-1),
-    poll: () => {
-      const [id, next] = [...timers].find(([, t]) => t.delay === 2000);
+    poll: (delay = 2000) => {
+      const [id, next] = [...timers].find(([, t]) => t.delay === delay);
       timers.delete(id); next.run();
     },
   };
@@ -112,6 +112,47 @@ test('import success reports missing key access and does not claim the bulbs ans
   assert.match(f.text(), /1 light added/);
   assert.match(f.text(), /will now try these lights/);
   assert.match(f.text(), /2 other lights were listed without usable local-control keys/);
+});
+
+test('Alexa offers marketplace selection and browser sign-in without a password field', async () => {
+  const f = fixture({ answers: { lights_alexa_start: () => ({ attempt: 'synthetic-attempt', url: 'http://127.0.0.1:1/synthetic/amazon' }) } });
+  f.row('Connect with Alexa');
+  assert.match(f.text(), /without changing your Wipro/);
+  assert.equal(f.find(n => n.tag === 'select').value, 'amazon.in');
+  assert.equal(f.inputs().some(n => n.type === 'password'), false);
+  f.inputs()[0].value = 'test@example.test';
+  f.click('Continue in browser'); await tick();
+  assert.equal(f.last('lights_alexa_start').args.marketplace, 'amazon.in');
+  assert.equal(f.last('open_web').args.url, 'http://127.0.0.1:1/synthetic/amazon');
+  f.dlg.events.close();
+  assert.equal(f.last('lights_alexa_cancel').args.attempt, 'synthetic-attempt');
+});
+
+test('Alexa completion imports cloud lights without claiming to have local keys', async () => {
+  const got = { lights_now: 2, accounts: [], lights: [] };
+  const f = fixture({ answers: {
+    lights_alexa_start: () => ({ attempt: 'synthetic', url: 'http://127.0.0.1:1/synthetic/amazon' }),
+    lights_alexa_check: () => got,
+  } });
+  f.row('Connect with Alexa'); f.inputs()[0].value = 'test@example.test';
+  f.click('Continue in browser'); await tick();
+  f.poll(1500); await tick();
+  assert.equal(f.imports.length, 1);
+  assert.match(f.text(), /2 lights available through Alexa/);
+  assert.match(f.text(), /secure credential store/);
+  assert.doesNotMatch(f.text(), /Keys saved/);
+  f.dlg.events.close();
+  assert.equal(f.last('lights_alexa_cancel'), undefined);
+});
+
+test('closing while Alexa starts cancels the late sign-in instead of opening a browser', async () => {
+  let finish;
+  const f = fixture({ answers: { lights_alexa_start: () => new Promise(resolve => { finish = resolve; }) } });
+  f.row('Connect with Alexa'); f.inputs()[0].value = 'test@example.test';
+  f.click('Continue in browser'); f.dlg.events.close();
+  finish({ attempt: 'late-attempt', url: 'http://127.0.0.1:1/synthetic/amazon' }); await tick();
+  assert.equal(f.last('open_web'), undefined);
+  assert.equal(f.last('lights_alexa_cancel').args.attempt, 'late-attempt');
 });
 
 // ---------- several accounts ----------

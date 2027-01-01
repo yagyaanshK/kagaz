@@ -1,6 +1,8 @@
 """Synthetic-only tests; no Amazon login, home discovery or physical light."""
 import importlib.util
+import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1]))
 import unittest
 import tempfile
 import re

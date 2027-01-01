@@ -95,9 +95,9 @@ pub(crate) fn list_lock() -> &'static Mutex<()> {
 
 fn view(list: Lights) -> Result<View, String> {
     let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
-    let connected = list.lights.iter().filter(|l| keys.get(&l.id).is_some()).map(|l| l.id.clone()).collect();
     let accounts = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?.accounts;
-    let accounts = accounts.into_iter().map(|a| AccountView { id: a.id(), brand: a.brand, login: a.login, label: a.label, room: a.room, folded: a.folded }).collect();
+    let connected = list.lights.iter().filter(|l| keys.get(&l.id).is_some() || accounts.iter().any(|a| a.id() == l.account && a.brand == super::alexa::BRAND && !a.folded)).map(|l| l.id.clone()).collect();
+    let accounts = accounts.into_iter().map(|a| AccountView { id: a.id(), marketplace: (a.brand == super::alexa::BRAND).then_some(a.country), brand: a.brand, login: a.login, label: a.label, room: a.room, folded: a.folded }).collect();
     Ok(View { list, connected, accounts })
 }
 
@@ -285,6 +285,7 @@ pub async fn lights_project(id: String, secret: String) -> Result<Connected, Str
 /// One light by a key the person has.
 #[tauri::command]
 pub fn light_key(id: String, key: String) -> Result<Connected, String> {
+    if id.starts_with("alexa:") { return Err("Alexa lights do not use a local bulb key. Connect with Alexa instead.".into()); }
     let l = connect::Known { id, name: String::new(), room: String::new(), key: key.trim().into(), uuid: String::new() };
     let c = take(Haul { lights: vec![l], others: 0 }, "")?;
     if c.lights_now == 0 {
@@ -294,6 +295,101 @@ pub fn light_key(id: String, key: String) -> Result<Connected, String> {
 }
 
 // ---------- Wipro / Smart Life account: signed-in, kept in sync ----------
+
+// ---------- Alexa: existing cloud-linked lights, without local keys ----------
+
+#[derive(Serialize)]
+pub struct AlexaStart {
+    attempt: String,
+    url: String,
+}
+
+#[tauri::command]
+pub async fn lights_alexa_start(email: String, marketplace: String, room: String) -> Result<AlexaStart, String> {
+    blocking(move || {
+        let mut accounts = Accounts::default();
+        accounts.sign_in(super::alexa::BRAND, &email, &marketplace, &room);
+        let (attempt, url) = super::alexa::begin(accounts.accounts.remove(0))?;
+        Ok(AlexaStart { attempt, url })
+    }).await
+}
+
+/// A browser-authorized account is imported only after its session has
+/// been saved in the OS vault. Provider IDs never enter the browser flow.
+fn take_alexa(account: &Account, rows: Vec<super::alexa::Light>) -> Result<Connected, String> {
+    let mut count = 0;
+    change_accounts(|a| a.sign_in(super::alexa::BRAND, &account.login, &account.country, &account.room))?;
+    let view = update(|list| {
+        count = merge_alexa(list, account, rows);
+        Ok(())
+    })?;
+    Ok(Connected { view, lights_now: count, others: 0, keys_missing: 0 })
+}
+
+fn merge_alexa(list: &mut Lights, account: &Account, rows: Vec<super::alexa::Light>) -> usize {
+    let mut count = 0;
+    for row in rows {
+        let id = super::alexa::light_id(&account.id(), &row.entity);
+        if list.is_removed(&id) { continue; }
+        if list.find(&id).is_none() { list.add(&id, &row.name, &account.room); }
+        list.set_account(&id, &account.id());
+        if let Ok(state) = row.state.state() { list.note_state(&id, &state); }
+        count += 1;
+    }
+    count
+}
+
+#[cfg(test)]
+mod alexa_import_tests {
+    use super::*;
+    fn account() -> Account {
+        Account { brand: "alexa".into(), login: "synthetic@example.test".into(), country: "amazon.in".into(), room: "Study".into(), ..Account::default() }
+    }
+    fn rows() -> Vec<super::super::alexa::Light> {
+        serde_json::from_value(serde_json::json!([
+            {"entity":"synthetic-light", "name":"Provider name", "state":{"power":"ON","brightness":35}}
+        ])).unwrap()
+    }
+    #[test]
+    fn cloud_import_keeps_local_lights_and_persons_names_and_rooms() {
+        let a = account();
+        let id = super::super::alexa::light_id(&a.id(), "synthetic-light");
+        let mut list = Lights::default();
+        list.add("lan-light", "Local light", "Hall");
+        assert_eq!(merge_alexa(&mut list, &a, rows()), 1);
+        assert_eq!(list.lights.len(), 2);
+        let imported = list.find(&id).unwrap();
+        assert!(imported.address.is_empty());
+        assert_eq!(imported.last_state.as_ref().unwrap().brightness, Some(35));
+        list.rename(&id, "My name").unwrap();
+        list.set_room(&id, "Bedroom").unwrap();
+        merge_alexa(&mut list, &a, rows());
+        let imported = list.find(&id).unwrap();
+        assert_eq!((imported.name.as_str(), imported.room.as_str()), ("My name", "Bedroom"));
+        assert_eq!(list.find("lan-light").unwrap().name, "Local light");
+    }
+    #[test]
+    fn removed_cloud_light_does_not_return_during_sync() {
+        let a = account();
+        let id = super::super::alexa::light_id(&a.id(), "synthetic-light");
+        let mut list = Lights::default();
+        merge_alexa(&mut list, &a, rows());
+        list.forget(&id).unwrap();
+        assert_eq!(merge_alexa(&mut list, &a, rows()), 0);
+        assert!(list.find(&id).is_none());
+        assert!(list.is_removed(&id));
+    }
+}
+
+#[tauri::command]
+pub async fn lights_alexa_check(attempt: String) -> Result<Option<Connected>, String> {
+    blocking(move || super::alexa::check(&attempt)?.map(|(account, rows)| take_alexa(&account, rows)).transpose()).await
+}
+
+#[tauri::command]
+pub async fn lights_alexa_cancel(attempt: String) {
+    let _ = tauri::async_runtime::spawn_blocking(move || super::alexa::cancel(&attempt)).await;
+}
 
 // ---------- accounts that stay signed in ----------
 
@@ -309,6 +405,8 @@ struct AccountView {
     /// Where its new lights go.
     room: String,
     folded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    marketplace: Option<String>,
 }
 
 /// A signed-in account that could not be brought up to date, and why.
@@ -471,13 +569,16 @@ pub async fn lights_accounts_sync() -> Result<Synced, String> {
         if here.is_empty() {
             return Err("not-signed-in".into());
         }
-        let ((lights_now, others, keys_missing), trouble) = with_signer(|signer| {
-            sync_each(&here, |a| {
-                let c = import_account(signer, a, &kept_password(a)?)?;
+        let ((lights_now, others, keys_missing), trouble) = sync_each(&here, |a| {
+            let c = if a.brand == super::alexa::BRAND {
+                take_alexa(a, super::alexa::discover(a)?)?
+            } else if a.brand == WIPRO {
+                let c = with_signer(|signer| import_account(signer, a, &kept_password(a)?))??;
                 afar(&a.id()).welcome();
-                Ok((c.lights_now, c.others, c.keys_missing))
-            })
-        })?;
+                c
+            } else { return Err("This light account provider is not supported.".into()); };
+            Ok((c.lights_now, c.others, c.keys_missing))
+        });
         Ok(Synced { connected: Connected { view: update(|_| Ok(()))?, lights_now, others, keys_missing }, trouble })
     })
     .await
@@ -490,7 +591,11 @@ pub async fn lights_account_fold(id: String) -> Result<View, String> {
     blocking(move || {
         let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
         let account = all.find(&id).ok_or("That account is not on the list.")?;
-        super::wipro_credentials::forget(&account.login)?;
+        if account.brand == super::alexa::BRAND {
+            super::alexa::forget(&account.id())?;
+        } else {
+            super::wipro_credentials::forget(&account.login)?;
+        }
         forget_afar(&id);
         change_accounts(|a| a.fold(&id))?;
         update(|_| Ok(()))
@@ -534,7 +639,7 @@ pub enum SetupNow {
 
 fn signed_in_account(id: &str) -> Result<Account, String> {
     let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
-    let found = all.signed_in().find(|a| a.id() == id).cloned();
+    let found = all.signed_in().find(|a| a.id() == id && a.brand == WIPRO).cloned();
     found.ok_or_else(|| "Sign in to that account first.".into())
 }
 
@@ -748,6 +853,16 @@ fn way_afar(id: &str) -> Result<Account, &'static str> {
 
 /// Tells a light something on this network, or else through its account.
 fn reach(id: &str, command: &Command) -> Result<Told, Failed> {
+    // Alexa endpoints have no LAN key. Never try Tuya or the Wipro signer
+    // for these IDs, even when both accounts are connected.
+    if id.starts_with("alexa:") {
+        let list = Lights::load(&Lights::default_path()).map_err(Failed::other)?;
+        let light = list.find(id).ok_or_else(|| Failed::other("That light is not on the list."))?;
+        let all = Accounts::load(&Lights::accounts_path()).map_err(Failed::other)?;
+        let account = all.find(&light.account).filter(|a| a.brand == super::alexa::BRAND && !a.folded)
+            .ok_or_else(|| Failed::other("Connect with Alexa again to use this light."))?;
+        return super::alexa::send(account, id, command).map(|state| Told { state, through: Some("Alexa") }).map_err(Failed::other);
+    }
     let way = way_afar(id);
     // A light in a show is here.
     let skip = way.is_ok() && !show_now().is_some_and(|m| m.has(id)) && not_here(|n| n.get(id).is_some_and(|t| pass_over(t.elapsed(), command)));
