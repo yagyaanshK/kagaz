@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# `cargo tauri build` enables this; direct release builds must enable it too.
+# Development context includes a local checkout path and is not distributable.
+custom-protocol = ["tauri/custom-protocol"]
+
 [lib]
 # Android loads the app as a shared library (cdylib), iOS as a static one.
 name = "kagaz_desktop_lib"

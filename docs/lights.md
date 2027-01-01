@@ -250,7 +250,7 @@ make a virtualenv, install `scripts/lights-alexa-requirements.txt` and
 ```sh
 python scripts/build-alexa-helper.py --output /tmp/kagaz-alexa-bundle
 KAGAZ_ALEXA_HELPER=/tmp/kagaz-alexa-bundle/kagaz-alexa-helper \
-  cargo build --release -p kagaz-desktop
+  cargo build --release --features custom-protocol -p kagaz-desktop
 ```
 
 For development, `KAGAZ_ALEXA_PYTHON` may point to an isolated environment's

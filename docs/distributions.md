@@ -100,6 +100,12 @@ activating or sharing any replacement. In particular, use neutral package
 authors and remap local paths when compiling. Do not put private values into
 build identifiers, artifact filenames or manifests.
 
+A direct Cargo release build must enable `--features custom-protocol`, as
+`cargo tauri build` does. This selects Tauri's production asset handling.
+Without it, an optimized executable still carries the development context,
+including the local configuration directory; compiler path remapping alone
+does not remove that literal. Inspect the final executable before activation.
+
 Use Python 3.11 or later for the maintenance script. The app itself does not
 need Python. From the project root:
 
