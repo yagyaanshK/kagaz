@@ -691,7 +691,7 @@ mod tests {
             room: String::new(),
             look: Look { feel: Feel::Vivid, bright: 0 },
             side: *side,
-            light: crate::lights::Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key: KEY },
+            light: crate::lights::Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key: KEY, far: None },
         });
         let theatre = Theatre::start(parts.collect(), Box::new(screen), None).unwrap();
         let hue = |i: usize| -> Option<i32> {

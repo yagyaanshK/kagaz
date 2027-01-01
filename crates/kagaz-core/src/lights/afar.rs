@@ -10,8 +10,9 @@
 //! an account that is asked too often may be locked.
 
 use super::wipro::{AppIdentity, Login, Seen, Send, Session, Signer, UNREACHABLE};
-use super::wire::Trouble;
+use super::wire::{Points, Trouble};
 use super::{orders, state, Command, State};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,18 @@ const TAKEN: Duration = Duration::from_secs(4);
 const OFFLINE_WAIT: Duration = Duration::from_secs(10);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 const MOST_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// A show tells an account's lights all at once, this often at the most, or
+/// so much for each of them: about what someone sends who drags a bar in the
+/// maker's own app. Nobody says what it would bear.
+const ROUND: Duration = Duration::from_millis(1000);
+const EACH: Duration = Duration::from_millis(250);
+/// Each refusal doubles it, up to so many times, and a while without one
+/// halves it again.
+const SLOWEST: u32 = 4;
+const EASED: Duration = Duration::from_secs(60);
+/// In a show, no more than one new sign-in in this time.
+const ANEW: Duration = Duration::from_secs(10 * 60);
 
 /// The way to the server, and into the account.
 pub struct Door<'a> {
@@ -49,6 +62,13 @@ struct Held {
     /// When to look again before showing how a light is.
     look_at: Option<Instant>,
     refused: Option<Refused>,
+    /// The lights a show tells through here, and when it last did.
+    shown: HashMap<String, Instant>,
+    /// How many times the pace was halved, and since when that holds.
+    slower: u32,
+    since: Option<Instant>,
+    /// When a show last needed a new sign-in.
+    anew: Option<Instant>,
 }
 
 struct Refused {
@@ -101,6 +121,94 @@ impl Afar {
         }
         now.extend(order);
         state(&now).ok_or_else(odd)
+    }
+}
+
+fn says(why: &str, any: &[&str]) -> bool {
+    let why = why.to_lowercase();
+    why != UNREACHABLE.to_lowercase() && any.iter().any(|w| why.contains(w))
+}
+
+/// For a show ([`super::seat::Far`]).
+impl Afar {
+    /// What the server last heard of the light.
+    pub fn points(&self, door: &Door<'_>, id: &str) -> Result<Points, Trouble> {
+        let mut h = self.held();
+        if !h.will_do(id, &Command::Read) {
+            h.look(door).map_err(Trouble::Other)?;
+        }
+        let seen = h.seen.iter().find(|s| s.id == id).ok_or_else(|| Trouble::Other("this light is no longer in the account".into()))?;
+        if !seen.online {
+            return Err(Trouble::Away);
+        }
+        Ok(seen.points.clone())
+    }
+
+    /// Passes an order on as it is. Unlike [`Afar::send`] a refusal is not
+    /// taken for a sign-in that ran out unless the server says so: it may
+    /// only have been asked too often, and signing in again and again is
+    /// what locks accounts.
+    pub fn show(&self, door: &Door<'_>, id: &str, order: &Points) -> Result<(), Trouble> {
+        let other = Trouble::Other;
+        let login = {
+            let mut h = self.held();
+            h.shown.insert(id.into(), Instant::now());
+            h.login.clone().ok_or_else(|| other("not signed in".into()))?
+        };
+        let told = match door.resume(&login).and_then(|s| s.publish(id, order)) {
+            Err(why) if says(&why, &["session", "log in", "login"]) => {
+                let mut h = self.held();
+                let soon = h.login.as_ref() == Some(&login) && h.anew.is_some_and(|t| t.elapsed() < ANEW);
+                if soon {
+                    Err(why)
+                } else {
+                    h.anew = Some(Instant::now());
+                    let login = h.renew(door, &login, why).map_err(other)?;
+                    drop(h);
+                    door.resume(&login).and_then(|s| s.publish(id, order))
+                }
+            }
+            done => done,
+        };
+        let mut h = self.held();
+        // One refusal slows all lights once, not once for each.
+        let settled = |h: &Held, for_: Duration| h.since.is_none_or(|t| t.elapsed() > for_);
+        match told {
+            Ok(()) => {
+                if h.slower > 0 && settled(&h, EASED) {
+                    (h.slower, h.since) = (h.slower - 1, Some(Instant::now()));
+                }
+                if let Some(seen) = h.seen.iter_mut().find(|s| s.id == id) {
+                    // Switched by this, the server is not asked at once.
+                    let switched = order.iter().any(|(k, v)| v.is_boolean() && seen.points.get(k) != Some(v));
+                    seen.points.extend(order.clone());
+                    if switched {
+                        h.look_at = Some(Instant::now() + 2 * TAKEN);
+                    }
+                }
+                Ok(())
+            }
+            // Only this one has no power: the others go on as they were.
+            Err(why) if says(&why, &["offline"]) => {
+                if let Some(seen) = h.seen.iter_mut().find(|s| s.id == id) {
+                    seen.online = false;
+                }
+                Err(Trouble::Away)
+            }
+            Err(why) => {
+                if why != UNREACHABLE && settled(&h, 2 * ROUND) {
+                    (h.slower, h.since) = ((h.slower + 1).min(SLOWEST), Some(Instant::now()));
+                }
+                Err(other(why))
+            }
+        }
+    }
+
+    /// How often a show may tell each light something now.
+    pub fn pace(&self) -> Duration {
+        let mut h = self.held();
+        h.shown.retain(|_, t| t.elapsed() < Duration::from_secs(20));
+        ROUND.max(EACH * h.shown.len() as u32) * 2u32.pow(h.slower)
     }
 }
 
@@ -214,6 +322,8 @@ mod tests {
         sid: Cell<u32>,
         online: Cell<bool>,
         takes_password: Cell<bool>,
+        /// Why it does not pass anything on.
+        says: RefCell<Option<&'static str>>,
     }
     impl Server {
         fn new() -> Server {
@@ -223,6 +333,7 @@ mod tests {
                 sid: Cell::new(0),
                 online: Cell::new(true),
                 takes_password: Cell::new(true),
+                says: RefCell::default(),
             }
         }
         fn answer(&self, c: &Call) -> Result<Value, String> {
@@ -254,6 +365,7 @@ mod tests {
                     { "devId": "lamp", "cloudOnline": true, "dataPointInfo": { "dps": *self.dps.borrow() } },
                     { "devId": "unplugged", "cloudOnline": false, "dataPointInfo": { "dps": { "20": true, "22": 500 } } },
                 ])),
+                "device.dp.publish" if self.says.borrow().is_some() => no(self.says.borrow().unwrap()),
                 "device.dp.publish" => {
                     assert_eq!((param("v"), &body["gwId"], &body["devId"]), ("1.0", &json!("lamp"), &json!("lamp")));
                     let order: Value = serde_json::from_str(body["dps"].as_str().expect("as text")).unwrap();
@@ -348,5 +460,69 @@ mod tests {
         afar.held().refused.as_mut().unwrap().until = Instant::now();
         tell(&server, &afar, "lamp", Command::Read).unwrap();
         assert_eq!(server.count(SIGN_IN), 1);
+    }
+
+    fn show(server: &Server, afar: &Afar, order: Value) -> Result<(), Trouble> {
+        let identity = AppIdentity { client_id: "testclient".into(), ttid: "sdk_test@testclient".into(), app_version: "3.42.5".into(), endpoint: "https://example.test/api.json".into() };
+        let send = |c: &Call| server.answer(c);
+        let door = Door { signer: &Pretend, send: &send, identity, sign_in: &|s| s.login_email("91", "home@example.test", "synthetic") };
+        match order {
+            Value::Null => afar.points(&door, "lamp").map(|_| ()),
+            order => afar.show(&door, "lamp", order.as_object().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_show_slows_when_refused_and_does_not_sign_in_for_it() {
+        let (server, afar) = (Server::new(), Afar::default());
+        show(&server, &afar, Value::Null).unwrap();
+        show(&server, &afar, json!({ "24": "007803e803e8", "21": "colour" })).unwrap();
+        assert_eq!((afar.pace(), afar.held().seen[0].points["21"].clone()), (ROUND, json!("colour")));
+        // More lights, more seldom each.
+        (0..7).for_each(|i| { afar.held().shown.insert(format!("more-{i}"), Instant::now()); });
+        assert_eq!(afar.pace(), EACH * 8);
+        afar.held().shown.clear();
+
+        server.says.replace(Some("too many requests"));
+        for _ in 0..4 {
+            show(&server, &afar, json!({ "24": "007803e803e8" })).unwrap_err();
+        }
+        // All at once count as one.
+        assert_eq!((afar.pace(), server.count(SIGN_IN)), (ROUND * 2, 1));
+        for _ in 0..9 {
+            afar.held().since = Instant::now().checked_sub(2 * ROUND + EACH);
+            show(&server, &afar, json!({ "24": "007803e803e8" })).unwrap_err();
+        }
+        assert_eq!((afar.pace(), server.count(SIGN_IN)), (ROUND * 16, 1));
+        server.says.replace(None);
+        show(&server, &afar, json!({ "24": "007803e803e8" })).unwrap();
+        assert_eq!(afar.pace(), ROUND * 16);
+        afar.held().since = Instant::now().checked_sub(EASED + EACH);
+        show(&server, &afar, json!({ "24": "007803e803e8" })).unwrap();
+        assert_eq!(afar.pace(), ROUND * 8);
+    }
+
+    #[test]
+    fn a_show_signs_in_anew_once_when_the_session_is_over() {
+        let (server, afar) = (Server::new(), Afar::default());
+        show(&server, &afar, Value::Null).unwrap();
+        server.sid.set(8);
+        show(&server, &afar, json!({ "20": true })).unwrap();
+        assert_eq!(server.count(SIGN_IN), 2);
+        // Ended again at once, as by another device: not again and again.
+        for sid in [20, 30, 40] {
+            server.sid.set(sid);
+            show(&server, &afar, json!({ "20": true })).unwrap_err();
+        }
+        assert_eq!(server.count(SIGN_IN), 2);
+    }
+
+    #[test]
+    fn a_light_without_power_does_not_slow_the_others() {
+        let (server, afar) = (Server::new(), Afar::default());
+        show(&server, &afar, Value::Null).unwrap();
+        server.says.replace(Some("Device is offline"));
+        assert_eq!(show(&server, &afar, json!({ "20": true })), Err(Trouble::Away));
+        assert_eq!((afar.pace(), show(&server, &afar, Value::Null)), (ROUND, Err(Trouble::Away)));
     }
 }

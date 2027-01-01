@@ -8,7 +8,7 @@
 //! A light that does not answer here is reached through the account it is
 //! in, when that is signed in (kagaz-core `lights::afar`): for what the
 //! person does or looks at on the page, for schedules and for Daylight.
-//! Shows stay on the home network.
+//! Shows go that way too, more slowly.
 
 /// Looks with a name.
 pub mod modes;
@@ -26,7 +26,7 @@ use kagaz_core::lights::schedule::{self, Schedule, Schedules, Target, When};
 use kagaz_core::lights::store::{Keys, StoreError};
 use kagaz_core::lights::theatre::{self, Side, Theatre};
 use kagaz_core::lights::wipro::{self, AppIdentity, Session};
-use kagaz_core::lights::wire::Trouble;
+use kagaz_core::lights::wire::{Points, Trouble};
 use kagaz_core::lights::{self, Command, Found, Lights, Standing, State, Talk};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -895,13 +895,38 @@ fn reach(id: &str, command: &Command) -> Result<Told, Failed> {
     Ok(Told { state, through: Some("Wipro") })
 }
 
+/// Does something at an account's server; an error of its own says why it
+/// did not come to that.
+fn at_door<T>(account: &Account, send: wipro::Send<'_>, run: impl FnOnce(&Afar, &Door<'_>) -> T) -> Result<T, String> {
+    let sign_in = |s: &mut Session<'_>| s.login_email(&account.country, &account.login, &kept_password(account)?);
+    let identity = AppIdentity::load()?;
+    with_signer(|signer| run(&afar(&account.id()), &Door { signer, send, identity, sign_in: &sign_in }))
+}
+
+/// A light of a show that is not on this network.
+struct FarLight {
+    account: Account,
+    id: String,
+}
+
+impl lights::Far for FarLight {
+    fn elsewhere(&self) -> bool {
+        not_here(|n| n.contains_key(&self.id))
+    }
+    fn read(&self) -> Result<Points, Trouble> {
+        at_door(&self.account, &wipro::send, |afar, door| afar.points(door, &self.id)).unwrap_or_else(|e| Err(Trouble::Other(e)))
+    }
+    fn tell(&self, points: &Points) -> Result<(), Trouble> {
+        at_door(&self.account, &wipro::send_on, |afar, door| afar.show(door, &self.id, points)).unwrap_or_else(|e| Err(Trouble::Other(e)))
+    }
+    fn pace(&self) -> Duration {
+        afar(&self.account.id()).pace()
+    }
+}
+
 /// Tells a light something through its account.
 fn tell_afar(account: &Account, id: &str, command: &Command) -> Result<State, Failed> {
-    let sign_in = |s: &mut Session<'_>| s.login_email(&account.country, &account.login, &kept_password(account)?);
-    let far = AppIdentity::load().and_then(|identity| {
-        with_signer(|signer| afar(&account.id()).send(&Door { signer, send: &wipro::send, identity, sign_in: &sign_in }, id, command))
-    });
-    match far {
+    match at_door(account, &wipro::send, |afar, door| afar.send(door, id, command)) {
         Ok(Ok(state)) => {
             chosen(id, command);
             Ok(state)
@@ -1126,9 +1151,10 @@ fn bring_back() {
 fn places(ids: &[&String]) -> Result<HashMap<String, lights::Place>, String> {
     let list = Lights::load(&Lights::default_path()).map_err(|e| e.to_string())?;
     let keys = Keys::load(&Keys::default_path()).map_err(|e| e.to_string())?;
+    let far = |id: &str| -> Option<Arc<dyn lights::Far>> { Some(Arc::new(FarLight { account: way_afar(id).ok()?, id: id.into() })) };
     let of = |id: &&String| {
         let (l, key) = list.find(id).zip(keys.get(id))?;
-        Some((l.id.clone(), lights::Place { id: l.id.clone(), address: l.address.clone(), version: l.version.clone(), key }))
+        Some((l.id.clone(), lights::Place { id: l.id.clone(), address: l.address.clone(), version: l.version.clone(), key, far: far(&l.id) }))
     };
     Ok(ids.iter().filter_map(of).collect())
 }

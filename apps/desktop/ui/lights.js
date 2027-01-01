@@ -593,9 +593,9 @@ const KagazLights = (() => {
     ["rave", "Rave", "Full colours, fast and strong. Fast coloured light can bring on seizures: only when it is fine for everyone here."],
   ];
   const keepMusic = (m) => { try { localStorage.setItem(MUSIC_KEPT, JSON.stringify(m)); } catch (_) {} };
-  // Lights with colours, that can be reached on this network: over the
-  // internet they could not keep up.
-  const musical = () => lights.filter((l) => connected.has(l.id) && !through.has(l.id) && l.last_state && l.last_state.colour && !["key", "offline"].includes((away.get(l.id) || {}).why));
+  // Lights with colours, that can be told often enough: here, or more slowly
+  // through Wipro. Alexa takes a request now and then, not a show.
+  const musical = () => lights.filter((l) => connected.has(l.id) && through.get(l.id) !== "Alexa" && l.last_state && l.last_state.colour && !["key", "offline"].includes((away.get(l.id) || {}).why));
 
   // The lights that can take part by room, those in none last.
   function musicRooms() {
@@ -641,7 +641,16 @@ const KagazLights = (() => {
     const a = (now.answers || []).find((a) => a.id === l.id);
     if (!a) return "";
     if (a.ms === null) return "Not answering just now";
+    if (a.far) return `Through Wipro, in ${a.ms} ms`;
     return `Answers in ${a.ms} ms${a.late ? ", too slow for the others to wait for" : ""}`;
+  }
+  // Said before it starts, so that nobody takes the slow lights for a fault.
+  function slowWords(ids, now) {
+    const far = (id) => { const a = ((now && now.answers) || []).find((a) => a.id === id); return a ? a.far : through.get(id) === "Wipro"; };
+    const n = ids.filter(far).length;
+    if (!n) return "";
+    const some = n < ids.length;
+    return `${some ? `${n} of these lights ${n === 1 ? "is" : "are"}` : n === 1 ? "This light is" : "These lights are"} not on this network. Through Wipro ${n === 1 ? "it follows" : "they follow"} more slowly, every second or two.`;
   }
   function answerLine(l) {
     const words = el("span", "light-words", l.name), line = el("span", "small muted light-answer");
@@ -933,6 +942,7 @@ const KagazLights = (() => {
       shiftEnds.append(el("span", "", "More low-sound colours"), el("span", "", "More high-sound colours"));
       shiftBox.append(el("span", "light-label", "Shift"), shift, shiftEnds);
       block("Style", style, styleNote, shiftBox);
+      const slow = el("p", "small muted light-music-slow");
       const meter = el("div", "light-music-meter");
       meter.setAttribute("aria-hidden", "true");
       meter.appendChild(el("span"));
@@ -947,7 +957,7 @@ const KagazLights = (() => {
         },
         waiting: PHONE ? "Your phone may ask you first." : "", dress: () => dress(),
       });
-      dlg.append(el("h3", "ask-title", "Music"), el("p", "small muted light-music-intro", `Lights that move with the sound, which is only listened to, never kept or sent. ${several ? "Each room can have its own mood. " : ""}Stop puts each light back as it was.`), body, foot);
+      dlg.append(el("h3", "ask-title", "Music"), el("p", "small muted light-music-intro", `Lights that move with the sound, which is only listened to, never kept or sent. ${several ? "Each room can have its own mood. " : ""}Stop puts each light back as it was.`), slow, body, foot);
 
       function dress() {
         blocks.forEach((b) => b());
@@ -959,6 +969,8 @@ const KagazLights = (() => {
           : PHONE ? "Whatever plays on this phone, with headphones too. Android asks each time as if to share your screen: Kagaz takes only the sound. Some apps keep their sound to themselves."
           : "Whatever plays here: music, films, a browser tab.";
         styleNote.textContent = pick.style === "pitch" ? "All lights together: colour by how high the sound is for that music, brightness by how loud." : order().some((r) => r.ids.length > 1) ? "The lights of a room take turns, each its own colour: bass, mids, treble." : "A colour each for bass, mids and treble, whichever stands out.";
+        slow.textContent = slowWords(order().flatMap((r) => r.ids), shows.music);
+        slow.hidden = !slow.textContent;
         if (shows.music) meter.firstChild.style.transform = `scaleX(${shows.music.quiet ? 0 : Math.max(0.02, shows.music.level)})`;
         foot._dress();
       }
@@ -1081,16 +1093,19 @@ const KagazLights = (() => {
           if (f) range();
         };
       });
+      const slow = el("p", "small muted light-music-slow");
       const live = el("div", "light-scale light-seen");
       live.setAttribute("aria-hidden", "true");
       const foot = sheetFoot(finish, live, {
         now: () => shows.theatre, words: theatreWords, any: () => order().length > 0, none: several ? "Choose a feel for a room to begin." : "Choose at least one light.",
         send: () => invoke("lights_theatre_set", { rooms: order() }), waiting: "Choose the screen or window in your desktop\u2019s own dialog.", dress: () => dress(),
       });
-      dlg.append(el("h3", "ask-title", "Theatre"), el("p", "small muted light-music-intro", "Lights that take on the colours of a film. The picture is only looked at, never kept or sent. Stop puts each light back as it was."), body, foot);
+      dlg.append(el("h3", "ask-title", "Theatre"), el("p", "small muted light-music-intro", "Lights that take on the colours of a film. The picture is only looked at, never kept or sent. Stop puts each light back as it was."), slow, body, foot);
 
       function dress() {
         blocks.forEach((b) => b());
+        slow.textContent = slowWords(order().flatMap((r) => r.lights.map(([id]) => id)), shows.theatre);
+        slow.hidden = !slow.textContent;
         if (shows.theatre) {
           const t = shows.theatre.tints;
           live.style.background = `linear-gradient(to right, ${[t.left, t.whole, t.right].map(seen).join(", ")})`;

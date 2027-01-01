@@ -80,7 +80,14 @@ The light then says "via Wipro".
   while you are out, with the Lights page closed as well. Nothing is asked of
   Wipro for them unless a schedule comes due or Daylight is on; Daylight then
   looks at the account every five minutes while its lights are not here.
-- **On the home network only:** Music and Theatre.
+- **Music and Theatre** go this way too, for the lights that are not here. They
+  then follow about every second, more seldom with many lights (a second for
+  four, two for eight), all of an account at the same moment. A colour that
+  hardly changed is not sent. Nobody says how much Wipro's server bears: when
+  it refuses something, Kagaz halves the pace, down to one in 16 seconds or
+  so, and does not sign in again for it. Every 20 seconds the light is looked
+  for here, and from then on told directly. Not for lights reached through
+  Alexa. Not yet watched on real lights.
 - **The sign-in** stays in memory while Kagaz is open. If Wipro refuses it,
   Kagaz waits a minute before trying again, then longer each time.
 - **Tried on real Wipro lights** from another network (2026-12-31): they

@@ -7,6 +7,10 @@
 //! was to show at its tick; and since one light answers sooner than another,
 //! the quick ones are told a little later, so that they change with the
 //! slowest (see [`holds`]).
+//!
+//! A light that is not on this network is told through its account ([`Far`]),
+//! at a pace that account bears: all of its lights at once, every second or
+//! more seldom.
 
 use super::wire::{Key, Link, Points, Trouble, Version, PORT};
 use super::{looks::Looks, state, Numbers, State};
@@ -14,7 +18,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,6 +41,10 @@ const GONE: Duration = Duration::from_secs(6);
 const SLIDE: Duration = Duration::from_millis(4);
 /// How long what was to be shown is remembered: longer than `HELD` and a tick.
 const KEPT: Duration = Duration::from_millis(600);
+/// How often a light told through its account is looked at, in case someone
+/// switched it off, and looked for on this network.
+const LOOK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
+const SEEK: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 20_000 });
 /// A system wakes from listening some milliseconds late, from sleep it does not.
 const SURE: Duration = Duration::from_millis(5);
 
@@ -66,6 +74,8 @@ pub struct Answer {
     pub ms: Option<u16>,
     /// Too slow for the others of its room to wait for it.
     pub late: bool,
+    /// It is told through its account.
+    pub far: bool,
 }
 
 /// The least time between two brightenings of a light, in seconds.
@@ -145,6 +155,20 @@ pub enum Standing {
     Left,
 }
 
+/// The way to a light that is not on this network: its account's server.
+pub trait Far: Send + Sync {
+    /// Whether it is already known not to be here, so that it is not looked
+    /// for first.
+    fn elsewhere(&self) -> bool;
+    /// What the server last heard the light say of itself.
+    fn read(&self) -> Result<Points, Trouble>;
+    /// Has the server pass this on.
+    fn tell(&self, points: &Points) -> Result<(), Trouble>;
+    /// How often a light may be told something now. The same for all lights
+    /// of an account, so that they change together.
+    fn pace(&self) -> Duration;
+}
+
 /// A light to take part.
 #[derive(Clone)]
 pub struct Place {
@@ -152,6 +176,8 @@ pub struct Place {
     pub address: String,
     pub version: String,
     pub key: Key,
+    /// None: it can be reached on this network only.
+    pub far: Option<Arc<dyn Far>>,
 }
 
 impl Place {
@@ -168,6 +194,12 @@ pub(super) struct Seat<T> {
     at: Option<SocketAddr>,
     version: String,
     key: Key,
+    far: Option<Arc<dyn Far>>,
+    /// How often in a row it did not answer here, and whether it ever did.
+    misses: AtomicUsize,
+    met: AtomicBool,
+    /// How long its server takes, while it is told through that.
+    far_lag: Mutex<Option<Duration>>,
     /// The start of the clock all lights of the show are told by.
     clock: Instant,
     /// Where its look is kept, should the show be cut off.
@@ -209,6 +241,10 @@ impl<T: Send + Sync + 'static> Seat<T> {
             id: p.id,
             version: p.version,
             key: p.key,
+            far: p.far,
+            misses: AtomicUsize::new(0),
+            met: AtomicBool::new(false),
+            far_lag: Mutex::new(None),
             own,
             clock,
             looks,
@@ -252,8 +288,10 @@ impl<T: Send + Sync + 'static> Seat<T> {
     }
     fn stands(&self, s: Standing) {
         *held(&self.standing) = s;
-        if s != Standing::Playing {
-            *held(&self.lag) = None;
+        if s == Standing::Playing {
+            self.misses.store(0, Ordering::Relaxed);
+        } else {
+            (*held(&self.lag), *held(&self.far_lag)) = (None, None);
             self.silent.store(false, Ordering::Relaxed);
         }
     }
@@ -275,14 +313,27 @@ impl<T: Send + Sync + 'static> Seat<T> {
     /// The light's own thread, from taking it to putting it back.
     fn play(&self) {
         let mut before: Option<(Numbers, Points)> = None;
+        let mut afar = self.far.as_ref().filter(|f| f.elsewhere());
         while !self.left() {
-            match self.turn(&mut before) {
+            let end = match afar {
+                Some(far) => self.turn_far(&**far, &mut before),
+                None => self.turn(&mut before),
+            };
+            match end {
                 Ok(end) => {
                     self.back();
                     return self.stands(end);
                 }
                 Err(_) => {
                     self.stands(Standing::Away);
+                    // Through its account once it is clear that it is not
+                    // here: one that was may only be on a weak Wi-Fi.
+                    let misses = self.misses.fetch_add(1, Ordering::Relaxed) + 1;
+                    let gone = afar.is_none() && (!self.met.load(Ordering::Relaxed) || misses >= 3);
+                    afar = self.far.as_ref().filter(|_| gone);
+                    if afar.is_some() {
+                        continue;
+                    }
                     for _ in 0..20 {
                         if self.left() {
                             break;
@@ -297,40 +348,116 @@ impl<T: Send + Sync + 'static> Seat<T> {
         if let Some((n, was)) = &before {
             self.stands(Standing::Leaving);
             let (end, mut soon) = (Instant::now() + RETURN, None);
+            let mut through = self.far.as_ref().filter(|f| f.elsewhere());
             loop {
-                if self.open().and_then(|mut l| self.put_back(&mut l, n, was)).is_ok() {
+                let back = match through {
+                    Some(far) => self.put_back_far(&**far, n, was),
+                    None => self.open().and_then(|mut l| self.put_back(&mut l, n, was)),
+                };
+                if back.is_ok() {
                     self.back();
                     break;
                 }
                 if self.hurry.load(Ordering::Relaxed) {
                     soon.get_or_insert(Instant::now() + HURRIED);
                 }
-                if Instant::now() >= soon.unwrap_or(end).min(end) {
+                let until = soon.unwrap_or(end).min(end);
+                if Instant::now() >= until {
                     break;
                 }
-                sleep(Duration::from_millis(500));
+                // The one way and the other in turn; its account is not
+                // pressed more than in the show.
+                let rest = through.map_or(Duration::from_millis(500), |f| f.pace());
+                through = if through.is_some() { None } else { self.far.as_ref() };
+                sleep(rest.min(until.saturating_duration_since(Instant::now())));
             }
         }
         self.stands(Standing::Left);
     }
 
+    /// How it is before the show, which is kept; None if it has no colours.
+    fn taken(&self, p: Points) -> Option<(Numbers, Points)> {
+        let n = Numbers::of(&p)?;
+        n.colour(p.get(n.colour)?.as_str()?)?;
+        Some((n, match &self.looks {
+            Some(l) => l.take(&self.id, &n, p),
+            None => p,
+        }))
+    }
+
+    /// Told through its account, until that fails or the light is here.
+    fn turn_far(&self, far: &dyn Far, before: &mut Option<(Numbers, Points)>) -> Result<Standing, Trouble> {
+        let p = far.read()?;
+        if before.is_none() {
+            *before = self.taken(p);
+        }
+        let Some((n, was)) = before.as_ref() else { return Ok(Standing::Plain) };
+        let mut told: Option<(Shade, Instant)> = None;
+        let (mut looked, mut sought) = (Instant::now(), Instant::now());
+        loop {
+            // All lights of the account at the same moments.
+            let round = far.pace().max(Duration::from_millis(1));
+            let due = self.clock + round * (self.clock.elapsed().as_millis() / round.as_millis() + 1) as u32;
+            while !self.left() && Instant::now() < due {
+                sleep(due.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+            }
+            if self.left() {
+                break;
+            }
+            if told.is_some() && looked.elapsed() > LOOK {
+                looked = Instant::now();
+                if far.read()?.get(n.on) == Some(&json!(false)) {
+                    return Ok(Standing::Left);
+                }
+            }
+            let Some(want) = self.shade(due) else { continue };
+            // One that hardly differs is not worth a message.
+            let near = |t: Shade| {
+                let turn = t.hue.abs_diff(want.hue);
+                turn.min(360u16.saturating_sub(turn)) < 6 && t.strength.abs_diff(want.strength) < 60 && t.bright.abs_diff(want.bright) < 50
+            };
+            if !told.is_some_and(|(t, at)| near(t) && at.elapsed() < Duration::from_secs(15)) {
+                let mut p = Points::new();
+                if told.is_none() {
+                    p.insert(n.on.into(), json!(true));
+                }
+                if was.contains_key(n.mode) {
+                    p.insert(n.mode.into(), json!("colour"));
+                }
+                p.insert(n.colour.into(), json!(n.colour_text(want.hue, want.strength as u32, want.bright as u32)));
+                let asked = Instant::now();
+                far.tell(&p)?;
+                told = Some((want, asked));
+                self.stands(Standing::Playing);
+                *held(&self.far_lag) = Some(asked.elapsed());
+            }
+            // Back on its network it is told here again, which is quicker.
+            if sought.elapsed() > SEEK {
+                sought = Instant::now();
+                // At another place its address can be another device's.
+                if self.at.is_some_and(|at| std::net::TcpStream::connect_timeout(&at, Duration::from_millis(250)).is_ok()) && self.open().is_ok() {
+                    return Err(Trouble::Away);
+                }
+            }
+        }
+        self.stands(Standing::Leaving);
+        self.put_back_far(far, n, was)?;
+        Ok(Standing::Left)
+    }
+
+    fn put_back_far(&self, far: &dyn Far, n: &Numbers, was: &Points) -> Result<(), Trouble> {
+        *held(&self.after) = back_far(far, n, was, self.hurry.load(Ordering::Relaxed))?;
+        Ok(())
+    }
+
     /// One connection's worth.
     fn turn(&self, before: &mut Option<(Numbers, Points)>) -> Result<Standing, Trouble> {
         let mut link = self.open()?;
+        self.met.store(true, Ordering::Relaxed);
         if before.is_none() {
-            let p = link.read()?;
-            match Numbers::of(&p) {
-                Some(n) if p.get(n.colour).and_then(Value::as_str).is_some_and(|s| n.colour(s).is_some()) => {
-                    let p = match &self.looks {
-                        Some(l) => l.take(&self.id, &n, p),
-                        None => p,
-                    };
-                    *before = Some((n, p));
-                }
-                _ => return Ok(Standing::Plain),
-            }
+            *before = self.taken(link.read()?);
         }
-        let (n, was) = before.as_ref().expect("read above");
+        let Some((n, was)) = before.as_ref() else { return Ok(Standing::Plain) };
         let mut told: Option<(Shade, Instant)> = None;
         let ticks = || (self.clock.elapsed().as_millis() / TICK.as_millis()) as u32;
         let (mut tick, mut hold) = (ticks(), Duration::ZERO);
@@ -392,18 +519,45 @@ impl<T: Send + Sync + 'static> Seat<T> {
     }
 }
 
+/// What a light in this mode shows, beside whether it is on.
+fn keys_of<'a>(n: &'a Numbers, was: &Points) -> Vec<&'a str> {
+    match was.get(n.mode).and_then(Value::as_str) {
+        Some("colour") => vec![n.mode, n.colour],
+        Some("white") | None => vec![n.mode, n.bright, n.cool],
+        // A scene of its own app, with what the scene is.
+        Some(_) => vec![n.mode, "25"],
+    }
+}
+
+/// As [`put_back`], through its account. Nobody says whether the light heard
+/// it, so what counts is said twice.
+pub(super) fn back_far(far: &dyn Far, n: &Numbers, was: &Points, hurry: bool) -> Result<Option<State>, Trouble> {
+    let on = was.get(n.on) == Some(&json!(true));
+    let told = |keys: &[&str]| -> Points {
+        let look = keys.iter().filter_map(|k| Some((k.to_string(), was.get(*k)?.clone())));
+        look.chain([(n.on.to_string(), json!(on))]).collect()
+    };
+    let colour = was.get(n.mode).and_then(Value::as_str) == Some("colour");
+    if !colour && !hurry && was.contains_key(n.colour) {
+        far.tell(&told(&[n.colour]))?;
+        sleep(Duration::from_millis(500));
+    }
+    let look = told(&keys_of(n, was));
+    far.tell(&look)?;
+    if !hurry {
+        sleep(Duration::from_millis(700));
+        far.tell(&look)?;
+    }
+    Ok(state(was))
+}
+
 /// As it was before, and seen to be. The colour it remembers goes first,
 /// on its own: a light told its colour shows it, so its mode has to come
 /// after. All of it is written once whatever the light says of itself, which
 /// may be old; after that only what still differs.
 pub(super) fn put_back(link: &mut Link, n: &Numbers, was: &Points) -> Result<Option<State>, Trouble> {
     let mode = was.get(n.mode).and_then(Value::as_str);
-    let keys: &[&str] = match mode {
-        Some("colour") => &[n.mode, n.colour],
-        Some("white") | None => &[n.mode, n.bright, n.cool],
-        // A scene of its own app, with what the scene is.
-        Some(_) => &[n.mode, "25"],
-    };
+    let keys = keys_of(n, was);
     let on = was.get(n.on) == Some(&json!(true));
     // One that was off goes off with the first word: told its white first,
     // it would light up the room with it.
@@ -431,7 +585,7 @@ pub(super) fn put_back(link: &mut Link, n: &Numbers, was: &Points) -> Result<Opt
             all.extend(link.read()?);
             all
         };
-        if ![n.on, n.colour].iter().chain(keys).any(|k| differs(&now, k)) {
+        if ![n.on, n.colour].iter().chain(&keys).any(|k| differs(&now, k)) {
             break;
         }
     }
@@ -461,8 +615,9 @@ impl<T: Send + Sync + 'static> Stage<T> {
     /// How each light answers, of those of which it is known.
     pub fn answers(&self) -> Vec<Answer> {
         self.seats().iter().filter_map(|s| {
-            let ms = held(&s.lag).map(|l| l.as_millis() as u16);
-            (ms.is_some() || s.silent.load(Ordering::Relaxed)).then(|| Answer { id: s.id.clone(), ms, late: ms.is_some() && held(&s.hold).is_none() })
+            let (near, far) = (*held(&s.lag), *held(&s.far_lag));
+            let ms = far.or(near).map(|l| l.as_millis().min(u16::MAX as u128) as u16);
+            (ms.is_some() || s.silent.load(Ordering::Relaxed)).then(|| Answer { id: s.id.clone(), ms, late: near.is_some() && held(&s.hold).is_none(), far: far.is_some() })
         }).collect()
     }
 
@@ -579,7 +734,7 @@ mod tests {
 
     #[test]
     fn what_was_to_be_shown_is_known_for_a_while() {
-        let place = Place { id: "a".into(), address: String::new(), version: String::new(), key: [0; 16] };
+        let place = Place { id: "a".into(), address: String::new(), version: String::new(), key: [0; 16], far: None };
         let (seat, ms) = (Seat::take(place, (), Instant::now(), None, None).unwrap(), Duration::from_millis);
         let (start, shade) = (Instant::now(), |hue| Shade { hue, strength: 1000, bright: 500 });
         assert_eq!(seat.shade(start), None);
@@ -604,7 +759,7 @@ mod tests {
             (room, b)
         });
         let stage: Stage<String> = Stage::new(None);
-        let parts = bulbs.iter().enumerate().map(|(i, (room, b))| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key }, room.to_string()));
+        let parts = bulbs.iter().enumerate().map(|(i, (room, b))| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key, far: None }, room.to_string()));
         assert!(stage.set(parts.collect(), |_, _| ()).unwrap());
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(5500) {
@@ -649,7 +804,7 @@ mod tests {
             b
         });
         let stage: Stage<String> = Stage::new(None);
-        let parts = bulbs.iter().enumerate().map(|(i, b)| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key }, "Hall".to_string()));
+        let parts = bulbs.iter().enumerate().map(|(i, b)| (Place { id: i.to_string(), address: b.at.to_string(), version: "3.5".into(), key, far: None }, "Hall".to_string()));
         assert!(stage.set(parts.collect(), |_, _| ()).unwrap());
         let start = Instant::now();
         let play = |till: &dyn Fn(&[Answer]) -> bool, what: &str| {
@@ -681,5 +836,163 @@ mod tests {
         for b in &bulbs {
             assert_eq!(Value::Object(b.points.lock().unwrap().clone()), white);
         }
+    }
+
+    /// An account's server, with a light that takes what it is told.
+    struct Server {
+        points: Mutex<Points>,
+        told: Mutex<Vec<(Instant, Points)>>,
+        refuses: AtomicBool,
+        tries: AtomicUsize,
+        elsewhere: bool,
+        pace: Duration,
+    }
+    impl Server {
+        fn new(points: &Value, elsewhere: bool, pace: u64) -> Arc<Server> {
+            let points = Mutex::new(points.as_object().unwrap().clone());
+            Arc::new(Server { points, told: Mutex::default(), refuses: AtomicBool::new(false), tries: AtomicUsize::new(0), elsewhere, pace: Duration::from_millis(pace) })
+        }
+        fn now(&self) -> Value {
+            Value::Object(held(&self.points).clone())
+        }
+        fn told(&self) -> usize {
+            held(&self.told).len()
+        }
+    }
+    impl Far for Server {
+        fn elsewhere(&self) -> bool {
+            self.elsewhere
+        }
+        fn read(&self) -> Result<Points, Trouble> {
+            Ok(held(&self.points).clone())
+        }
+        fn tell(&self, p: &Points) -> Result<(), Trouble> {
+            self.tries.fetch_add(1, Ordering::Relaxed);
+            if self.refuses.load(Ordering::Relaxed) {
+                return Err(Trouble::Other("too often".into()));
+            }
+            held(&self.told).push((Instant::now(), p.clone()));
+            held(&self.points).extend(p.clone());
+            Ok(())
+        }
+        fn pace(&self) -> Duration {
+            self.pace
+        }
+    }
+
+    const KEY: Key = *b"0123456789abcdef";
+    fn white(on: bool) -> Value {
+        json!({ "20": on, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" })
+    }
+    /// Nobody listens there.
+    const NOWHERE: &str = "127.0.0.1:1";
+    fn stage(lights: &[(&str, &Arc<Server>)]) -> Stage<String> {
+        let stage: Stage<String> = Stage::new(None);
+        let part = |(i, (at, far)): (usize, &(&str, &Arc<Server>))| (Place { id: i.to_string(), address: at.to_string(), version: "3.5".into(), key: KEY, far: Some((*far).clone()) }, "Hall".to_string());
+        assert!(stage.set(lights.iter().enumerate().map(part).collect(), |_, _| ()).unwrap());
+        stage
+    }
+    /// The show goes on until `till`, or too long.
+    fn show(stage: &Stage<String>, what: &str, till: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !till() {
+            assert!(start.elapsed() < Duration::from_secs(12), "{what}: {:?}", stage.lights());
+            let Some(seats) = stage.playing() else { return };
+            let hue = (stage.clock.elapsed().as_millis() / 20 * 3 % 360) as u16;
+            seats.iter().for_each(|s| s.tell(Instant::now(), Shade { hue, strength: 1000, bright: 500 }));
+            sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn lights_elsewhere_follow_through_their_account_together_and_go_back() {
+        let (a, b) = (Server::new(&white(true), true, 250), Server::new(&white(false), true, 250));
+        let stage = stage(&[(NOWHERE, &a), (NOWHERE, &b)]);
+        show(&stage, "both follow", || a.told() >= 8 && b.told() >= 8);
+        assert!(stage.answers().iter().all(|a| a.far && !a.late) && stage.answers().len() == 2);
+        {
+            let (a, b) = (held(&a.told), held(&b.told));
+            assert!(a[0].1["20"] == true && b[0].1["20"] == true && a[1].1["21"] == "colour" && !a[1].1.contains_key("20"));
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x.1["24"], y.1["24"]);
+                assert!(x.0.max(y.0) - x.0.min(y.0) < Duration::from_millis(60));
+            }
+            // Never more often than the account bears.
+            assert!(a.windows(2).all(|w| w[1].0 - w[0].0 > Duration::from_millis(180)));
+        }
+        let after = stage.stop(Duration::from_secs(5));
+        assert_eq!((a.now(), b.now()), (white(true), white(false)));
+        assert_eq!(after.iter().map(|(_, s)| s.on).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn what_hardly_changes_is_not_sent_and_one_switched_off_leaves() {
+        let s = Server::new(&white(true), true, 50);
+        let stage = stage(&[(NOWHERE, &s)]);
+        let same = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                stage.seats()[0].tell(Instant::now(), Shade { hue: 358 + (ms % 3) as u16 % 2, strength: 1000, bright: 500 });
+                sleep(Duration::from_millis(10));
+            }
+        };
+        same(700);
+        same(100);
+        assert_eq!(s.told(), 1);
+        held(&s.points).insert("20".into(), json!(false));
+        same(900);
+        assert!(stage.seats()[0].done());
+        // It stays as that person left it.
+        assert_eq!((s.told(), s.now()["20"].clone()), (1, json!(false)));
+    }
+
+    #[test]
+    fn a_light_not_found_here_goes_through_its_account_and_comes_back_here() {
+        // Kagaz does not know yet that it is elsewhere.
+        let s = Server::new(&white(true), false, 100);
+        let one = stage(&[(NOWHERE, &s)]);
+        show(&one, "through its account", || s.told() >= 3);
+        one.stop(Duration::from_secs(8));
+        assert_eq!(s.now(), white(true));
+
+        // Thought to be elsewhere, it answers here: told here from then on.
+        let (bulb, s) = (stand_in::bulb(Version::V35, KEY, white(true)), Server::new(&white(true), true, 100));
+        let one = stage(&[(&bulb.at.to_string(), &s)]);
+        show(&one, "told here", || bulb.told.lock().unwrap().len() > 8);
+        let far = s.told();
+        assert!(far >= 3);
+        show(&one, "more here", || bulb.told.lock().unwrap().len() > 16);
+        assert_eq!(s.told(), far);
+        assert!(one.answers().iter().all(|a| !a.far));
+        one.stop(Duration::from_secs(8));
+        assert_eq!(Value::Object(bulb.points.lock().unwrap().clone()), white(true));
+
+        // Another device at its address, with another key, is not it.
+        let (other, s) = (stand_in::bulb(Version::V35, *b"fedcba9876543210", white(true)), Server::new(&white(true), true, 100));
+        let one = stage(&[(&other.at.to_string(), &s)]);
+        let start = Instant::now();
+        show(&one, "goes on through its account", || start.elapsed() > Duration::from_secs(5));
+        assert!(one.lights()[0].1 == Standing::Playing && other.told.lock().unwrap().is_empty());
+        one.stop(Duration::from_secs(8));
+        assert_eq!(s.now(), white(true));
+    }
+
+    #[test]
+    fn a_refusing_account_is_not_pressed_and_the_light_still_goes_back() {
+        let s = Server::new(&white(true), true, 400);
+        let stage = stage(&[(NOWHERE, &s)]);
+        show(&stage, "it follows", || s.told() >= 2);
+        s.refuses.store(true, Ordering::Relaxed);
+        s.tries.store(0, Ordering::Relaxed);
+        stage.stop(Duration::from_millis(2500));
+        let tries = s.tries.load(Ordering::Relaxed);
+        assert!((1..=7).contains(&tries), "{tries}");
+        s.refuses.store(false, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(8);
+        while !stage.over() {
+            assert!(Instant::now() < end);
+            sleep(Duration::from_millis(20));
+        }
+        assert_eq!(s.now(), white(true));
     }
 }

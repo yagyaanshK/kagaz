@@ -107,7 +107,10 @@ pub const UNREACHABLE: &str = "Wipro's server cannot be reached. Is this device 
 /// Over the internet. The parameters go as a form body; should a gateway
 /// want them in the query instead, this is the one place to change.
 pub fn send(call: &Call) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    post(&ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build(), call)
+}
+
+fn post(agent: &ureq::Agent, call: &Call) -> Result<Value, String> {
     let form: Vec<(&str, &str)> = call.params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let sent = agent.post(&call.url).send_form(&form);
     let answer = match sent {
@@ -116,6 +119,20 @@ pub fn send(call: &Call) -> Result<Value, String> {
     };
     let text = answer.into_string().map_err(|_| "Wipro's server broke off its answer".to_string())?;
     serde_json::from_str(&text).map_err(|_| "Wipro's server answered something Kagaz does not know".into())
+}
+
+/// The same over a connection that is kept, for a show: one order follows
+/// another, and a new connection each time takes longer than the order. It
+/// does not wait long either, as what it says is soon old.
+pub fn send_on(call: &Call) -> Result<Value, String> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).max_idle_connections_per_host(8).build());
+    let asked = std::time::Instant::now();
+    match post(agent, call) {
+        // The server closes one that was idle: then on a new one.
+        Err(e) if e == UNREACHABLE && asked.elapsed() < Duration::from_secs(2) => send(call),
+        done => done,
+    }
 }
 
 // ---------- the pure parts: the crypto the native code does not do ----------

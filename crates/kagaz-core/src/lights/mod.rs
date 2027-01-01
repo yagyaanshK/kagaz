@@ -26,7 +26,7 @@ pub mod music;
 pub mod theatre;
 pub mod looks;
 mod seat;
-pub use seat::{Place, Standing};
+pub use seat::{Far, Place, Standing};
 /// Lights that follow the sun.
 pub mod daylight;
 /// Looks with a name, still or moving.

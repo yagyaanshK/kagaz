@@ -985,7 +985,7 @@ mod tests {
     const KEY: Key = *b"0123456789abcdef";
 
     fn part(id: &str, at: SocketAddr, version: &str) -> Part {
-        Part { room: String::new(), look: FULL, light: Place { id: id.into(), address: at.to_string(), version: version.into(), key: KEY } }
+        Part { room: String::new(), look: FULL, light: Place { id: id.into(), address: at.to_string(), version: version.into(), key: KEY, far: None } }
     }
     /// Music of pretend sound: a tone that comes and goes.
     fn play(parts: Vec<Part>) -> Music {

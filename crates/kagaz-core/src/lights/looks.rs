@@ -3,7 +3,7 @@
 //! show may be cut off, by an update, a crash or an empty battery: Kagaz puts
 //! the lights back then when it runs again.
 
-use super::seat::put_back;
+use super::seat::{back_far, put_back};
 use super::store::{read, write};
 use super::wire::{Link, Points, Trouble, Version};
 use super::{seat::Place, Numbers, State};
@@ -91,7 +91,20 @@ impl Looks {
     pub fn put_back(&self, p: &Place) -> Result<Option<State>, Trouble> {
         let Some(was) = self.open().1.looks.remove(&p.id).map(|l| l.points.into_iter().collect::<Points>()) else { return Ok(None) };
         let v = Version::read(&p.version).ok_or(Trouble::Away)?;
-        let mut link = Link::open(p.at().ok_or(Trouble::Away)?, &p.id, v, &p.key)?;
+        let mut link = match (p.at().ok_or(Trouble::Away).and_then(|at| Link::open(at, &p.id, v, &p.key)), &p.far) {
+            (Ok(l), _) => l,
+            (Err(_), Some(far)) => {
+                let state = match far.read()? {
+                    now_is if Numbers::of(&now_is).is_some_and(|n| as_in_show(&n, &now_is)) => {
+                        Numbers::of(&was).map_or(Ok(None), |n| back_far(&**far, &n, &was, false))?
+                    }
+                    _ => None,
+                };
+                self.forget(&p.id);
+                return Ok(state);
+            }
+            (Err(e), None) => return Err(e),
+        };
         let now_is = link.read()?;
         let state = match Numbers::of(&now_is) {
             Some(n) if as_in_show(&n, &now_is) => put_back(&mut link, &n, &was)?,
@@ -134,7 +147,7 @@ mod tests {
         let points = |v: &Value| v.as_object().unwrap().clone();
         let n = Numbers::of(&points(&was)).unwrap();
         let b = stand_in::bulb(Version::V35, KEY, was.clone());
-        let place = Place { id: "a".into(), address: b.at.to_string(), version: "3.5".into(), key: KEY };
+        let place = Place { id: "a".into(), address: b.at.to_string(), version: "3.5".into(), key: KEY, far: None };
         let show = || {
             assert_eq!(looks.take("a", &n, points(&was)), points(&was));
             b.points.lock().unwrap().extend(points(&colour));
@@ -165,8 +178,37 @@ mod tests {
         b.points.lock().unwrap().extend(points(&was));
         show();
         let gone = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
-        assert!(looks.put_back(&Place { address: gone.to_string(), ..place }).is_err());
+        let place = Place { address: gone.to_string(), ..place };
+        assert!(looks.put_back(&place).is_err());
         assert_eq!(looks.waiting(), ["a"]);
+        // Through its account, if there is one; as above, only if nobody
+        // changed it since.
+        let account = std::sync::Arc::new(Account(Mutex::new(points(&was))));
+        account.0.lock().unwrap().extend(points(&colour));
+        let place = Place { far: Some(account.clone()), ..place };
+        assert!(looks.put_back(&place).unwrap().is_some_and(|s| s.on));
+        assert_eq!((Value::Object(account.0.lock().unwrap().clone()), looks.waiting().len()), (was.clone(), 0));
+        show();
+        account.0.lock().unwrap().insert("20".into(), json!(false));
+        assert_eq!(looks.put_back(&place), Ok(None));
+        assert_eq!((account.0.lock().unwrap()["20"].clone(), looks.waiting().len()), (json!(false), 0));
+    }
+
+    struct Account(Mutex<Points>);
+    impl super::super::seat::Far for Account {
+        fn elsewhere(&self) -> bool {
+            true
+        }
+        fn read(&self) -> Result<Points, Trouble> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn tell(&self, p: &Points) -> Result<(), Trouble> {
+            self.0.lock().unwrap().extend(p.clone());
+            Ok(())
+        }
+        fn pace(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(50)
+        }
     }
 
     #[test]

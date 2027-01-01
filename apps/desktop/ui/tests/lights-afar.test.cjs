@@ -54,8 +54,8 @@ test('not on this network, and offline everywhere, are told apart', async () => 
   assert.equal(f.standing(f.lamp), 'Offline');
 });
 
-test('music and theatre offer only lights on this network', () => {
-  const lights = ['here', 'afar'].map((id) => ({ id, last_state: { colour: { hue: 1, strength: 1 } } }));
-  const musical = vm.runInNewContext(part('  const musical =', '\n') + '\nmusical', { lights, connected: new Set(['here', 'afar']), away: new Map(), through: new Map([['afar', 'Wipro']]) });
-  assert.deepEqual(musical().map((l) => l.id), ['here']);
+test('music and theatre offer lights reached through Wipro too, not through Alexa', () => {
+  const lights = ['here', 'afar', 'alexa:1'].map((id) => ({ id, last_state: { colour: { hue: 1, strength: 1 } } }));
+  const musical = vm.runInNewContext(part('  const musical =', '\n') + '\nmusical', { lights, connected: new Set(['here', 'afar', 'alexa:1']), away: new Map(), through: new Map([['afar', 'Wipro'], ['alexa:1', 'Alexa']]) });
+  assert.deepEqual(musical().map((l) => l.id), ['here', 'afar']);
 });

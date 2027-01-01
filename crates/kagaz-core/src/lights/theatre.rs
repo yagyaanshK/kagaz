@@ -729,7 +729,7 @@ mod tests {
         let white = json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000003e803e8" });
         let bulbs: Vec<_> = (0..3).map(|_| stand_in::bulb(Version::V33, KEY, white.clone())).collect();
         let parts = |sides: [Side; 3]| -> Vec<Part> {
-            let light = |i: usize| Place { id: i.to_string(), address: bulbs[i].at.to_string(), version: "3.3".into(), key: KEY };
+            let light = |i: usize| Place { id: i.to_string(), address: bulbs[i].at.to_string(), version: "3.3".into(), key: KEY, far: None };
             (0..3).map(|i| Part { room: "Den".into(), look: LOOKS[1], side: sides[i], light: light(i) }).collect()
         };
         let hue = |i: usize| {

@@ -1488,7 +1488,8 @@ button.kz-ic { display: inline-flex; align-items: center; justify-content: cente
 .light-music > button { flex: none; }
 .light-music > button[hidden], .light-music-sheet [hidden], .light-day-sheet [hidden] { display: none; }
 .light-music.on > .ic { background: var(--accent); color: var(--accent-text); }
-.light-music-note, .light-music-intro { margin: 0; line-height: 1.4; }
+.light-music-note, .light-music-intro, .light-music-slow { margin: 0; line-height: 1.4; }
+#main .light-music-slow, .light-sheet .light-music-slow { margin-top: 8px; color: inherit; }
 dialog.light-music-sheet label.light-music-row, dialog.light-day-sheet label.light-music-row { display: flex; flex-direction: row; align-items: center; gap: 16px; min-height: 48px; margin: 0; padding: 4px 0; font-size: 15px; color: var(--text); text-align: left; cursor: pointer; }
 .light-music-row .tv-switch { flex: none; margin: 0; }
 .light-music-lights { display: flex; flex-direction: column; }

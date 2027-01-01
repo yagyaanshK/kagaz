@@ -11,10 +11,10 @@ function music(kept, rooms = [], more, OS = 'gnome') {
   lights[1].last_state = { brightness: 50 }; // no colours
   if (more) more(lights);
   const context = {
-    OS, rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]), through: new Map(),
+    OS, rooms, byName: (a, b) => (a.id < b.id ? -1 : 1), lights, connected: new Set(['a', 'b', 'c']), away: new Map([['c', { why: 'away' }]]), through: new Map([['c', 'Wipro'], ['d', 'Wipro']]),
     localStorage: { getItem: () => kept, setItem() {} },
   };
-  return vm.runInNewContext(source + '\n({ musicKept, answerWords, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; }, from: (l) => { shows.music_from = l; } });', context);
+  return vm.runInNewContext(source + '\n({ musicKept, answerWords, slowWords, musicWords, musical, inMusic, musicRooms, musicPicks, musicOrder, set: (now) => { shows = { music: now }; }, from: (l) => { shows.music_from = l; } });', context);
 }
 const plain = (v) => JSON.parse(JSON.stringify(v));
 const now = (more) => ({ source: 'computer', quiet: false, rooms: [], lights: [['a', 'playing'], ['b', 'playing']], ...more });
@@ -104,6 +104,19 @@ test('a phone starts with its microphone, and speaks of itself', () => {
   assert.equal(own.musicKept().source, 'computer');
   own.from(['microphone']);
   assert.equal(own.musicKept().source, 'microphone');
+});
+
+test('lights told through Wipro say so, and that they are slower', () => {
+  const { answerWords, slowWords } = music(null);
+  const on = now({ answers: [{ id: 'a', ms: 300, late: false, far: true }, { id: 'c', ms: 40, late: false, far: false }] });
+  assert.equal(answerWords(on, { id: 'a' }), 'Through Wipro, in 300 ms');
+  assert.equal(slowWords(['a', 'b'], null), '');
+  assert.match(slowWords(['a', 'c'], null), /^1 of these lights is not on this network\. Through Wipro it follows/);
+  assert.match(slowWords(['c', 'd'], null), /^These lights are .* they follow/);
+  assert.match(slowWords(['c'], null), /^This light is/);
+  // Once it goes on, how each is really told counts.
+  assert.match(slowWords(['a', 'c'], on), /^1 of/);
+  assert.equal(slowWords(['c'], on), '');
 });
 
 test('each light says how soon it answers, once that is known', () => {
