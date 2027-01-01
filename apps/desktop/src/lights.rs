@@ -479,7 +479,7 @@ fn with_signer<T>(run: impl FnOnce(&dyn wipro::Signer) -> T) -> Result<T, String
 static AFAR: Mutex<Option<HashMap<String, Arc<Afar>>>> = Mutex::new(None);
 
 fn afar(account: &str) -> Arc<Afar> {
-    AFAR.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(account.into()).or_default().clone()
+    AFAR.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).entry(account.into()).or_insert_with(|| Arc::new(Afar::kept_in(kagaz_core::paths::config_dir().join("light-told.toml")))).clone()
 }
 
 /// Its sign-in is not to be used any more.
@@ -876,6 +876,9 @@ fn reach(id: &str, command: &Command) -> Result<Told, Failed> {
         match tell(id, command) {
             Ok(state) => {
                 not_here(|n| n.remove(id));
+                if let Ok(account) = &way {
+                    afar(&account.id()).met(id);
+                }
                 return Ok(Told { state, through: None });
             }
             // At another place its address can be another light's.
@@ -915,6 +918,9 @@ impl lights::Far for FarLight {
     }
     fn read(&self) -> Result<Points, Trouble> {
         at_door(&self.account, &wipro::send, |afar, door| afar.points(door, &self.id)).unwrap_or_else(|e| Err(Trouble::Other(e)))
+    }
+    fn news(&self, since: Duration) -> Points {
+        afar(&self.account.id()).news(&self.id, since)
     }
     fn tell(&self, points: &Points) -> Result<(), Trouble> {
         at_door(&self.account, &wipro::send_on, |afar, door| afar.show(door, &self.id, points)).unwrap_or_else(|e| Err(Trouble::Other(e)))

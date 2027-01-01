@@ -24,7 +24,8 @@ use aes_gcm::{Aes128Gcm, KeyInit as _};
 use base64::Engine as _;
 use num_bigint::BigUint;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::time::Duration;
 
@@ -318,6 +319,9 @@ pub struct Seen {
     pub online: bool,
     /// What it reports, numbered as on the home network.
     pub points: Points,
+    /// When the server last heard each of them, in milliseconds of its own
+    /// clock. Lights do not always tell it of a change, so they can be old.
+    pub times: HashMap<String, i64>,
 }
 
 /// A sign-in under way, or gone on with ([`Session::resume`]).
@@ -334,12 +338,14 @@ pub struct Session<'a> {
     ecode: Option<String>,
     /// Where the account lives, two letters: part of a setup code.
     region: String,
+    /// The server's clock at its last answer, in milliseconds.
+    clock: Cell<Option<i64>>,
 }
 
 impl<'a> Session<'a> {
     pub fn start(signer: &'a dyn Signer, send: Send<'a>, identity: AppIdentity) -> Result<Session<'a>, String> {
         let ch_key = signer.ch_key()?;
-        Ok(Session { signer, send, identity, device_id: new_device_id(), ch_key, sid: None, ecode: None, region: String::new() })
+        Ok(Session { signer, send, identity, device_id: new_device_id(), ch_key, sid: None, ecode: None, region: String::new(), clock: Cell::new(None) })
     }
 
     /// Goes on with an earlier sign-in.
@@ -355,6 +361,11 @@ impl<'a> Session<'a> {
     /// What to go on with later; None before it is signed in.
     pub fn login(&self) -> Option<Login> {
         Some(Login { device_id: self.device_id.clone(), sid: self.sid.clone()?, ecode: self.ecode.clone(), region: self.region.clone() })
+    }
+
+    /// The server's clock at its last answer, in milliseconds.
+    pub fn clock(&self) -> i64 {
+        self.clock.get().unwrap_or_else(|| now_secs() as i64 * 1000)
     }
 
     /// One classic call: build the parameters, seal the body, sign, send,
@@ -409,6 +420,9 @@ impl<'a> Session<'a> {
         if answer["success"] == false {
             return Err(complaint(answer));
         }
+        // In whole seconds, where the values' times are in milliseconds: the
+        // end of that second.
+        self.clock.set(answer["t"].as_i64().map(|t| if t < 100_000_000_000 { t * 1000 + 999 } else { t }));
         let inner = match &answer["result"] {
             Value::String(s) => {
                 let plain = open_body(enc_key, s).ok_or("Wipro's answer could not be read")?;
@@ -543,6 +557,7 @@ impl<'a> Session<'a> {
             id: text(&d["devId"]),
             online: d["cloudOnline"] == true,
             points: d["dataPointInfo"]["dps"].as_object().cloned().unwrap_or_default(),
+            times: d["dataPointInfo"]["dpsTime"].as_object().map(|t| t.iter().filter_map(|(k, v)| Some((k.clone(), v.as_i64()?))).collect()).unwrap_or_default(),
         };
         Ok(self.devices()?.iter().map(of).filter(|s| !s.id.is_empty()).collect())
     }

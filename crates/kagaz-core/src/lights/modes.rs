@@ -114,6 +114,10 @@ fn scene(colours: &[Colour], speed: u8, fade: u8, brightness: u8) -> String {
     let each = colours.iter().map(|c| format!("{pace:02x}{fade:02x}02{:04x}{:04x}{:04x}00000000", c.hue % 360, c.strength.min(100) as u16 * 10, brightness.clamp(1, 100) as u16 * 10));
     format!("08{}", each.collect::<String>())
 }
+/// The hues of such a scene, in its order.
+fn hues_in(scene: &str) -> Vec<u16> {
+    (0..).map_while(|i| scene.get(2 + i * 26..28 + i * 26)).filter_map(|c| u16::from_str_radix(&c[6..10], 16).ok()).collect()
+}
 /// The light's own number for a speed of 1 to 100: all of its range, with most
 /// of the way for the slow ones. 15 was seen to fade smoothly and 45 to look
 /// abrupt.
@@ -189,7 +193,19 @@ impl Mode {
     pub fn shown_by(&self, s: &State) -> bool {
         let near = |a: u16, b: u16, by: u16| a.abs_diff(b) <= by || 360 - a.abs_diff(b) <= by;
         s.on && match (&self.look, s.mode) {
-            (Look::Moving { .. }, Kind::Scene | Kind::Colour) => true,
+            (Look::Moving { colours, .. }, Kind::Scene) => {
+                // A scene of other colours is someone else's.
+                let has = s.scene.as_deref().map(hues_in).unwrap_or_default();
+                has.is_empty() || has.len() == colours.len() && colours.iter().all(|c| has.contains(&c.hue))
+            }
+            // Moved by Kagaz it is somewhere between two of them.
+            (Look::Moving { colours, .. }, Kind::Colour) => s.colour.is_none_or(|x| {
+                let way = |from: u16, to: u16| (i32::from(to) - i32::from(from) + 540).rem_euclid(360) - 180;
+                colours.iter().zip(colours.iter().cycle().skip(1)).any(|(a, b)| {
+                    let (all, here) = (way(a.hue, b.hue), way(a.hue, x.hue));
+                    (all.min(0) - 6..=all.max(0) + 6).contains(&here)
+                })
+            }),
             (Look::Colour { colour: c }, Kind::Colour) => s.colour.is_some_and(|x| near(x.hue, c.hue, 4) && x.strength.abs_diff(c.strength) <= 5),
             // A light without colours shows its white for them.
             (Look::Colour { .. } | Look::Moving { .. }, Kind::White) => s.colour.is_none(),
@@ -339,6 +355,22 @@ mod tests {
         assert_ne!(m.at(0, 0.0), m.at(1, 0.0));
         assert_eq!(m.at(0, 0.0), m.at(5, 0.0));
         assert!(Modes::default().modes[0].at(0, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_moving_light_given_another_look_is_out_of_its_mode() {
+        let (m, s) = (party(), state(&points(&new_one())).unwrap());
+        let scene = |of: &Mode, n| match of.shade(n).what { What::Scene { scene } => State { mode: Kind::Scene, scene: Some(scene), ..s.clone() }, _ => panic!() };
+        // Whichever colour it began with, and at any speed.
+        let slow = Mode { look: match m.look.clone() { Look::Moving { colours, together, .. } => Look::Moving { colours, together, speed: 3, fade: 90 }, l => l }, ..m.clone() };
+        assert!((0..5).all(|n| m.shown_by(&scene(&m, n)) && m.shown_by(&scene(&slow, n))));
+        let other = Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 90 }, Colour { hue: 100, strength: 90 }], speed: 55, fade: 55, together: true }, ..m.clone() };
+        assert!(!m.shown_by(&scene(&other, 0)) && !m.shown_by(&State { scene: Some("000e0d0000000000000000c80000".into()), ..scene(&m, 0) }));
+        // Moved by Kagaz: anywhere on its way, not elsewhere.
+        let colour = |hue| State { mode: Kind::Colour, colour: Some(Colour { hue, strength: 90 }), ..s.clone() };
+        assert!([315, 290, 190, 0, 40].iter().all(|h| m.shown_by(&colour(*h))));
+        assert!(!m.shown_by(&State { mode: Kind::White, cool: Some(3), ..s.clone() }));
+        assert!(other.shown_by(&colour(50)) && !other.shown_by(&colour(200)));
     }
 
     #[test]

@@ -44,6 +44,12 @@ const KEPT: Duration = Duration::from_millis(600);
 /// How often a light told through its account is looked at, in case someone
 /// switched it off, and looked for on this network.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
+/// From when on a light that says something else than it was told was changed
+/// by someone: at first it may still say how it was.
+const SETTLED: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 3000 });
+/// A light's word may be about what it was told this long ago.
+const ECHO: Duration = Duration::from_secs(10);
+const ECHO_FAR: Duration = Duration::from_secs(60);
 const SEEK: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 20_000 });
 /// A system wakes from listening some milliseconds late, from sleep it does not.
 const SURE: Duration = Duration::from_millis(5);
@@ -151,8 +157,48 @@ pub enum Standing {
     Leaving,
     /// It has no colours to show.
     Plain,
-    /// Taken out, or switched off elsewhere.
+    /// Taken out, or changed elsewhere.
     Left,
+}
+
+/// What a light was told lately, to tell someone else's change from its echo.
+struct Own {
+    since: Instant,
+    back: Duration,
+    told: VecDeque<(Instant, Shade)>,
+}
+impl Own {
+    fn new(back: Duration) -> Own {
+        Own { since: Instant::now(), back, told: VecDeque::new() }
+    }
+    fn told(&mut self, shade: Shade) {
+        self.told.push_back((Instant::now(), shade));
+        while self.told.front().is_some_and(|(t, _)| t.elapsed() > self.back) {
+            self.told.pop_front();
+        }
+    }
+    /// What someone else made of the light, if that is what it says: another
+    /// mode, or a colour it was not told. None while it is only an echo.
+    fn others(&self, n: &Numbers, says: &Points) -> Option<Points> {
+        if self.told.is_empty() || self.since.elapsed() < SETTLED {
+            return None;
+        }
+        let of = |keys: &[&str]| -> Points { keys.iter().filter_map(|k| Some((k.to_string(), says.get(*k)?.clone()))).collect() };
+        if let Some(mode) = says.get(n.mode).and_then(Value::as_str).filter(|m| *m != "colour") {
+            return Some(if mode == "white" { of(&[n.mode, n.bright, n.cool]) } else { of(&[n.mode, "25"]) });
+        }
+        let (hue, strength, bright) = says.get(n.colour).and_then(Value::as_str).and_then(|c| n.colour(c))?;
+        let near = |t: &Shade| {
+            let turn = t.hue.abs_diff(hue);
+            turn.min(360u16.saturating_sub(turn)) <= 12 && u32::from(t.strength).abs_diff(strength) <= 120 && u32::from(t.bright).abs_diff(bright) <= 120
+        };
+        if self.told.iter().any(|(_, t)| near(t)) {
+            return None;
+        }
+        let mut p = of(&[n.colour]);
+        p.insert(n.mode.into(), json!("colour"));
+        Some(p)
+    }
 }
 
 /// The way to a light that is not on this network: its account's server.
@@ -162,6 +208,11 @@ pub trait Far: Send + Sync {
     fn elsewhere(&self) -> bool;
     /// What the server last heard the light say of itself.
     fn read(&self) -> Result<Points, Trouble>;
+    /// What of that it heard only since so long ago. Nothing, if it does not
+    /// say when.
+    fn news(&self, _since: Duration) -> Points {
+        Points::new()
+    }
     /// Has the server pass this on.
     fn tell(&self, points: &Points) -> Result<(), Trouble>;
     /// How often a light may be told something now. The same for all lights
@@ -393,6 +444,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
         }
         let Some((n, was)) = before.as_ref() else { return Ok(Standing::Plain) };
         let mut told: Option<(Shade, Instant)> = None;
+        let mut own = Own::new(ECHO_FAR);
         let (mut looked, mut sought) = (Instant::now(), Instant::now());
         loop {
             // All lights of the account at the same moments.
@@ -407,6 +459,11 @@ impl<T: Send + Sync + 'static> Seat<T> {
             if told.is_some() && looked.elapsed() > LOOK {
                 looked = Instant::now();
                 if far.read()?.get(n.on) == Some(&json!(false)) {
+                    return Ok(Standing::Left);
+                }
+                if let Some(theirs) = own.others(n, &far.news(own.since.elapsed().saturating_sub(SETTLED))) {
+                    // What it was told after that is taken back.
+                    far.tell(&theirs)?;
                     return Ok(Standing::Left);
                 }
             }
@@ -428,6 +485,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
                 let asked = Instant::now();
                 far.tell(&p)?;
                 told = Some((want, asked));
+                own.told(want);
                 self.stands(Standing::Playing);
                 *held(&self.far_lag) = Some(asked.elapsed());
             }
@@ -459,6 +517,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
         }
         let Some((n, was)) = before.as_ref() else { return Ok(Standing::Plain) };
         let mut told: Option<(Shade, Instant)> = None;
+        let mut own = Own::new(ECHO);
         let ticks = || (self.clock.elapsed().as_millis() / TICK.as_millis()) as u32;
         let (mut tick, mut hold) = (ticks(), Duration::ZERO);
         while !self.left() {
@@ -479,6 +538,12 @@ impl<T: Send + Sync + 'static> Seat<T> {
                 // Switched off by someone, at its app or by voice: that is
                 // what they want, and it stays so.
                 if told.is_some() && says.get(n.on) == Some(&json!(false)) {
+                    return Ok(Standing::Left);
+                }
+                // So is another colour. What it was told after that, before
+                // this was heard, is taken back.
+                if let Some(theirs) = own.others(n, &says) {
+                    link.tell(&theirs)?;
                     return Ok(Standing::Left);
                 }
             }
@@ -506,6 +571,7 @@ impl<T: Send + Sync + 'static> Seat<T> {
             p.insert(n.colour.into(), json!(n.colour_text(want.hue, want.strength as u32, want.bright as u32)));
             link.push(&p)?;
             told = Some((want, Instant::now()));
+            own.told(want);
             self.stands(Standing::Playing);
         }
         self.stands(Standing::Leaving);
@@ -846,11 +912,13 @@ mod tests {
         tries: AtomicUsize,
         elsewhere: bool,
         pace: Duration,
+        /// What someone else did, as the server heard it.
+        news: Mutex<Points>,
     }
     impl Server {
         fn new(points: &Value, elsewhere: bool, pace: u64) -> Arc<Server> {
             let points = Mutex::new(points.as_object().unwrap().clone());
-            Arc::new(Server { points, told: Mutex::default(), refuses: AtomicBool::new(false), tries: AtomicUsize::new(0), elsewhere, pace: Duration::from_millis(pace) })
+            Arc::new(Server { points, told: Mutex::default(), refuses: AtomicBool::new(false), tries: AtomicUsize::new(0), elsewhere, pace: Duration::from_millis(pace), news: Mutex::default() })
         }
         fn now(&self) -> Value {
             Value::Object(held(&self.points).clone())
@@ -865,6 +933,9 @@ mod tests {
         }
         fn read(&self) -> Result<Points, Trouble> {
             Ok(held(&self.points).clone())
+        }
+        fn news(&self, _: Duration) -> Points {
+            held(&self.news).clone()
         }
         fn tell(&self, p: &Points) -> Result<(), Trouble> {
             self.tries.fetch_add(1, Ordering::Relaxed);
@@ -944,6 +1015,47 @@ mod tests {
         assert!(stage.seats()[0].done());
         // It stays as that person left it.
         assert_eq!((s.told(), s.now()["20"].clone()), (1, json!(false)));
+    }
+
+    #[test]
+    fn a_light_someone_gives_another_look_is_theirs() {
+        let (here, far) = (stand_in::bulb(Version::V35, KEY, white(true)), Server::new(&white(true), true, 100));
+        let other = Server::new(&white(true), true, 100);
+        let stage = stage(&[(&here.at.to_string(), &Server::new(&white(true), false, 100)), (NOWHERE, &far), (NOWHERE, &other)]);
+        let start = Instant::now();
+        show(&stage, "they follow", || start.elapsed() > Duration::from_millis(1500));
+        assert!(stage.lights().iter().all(|l| l.1 == Standing::Playing), "its own echo takes none out: {:?}", stage.lights());
+        // White by voice at home, and blue from its own app elsewhere.
+        here.points.lock().unwrap().extend(json!({ "21": "white", "22": 300, "23": 1000 }).as_object().unwrap().clone());
+        held(&far.news).extend(json!({ "24": "00f0006403e8" }).as_object().unwrap().clone());
+        show(&stage, "they left", || stage.seats()[0].done() && stage.seats()[1].done());
+        let now = here.points.lock().unwrap().clone();
+        assert_eq!((&now["21"], &now["22"], &now["23"], &now["20"]), (&json!("white"), &json!(300), &json!(1000), &json!(true)));
+        assert_eq!((far.now()["21"].clone(), far.now()["24"].clone()), (json!("colour"), json!("00f0006403e8")));
+        // The third goes on, and they stay as they were given.
+        let n = other.told();
+        show(&stage, "the other goes on", || other.told() > n + 2);
+        stage.stop(Duration::from_secs(5));
+        assert_eq!((other.now(), here.points.lock().unwrap()["22"].clone()), (white(true), json!(300)));
+    }
+
+    #[test]
+    fn only_what_it_was_not_told_is_someone_elses() {
+        let shade = |hue| Shade { hue, strength: 1000, bright: 500 };
+        let says = |v: Value| v.as_object().unwrap().clone();
+        let mut own = Own::new(ECHO);
+        own.told(shade(355));
+        // Too early: it may still say how it was.
+        assert_eq!(own.others(&super::super::NOW, &says(json!({ "21": "white" }))), None);
+        own.since = Instant::now().checked_sub(SETTLED * 2).unwrap();
+        own.told(shade(90));
+        let of = |v: Value| own.others(&super::super::NOW, &says(v));
+        for echo in [json!({}), json!({ "20": true }), json!({ "21": "colour" }), json!({ "24": "005a03e801f4" }), json!({ "24": "000303de01ea" }), json!({ "22": 10 })] {
+            assert_eq!(of(echo.clone()), None, "{echo}");
+        }
+        assert_eq!(of(json!({ "24": "00c803e801f4" })), Some(says(json!({ "24": "00c803e801f4", "21": "colour" }))));
+        assert!(of(json!({ "24": "005a03e80064" })).is_some());
+        assert_eq!(of(json!({ "21": "scene", "25": "00", "22": 5 })), Some(says(json!({ "21": "scene", "25": "00" }))));
     }
 
     #[test]

@@ -8,11 +8,20 @@
 //! them asks once. The sign-in is kept in memory and used again; when the
 //! server refuses it, Kagaz waits longer each time before it tries anew, as
 //! an account that is asked too often may be locked.
+//!
+//! A light does what it is told and does not always tell the server of it
+//! (seen on real bulbs, 2027-01-02: off for minutes, and on in the server's
+//! list). So Kagaz remembers what it had each light told and when, and the
+//! server's word counts only where it is newer.
 
 use super::wipro::{AppIdentity, Login, Seen, Send, Session, Signer, UNREACHABLE};
 use super::wire::{Points, Trouble};
 use super::{orders, state, Command, State};
-use std::collections::HashMap;
+use super::store::{read, write};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -22,6 +31,9 @@ const SHOWN: Duration = Duration::from_secs(15);
 const WORKED_FROM: Duration = Duration::from_secs(60);
 /// After a change the server is asked sooner whether the light took it.
 const TAKEN: Duration = Duration::from_secs(4);
+/// What a light reports so soon after it was told something else, in the
+/// server's milliseconds, is still from before.
+const LATE: i64 = 2000;
 /// After no internet, after a first refusal, and at the most.
 const OFFLINE_WAIT: Duration = Duration::from_secs(10);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -52,12 +64,34 @@ pub struct Door<'a> {
 #[derive(Default)]
 pub struct Afar {
     held: Mutex<Held>,
+    /// Where what the lights were told is kept, so that it holds after Kagaz
+    /// was closed.
+    file: Option<PathBuf>,
+}
+
+/// What a light was last had told of one thing, and when by the server's clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Told {
+    value: Value,
+    at: i64,
+}
+/// By the light's id, and the thing's number.
+type Notes = BTreeMap<String, BTreeMap<String, Told>>;
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    #[serde(default)]
+    told: Notes,
 }
 
 #[derive(Default)]
 struct Held {
     login: Option<Login>,
+    /// As the lights are, by the server or what they were told since.
     seen: Vec<Seen>,
+    /// As the server has it, and its clock when it said so.
+    raw: Vec<Seen>,
+    clock: i64,
+    told: Notes,
     looked: Option<Instant>,
     /// When to look again before showing how a light is.
     look_at: Option<Instant>,
@@ -78,6 +112,25 @@ struct Refused {
 }
 
 impl Afar {
+    pub fn kept_in(file: PathBuf) -> Afar {
+        let told = read::<Kept>(&file).unwrap_or_default().told;
+        Afar { held: Mutex::new(Held { told, ..Held::default() }), file: Some(file) }
+    }
+    /// Keeps what this light was told; the others in the file may be of
+    /// another account. It is no loss when this fails: the server is believed
+    /// then.
+    fn keep(&self, id: &str) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let Some(file) = &self.file else { return };
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = read::<Kept>(file).unwrap_or_default();
+        match self.held().told.get(id).cloned() {
+            Some(told) => kept.told.insert(id.into(), told),
+            None => kept.told.remove(id),
+        };
+        let _ = write(file, &kept);
+    }
+
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -109,17 +162,23 @@ impl Afar {
         }
         // Not under the lock: many lights are told at the same time.
         let login = login.ok_or_else(|| other("not signed in".into()))?;
-        if let Err(why) = door.resume(&login).and_then(|s| s.publish(id, &order)) {
-            let login = self.held().renew(door, &login, why).map_err(other)?;
-            door.resume(&login).and_then(|s| s.publish(id, &order)).map_err(other)?;
-        }
+        let clock = match door.publish(&login, id, &order) {
+            Ok(clock) => clock,
+            Err(why) => {
+                let login = self.held().renew(door, &login, why).map_err(other)?;
+                door.publish(&login, id, &order).map_err(other)?
+            }
+        };
         let mut h = self.held();
+        h.note(id, &order, clock);
         h.look_at = Some(Instant::now() + TAKEN);
         let mut now = now;
         if let Some(seen) = h.seen.iter_mut().find(|s| s.id == id) {
             seen.points.extend(order.clone());
         }
         now.extend(order);
+        drop(h);
+        self.keep(id);
         state(&now).ok_or_else(odd)
     }
 }
@@ -144,6 +203,24 @@ impl Afar {
         Ok(seen.points.clone())
     }
 
+    /// What the server heard the light say of itself since so long ago, by
+    /// the last look.
+    pub fn news(&self, id: &str, since: Duration) -> Points {
+        let h = self.held();
+        let (Some(looked), Some(seen)) = (h.looked, h.raw.iter().find(|s| s.id == id)) else { return Points::new() };
+        let from = h.clock + looked.elapsed().as_millis() as i64 - since.as_millis() as i64;
+        seen.points.iter().filter(|(k, _)| seen.times.get(*k).is_some_and(|t| *t > from)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// The light was spoken to on its own network: what it was told through
+    /// here is no longer the latest.
+    pub fn met(&self, id: &str) {
+        let told = self.held().told.remove(id);
+        if told.is_some() {
+            self.keep(id);
+        }
+    }
+
     /// Passes an order on as it is. Unlike [`Afar::send`] a refusal is not
     /// taken for a sign-in that ran out unless the server says so: it may
     /// only have been asked too often, and signing in again and again is
@@ -155,7 +232,7 @@ impl Afar {
             h.shown.insert(id.into(), Instant::now());
             h.login.clone().ok_or_else(|| other("not signed in".into()))?
         };
-        let told = match door.resume(&login).and_then(|s| s.publish(id, order)) {
+        let told = match door.publish(&login, id, order) {
             Err(why) if says(&why, &["session", "log in", "login"]) => {
                 let mut h = self.held();
                 let soon = h.login.as_ref() == Some(&login) && h.anew.is_some_and(|t| t.elapsed() < ANEW);
@@ -165,7 +242,7 @@ impl Afar {
                     h.anew = Some(Instant::now());
                     let login = h.renew(door, &login, why).map_err(other)?;
                     drop(h);
-                    door.resume(&login).and_then(|s| s.publish(id, order))
+                    door.publish(&login, id, order)
                 }
             }
             done => done,
@@ -174,7 +251,8 @@ impl Afar {
         // One refusal slows all lights once, not once for each.
         let settled = |h: &Held, for_: Duration| h.since.is_none_or(|t| t.elapsed() > for_);
         match told {
-            Ok(()) => {
+            Ok(clock) => {
+                h.note(id, order, clock);
                 if h.slower > 0 && settled(&h, EASED) {
                     (h.slower, h.since) = (h.slower - 1, Some(Instant::now()));
                 }
@@ -185,6 +263,11 @@ impl Afar {
                     if switched {
                         h.look_at = Some(Instant::now() + 2 * TAKEN);
                     }
+                }
+                // Not each colour of a show; its beginning and its end.
+                if order.values().any(Value::is_boolean) {
+                    drop(h);
+                    self.keep(id);
                 }
                 Ok(())
             }
@@ -216,9 +299,24 @@ impl Door<'_> {
     fn resume(&self, login: &Login) -> Result<Session<'_>, String> {
         Session::resume(self.signer, self.send, self.identity.clone(), login)
     }
+    /// Passes an order on; the server's clock then.
+    fn publish(&self, login: &Login, id: &str, order: &Points) -> Result<i64, String> {
+        let s = self.resume(login)?;
+        s.publish(id, order)?;
+        Ok(s.clock())
+    }
+    fn look(&self, login: &Login) -> Result<(Vec<Seen>, i64), String> {
+        let s = self.resume(login)?;
+        let seen = s.seen()?;
+        Ok((seen, s.clock()))
+    }
 }
 
 impl Held {
+    fn note(&mut self, id: &str, order: &Points, clock: i64) {
+        self.told.entry(id.into()).or_default().extend(order.iter().map(|(k, v)| (k.clone(), Told { value: v.clone(), at: clock })));
+    }
+
     /// Whether what was last seen will do for this.
     fn will_do(&self, id: &str, command: &Command) -> bool {
         if self.look_at.is_some_and(|t| Instant::now() < t) {
@@ -235,14 +333,20 @@ impl Held {
             Some(l) => (l, false),
             None => (self.sign_in(door)?, true),
         };
-        let seen = match door.resume(&login).and_then(|s| s.seen()) {
+        let seen = match door.look(&login) {
             Err(why) if !new => {
                 let login = self.renew(door, &login, why)?;
-                door.resume(&login).and_then(|s| s.seen())
+                door.look(&login)
             }
             done => done,
         };
-        self.seen = seen.map_err(|e| self.refuse(e))?;
+        (self.raw, self.clock) = seen.map_err(|e| self.refuse(e))?;
+        self.seen = self.raw.clone();
+        for s in &mut self.seen {
+            let Some(told) = self.told.get_mut(&s.id) else { continue };
+            told.retain(|k, t| s.times.get(k).is_some_and(|at| *at <= t.at + LATE));
+            s.points.extend(told.iter().map(|(k, t)| (k.clone(), t.value.clone())));
+        }
         self.refused = None;
         self.looked = Some(Instant::now());
         self.look_at = Some(Instant::now() + SHOWN);
@@ -318,6 +422,11 @@ mod tests {
     /// keeps what was published, and knows only the latest sign-in.
     struct Server {
         dps: RefCell<Value>,
+        /// When each was heard, if it says so; and its clock.
+        times: RefCell<Value>,
+        clock: Cell<i64>,
+        /// The light does what it is told, and the server does not hear of it.
+        deaf: Cell<bool>,
         calls: RefCell<Vec<String>>,
         sid: Cell<u32>,
         online: Cell<bool>,
@@ -329,6 +438,9 @@ mod tests {
         fn new() -> Server {
             Server {
                 dps: RefCell::new(json!({ "20": true, "21": "white", "22": 1000, "23": 0, "24": "000003e803e8" })),
+                times: RefCell::new(Value::Null),
+                clock: Cell::new(START),
+                deaf: Cell::new(false),
                 calls: RefCell::default(),
                 sid: Cell::new(0),
                 online: Cell::new(true),
@@ -344,7 +456,7 @@ mod tests {
                 return Err(UNREACHABLE.into());
             }
             let body: Value = open_body(&KEY, param("postData")).map_or(Value::Null, |b| serde_json::from_slice(&b).unwrap());
-            let ok = |v: Value| Ok(json!({ "success": true, "result": { "success": true, "result": v } }));
+            let ok = |v: Value| Ok(json!({ "success": true, "t": self.clock.get() / 1000, "result": { "success": true, "result": v } }));
             let no = |why: &str| Ok(json!({ "success": false, "errorMsg": why }));
             if api == "user.username.token.get" {
                 return ok(json!({ "token": "tok", "exponent": "65537", "publicKey": format!("1{}7", "0".repeat(308)) }));
@@ -362,14 +474,16 @@ mod tests {
             match api.as_str() {
                 "life.home.space.list" => ok(json!([{ "gid": 7 }])),
                 "life.my.group.device.list" => ok(json!([
-                    { "devId": "lamp", "cloudOnline": true, "dataPointInfo": { "dps": *self.dps.borrow() } },
+                    { "devId": "lamp", "cloudOnline": true, "dataPointInfo": { "dps": *self.dps.borrow(), "dpsTime": *self.times.borrow() } },
                     { "devId": "unplugged", "cloudOnline": false, "dataPointInfo": { "dps": { "20": true, "22": 500 } } },
                 ])),
                 "device.dp.publish" if self.says.borrow().is_some() => no(self.says.borrow().unwrap()),
                 "device.dp.publish" => {
                     assert_eq!((param("v"), &body["gwId"], &body["devId"]), ("1.0", &json!("lamp"), &json!("lamp")));
                     let order: Value = serde_json::from_str(body["dps"].as_str().expect("as text")).unwrap();
-                    self.dps.borrow_mut().as_object_mut().unwrap().extend(order.as_object().unwrap().clone());
+                    if !self.deaf.get() {
+                        self.dps.borrow_mut().as_object_mut().unwrap().extend(order.as_object().unwrap().clone());
+                    }
                     ok(json!(true))
                 }
                 other => panic!("unexpected call {other}"),
@@ -380,6 +494,7 @@ mod tests {
         }
     }
 
+    const START: i64 = 1_800_000_000_000;
     const LIST: &str = "life.my.group.device.list";
     const SIGN_IN: &str = "user.email.password.login";
     const PUBLISH: &str = "device.dp.publish";
@@ -412,6 +527,46 @@ mod tests {
         // A light that cannot be reached is not told anything.
         assert_eq!(tell(&server, &afar, "unplugged", Command::Power(true)), Err(Trouble::Away));
         assert_eq!(server.count(PUBLISH), 2);
+    }
+
+    #[test]
+    fn what_the_server_has_not_heard_of_does_not_undo_what_was_told() {
+        let dir = std::env::temp_dir().join(format!("kagaz-afar-{}", super::super::wire::random::<8>().iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let (server, afar) = (Server::new(), Afar::kept_in(dir.join("told.toml")));
+        let heard = |at: i64| server.times.replace(json!({ "20": at, "21": at, "22": at, "23": at, "24": at }));
+        let look = |afar: &Afar| {
+            afar.held().look_at = None;
+            tell(&server, afar, "lamp", Command::Read).unwrap()
+        };
+        heard(START - 3_000_000);
+        server.deaf.set(true);
+        assert!(look(&afar).on);
+        tell(&server, &afar, "lamp", Command::Power(false)).unwrap();
+        // Minutes later it still lists it as on, and as white as it was.
+        server.clock.set(START + 600_000);
+        assert_eq!((look(&afar).on, look(&afar).brightness), (false, Some(100)));
+        // Also after Kagaz was closed.
+        let afar = Afar::kept_in(dir.join("told.toml"));
+        assert!(!look(&afar).on);
+        // By its clock, whatever this computer's says.
+        assert_eq!(afar.held().clock, START + 600_999);
+        assert!(afar.held().told["lamp"].values().all(|t| t.at == START + 999));
+        // What was under way when it was told is not news.
+        heard(START + 900);
+        assert!(!look(&afar).on);
+        // Someone switched it on since, and the server heard: that counts,
+        // and from then on so does all it hears.
+        heard(START + 300_000);
+        assert!(look(&afar).on);
+        assert!(afar.held().told["lamp"].is_empty());
+        // So does what was done on its own network.
+        tell(&server, &afar, "lamp", Command::Power(false)).unwrap();
+        afar.met("lamp");
+        assert!(look(&afar).on);
+        // News is what it heard lately.
+        assert!(afar.news("lamp", Duration::from_secs(60)).is_empty());
+        assert_eq!(afar.news("lamp", Duration::from_secs(600)).len(), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

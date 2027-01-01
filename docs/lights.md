@@ -75,6 +75,12 @@ The light then says "via Wipro".
 - **Which account.** Each light goes through the one it came from. Lights of
   an account that is signed out, or added by a code or a key, work on their
   own network only and otherwise say "Not on this network".
+- **What counts as how it is.** Lights do what they are told and do not always
+  tell Wipro of it, whose list then shows an old state for minutes or hours (seen
+  on real bulbs, 2027-01-02). Wipro says when it heard each value, so Kagaz keeps
+  what it last told the light, in `light-told.toml`, and takes Wipro's word only
+  where that is newer. A change made in another app that the light did not tell
+  Wipro of cannot be known this way.
 - **Sliders** send where they are let go, not every step on the way.
 - **Schedules and Daylight** go this way too, so they switch lights at home
   while you are out, with the Lights page closed as well. Nothing is asked of
@@ -352,7 +358,8 @@ or deleted, and new ones made. They are kept on this device only.
 - **Several at once**, in different rooms. A light that goes from one mode into
   another is still put back to how it was before the first.
 - **A light changed by hand**, by a schedule, or in another app leaves its mode
-  and is not put back. Daylight leaves a light alone while it is in a mode. Music
+  and is not put back; one that moves, when it plays a scene of other colours or
+  shows a colour or white of its own. Daylight leaves a light alone while it is in a mode. Music
   and Theatre take it, and give it back to its mode.
 - **Out of reach** when its mode is turned off, a light goes back once it is there
   again, within a day, while Kagaz runs. On this network or through its Wipro
@@ -518,8 +525,14 @@ until started from the Lights page, and over with Stop, or when Kagaz quits.
   then someone wants it as it is. A colour chosen in another app meanwhile looks
   like the show's and is not noticed.
 - **Someone else.** Changing a light in Kagaz, or a schedule doing so, takes
-  that light out of the music first. One switched off from its own app or by
-  voice stays off and leaves.
+  that light out of the music first. So does changing it from its own app, by
+  voice, or from another Kagaz: the latest a person did counts. Switched off it
+  stays off; given another colour or white it keeps that, and the other lights go
+  on. Of two Kagaz with a show on the same lights, the one started last has them.
+  Kagaz tells someone else's colour from the echo of its own by what it told
+  the light in the last ten seconds, so a colour close to one of those is not
+  noticed. Through its Wipro account this takes half a minute or more, and
+  only works for what the light tells Wipro. Tested with pretend lights only.
 
 ## Theatre
 
