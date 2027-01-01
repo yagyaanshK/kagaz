@@ -1858,12 +1858,15 @@ fn main() {
 /// and the next time Kagaz is opened its new activity gets a new window.
 #[cfg(target_os = "android")]
 mod reopen {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::OnceLock;
     use tauri::{AppHandle, Manager};
 
     pub static APP: OnceLock<AppHandle> = OnceLock::new();
-    pub static CLOSED: AtomicBool = AtomicBool::new(false);
+    /// The app's last window closed, and its process stayed.
+    static CLOSED: AtomicBool = AtomicBool::new(false);
+    /// How many of Android's activities there are for it to be shown in.
+    static ACTIVITIES: AtomicUsize = AtomicUsize::new(0);
 
     /// Called by MainActivity.onCreate (after the activity is registered).
     #[no_mangle]
@@ -1871,7 +1874,37 @@ mod reopen {
         _env: *mut std::ffi::c_void,
         _this: *mut std::ffi::c_void,
     ) {
-        if !CLOSED.swap(false, Ordering::AcqRel) {
+        ACTIVITIES.fetch_add(1, Ordering::SeqCst);
+        fill();
+    }
+
+    /// Called by MainActivity.onDestroy, before its window closes.
+    #[no_mangle]
+    pub extern "system" fn Java_app_kagaz_MainActivity_kagazGone(
+        _env: *mut std::ffi::c_void,
+        _this: *mut std::ffi::c_void,
+    ) {
+        let _ = ACTIVITIES.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// Whether an activity is there though the last window has closed.
+    /// Android can open the app anew before it takes the old activity away,
+    /// as after an update: the new one is then without a window, a blank page.
+    pub fn empty_activity() -> bool {
+        ACTIVITIES.load(Ordering::SeqCst) > 0
+    }
+
+    /// The last window has closed and the process stays.
+    pub fn closed() {
+        CLOSED.store(true, Ordering::SeqCst);
+        if empty_activity() {
+            fill();
+        }
+    }
+
+    /// Gives the activity on the screen the app's window, if that had closed.
+    fn fill() {
+        if !CLOSED.swap(false, Ordering::SeqCst) {
             return;
         }
         let Some(app) = APP.get().cloned() else {
@@ -2407,10 +2440,10 @@ pub fn run() {
             // lights that move with the sound.
             #[cfg(target_os = "android")]
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
-                if calls::wanted() || hearing::on() {
+                if calls::wanted() || hearing::on() || reopen::empty_activity() {
                     api.prevent_exit();
-                    reopen::CLOSED.store(true, std::sync::atomic::Ordering::Release);
-                    eprintln!("kagaz: window closed; the doorbell line or the music stays");
+                    eprintln!("kagaz: window closed; the process stays");
+                    reopen::closed();
                     return;
                 }
             }

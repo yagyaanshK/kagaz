@@ -52,6 +52,10 @@ class MainActivity : TauriActivity() {
    *  app was closed while its process stayed (the doorbell line runs on). */
   private external fun kagazShown()
 
+  /** And that this activity goes: one that Android opened meanwhile, as
+   *  after an update, gets the window then. */
+  private external fun kagazGone()
+
   override fun onCreate(savedInstanceState: Bundle?) {
     KagazNative.attach(this)
     super.onCreate(savedInstanceState)
@@ -180,6 +184,11 @@ class MainActivity : TauriActivity() {
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
     if (CallVolume.active && CallVolume.key(event.keyCode, event.action == KeyEvent.ACTION_DOWN)) return true
     return super.dispatchKeyEvent(event)
+  }
+
+  override fun onDestroy() {
+    kagazGone()
+    super.onDestroy()
   }
 
   override fun onNewIntent(intent: Intent) {
