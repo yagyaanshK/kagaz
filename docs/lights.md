@@ -81,6 +81,8 @@ The light then says "via Wipro".
   what it last told the light, in `light-told.toml`, and takes Wipro's word only
   where that is newer. A change made in another app that the light did not tell
   Wipro of cannot be known this way.
+  Asking the light to report, by an order with empty values as the app's own code
+  has it, was accepted by Wipro and brought no report from a real bulb.
 - **Sliders** send where they are let go, not every step on the way.
 - **Schedules and Daylight** go this way too, so they switch lights at home
   while you are out, with the Lights page closed as well. Nothing is asked of
