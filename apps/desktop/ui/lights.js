@@ -77,7 +77,8 @@ const KagazLights = (() => {
     const w = away.get(l.id);
     if (w) return w.why === "key" ? "Connect it again" : w.why === "away" ? "Not on this network" : w.why === "offline" ? "Offline" : "Needs a look";
     if (!l.last_state) return "Checking…";
-    return words(l.last_state) + (through.has(l.id) ? ` \u00b7 via\u00a0${through.get(l.id)}` : "");
+    const mode = modeOf(l);
+    return (mode && l.last_state.on ? `${modeMoves(l) ? "Moving" : words(l.last_state)} \u00b7 ${mode.name}` : words(l.last_state)) + (through.has(l.id) ? ` \u00b7 via\u00a0${through.get(l.id)}` : "");
   }
   const usable = (l) => connected.has(l.id) && !away.has(l.id) && !!l.last_state;
   const accountName = (a) => a.label || (a.brand === "alexa" ? `Alexa · ${a.login}` : a.login);
@@ -116,6 +117,7 @@ const KagazLights = (() => {
         away.delete(l.id);
         if (whose) through.set(l.id, whose); else through.delete(l.id);
         if (c.kind !== "read" && follows(l)) askDaylight(); // its pause begins or ends
+        if (c.kind !== "read" && modeOf(l)) askModes(); // it is out of it
         // Under a held slider what the finger shows stays.
         if (!line.next && !held) l.last_state = now;
       }
@@ -190,10 +192,12 @@ const KagazLights = (() => {
     b.appendChild(icon("bulb"));
     return b;
   }
+  // Moving, a light is drawn in the first of its colours.
+  const shown = (l) => (modeMoves(l) ? modeColours(modeOf(l).look)[0] : glow(l.last_state));
   function tint(b, l) {
     const lit = usable(l) && l.last_state.on;
     b.classList.toggle("lit", lit);
-    b.style.setProperty("--glow", lit ? glow(l.last_state) : "transparent");
+    b.style.setProperty("--glow", lit ? shown(l) : "transparent");
   }
 
   // ---------- the page ----------
@@ -228,7 +232,7 @@ const KagazLights = (() => {
     sw.checked = ok && s.on;
     sw.disabled = !ok;
     const dim = c.querySelector(".light-dim");
-    dim.hidden = !ok || s.brightness == null || inShow(l);
+    dim.hidden = !ok || s.brightness == null || inShow(l) || modeMoves(l);
     dim.classList.toggle("off", ok && !s.on);
     if (!dim.hidden) setSlider(dim, s.brightness);
   }
@@ -368,6 +372,7 @@ const KagazLights = (() => {
     $("lights-rooms").replaceChildren(root);
 
     const n = drawConnect();
+    drawModes();
     drawShows();
     drawDaylight();
     $("lights-empty").classList.toggle("hidden", !!(lights.length || n || scanning));
@@ -497,9 +502,9 @@ const KagazLights = (() => {
         power.checked = ok && s.on;
         power.disabled = !ok;
         // In a show a bar could only say how the light was before it.
-        const show = inShow(l), going = returning(l);
+        const show = inShow(l) || modeMoves(l), going = returning(l);
         busy.hidden = !show;
-        busy.textContent = inMusic(l) ? "Its brightness and colour follow the music. Choosing one here, or switching it off, takes it out." : "Its brightness and colour follow the screen. Choosing one here, or switching it off, takes it out.";
+        busy.textContent = !inShow(l) ? `It moves through the colours of ${(modeOf(l) || {}).name}. Choosing a colour here, or switching it off, takes it out.` : inMusic(l) ? "Its brightness and colour follow the music. Choosing one here, or switching it off, takes it out." : "Its brightness and colour follow the screen. Choosing one here, or switching it off, takes it out.";
         controls.hidden = !ok || going;
         if (!ok || going) return;
         const both = s.cool != null && !!s.colour;
@@ -531,6 +536,7 @@ const KagazLights = (() => {
         if (inShow(l) || returning(l)) askShows(); else read(l);
       };
       ask();
+      if (!modes) askModes();
       const asking = setInterval(() => { if (!visible() && !through.has(l.id)) ask(); }, 5000);
       dlg.addEventListener("close", () => { clearInterval(asking); sheetPaint = null; held = false; if (redraw) render(); });
     });
@@ -717,6 +723,29 @@ const KagazLights = (() => {
     d.append(el("span", "light-label", name), ...parts);
     body.appendChild(d);
     return d;
+  }
+  // Which lights, by room; a room of several has one switch for all of them.
+  function lightPicker(all, chosen, changed) {
+    const box = el("div", "light-music-lights"), boxes = [];
+    const row = (name, control, cls) => {
+      const r = el("label", "light-music-row" + (cls ? " " + cls : ""));
+      r.append(el("span", "light-words", name), control);
+      return r;
+    };
+    const groups = [...rooms.map((r) => [r, all.filter((l) => l.room === r)]), ["", all.filter((l) => !l.room || !rooms.includes(l.room))]].filter(([, x]) => x.length);
+    for (const [room, inside] of groups) {
+      const each = inside.map((l) => toggle(chosen.has(l.id), l.name, (v) => { if (v) chosen.add(l.id); else chosen.delete(l.id); changed(); }));
+      if (groups.length > 1 && inside.length > 1) {
+        const every = toggle(false, `All in ${roomTitle(room)}`, (v) => { inside.forEach((l) => (v ? chosen.add(l.id) : chosen.delete(l.id))); changed(); });
+        boxes.push(() => { every.checked = inside.some((l) => chosen.has(l.id)); });
+        box.appendChild(row(roomTitle(room), every, "light-day-room"));
+      }
+      inside.forEach((l, i) => {
+        boxes.push(() => { each[i].checked = chosen.has(l.id); });
+        box.appendChild(row(groups.length > 1 && inside.length === 1 && room ? `${l.name} \u00b7 ${room}` : l.name, each[i], groups.length > 1 && inside.length > 1 ? "light-day-inside" : ""));
+      });
+    }
+    return { box, dress: () => boxes.forEach((b) => b()) };
   }
   // One of a few, `on[key]`.
   function sheetTabs(label, options, on, key, changed) {
@@ -1173,23 +1202,9 @@ const KagazLights = (() => {
         try { const v = await invoke("lights_daylight_look", { daylight: pick }); if (mine === asked) paintDay(v); } catch (_) {}
       }
 
-      const where = el("div", "light-music-lights");
-      const groups = [...rooms.map((r) => [r, dayable().filter((l) => l.room === r)]), ["", dayable().filter((l) => !l.room || !rooms.includes(l.room))]].filter(([, x]) => x.length);
-      const boxes = [];
-      for (const [room, inside] of groups) {
-        const each = inside.map((l) => toggle(chosen.has(l.id), l.name, (v) => { if (v) chosen.add(l.id); else chosen.delete(l.id); dress(); }));
-        // A room of several has one switch for all of them.
-        if (groups.length > 1 && inside.length > 1) {
-          const all = toggle(false, `All in ${roomTitle(room)}`, (v) => { inside.forEach((l) => (v ? chosen.add(l.id) : chosen.delete(l.id))); dress(); });
-          boxes.push(() => { const n = inside.filter((l) => chosen.has(l.id)).length; all.checked = n > 0; });
-          where.appendChild(row(roomTitle(room), all, "light-day-room"));
-        }
-        inside.forEach((l, i) => {
-          boxes.push(() => { each[i].checked = chosen.has(l.id); });
-          where.appendChild(row(groups.length > 1 && inside.length === 1 && room ? `${l.name} \u00b7 ${room}` : l.name, each[i], groups.length > 1 && inside.length > 1 ? "light-day-inside" : ""));
-        });
-      }
-      block("Lights", where);
+      const which = lightPicker(dayable(), chosen, () => dress());
+      const boxes = [which.dress];
+      block("Lights", which.box);
 
       const bed = el("input", "light-time");
       bed.type = "time";
@@ -1262,6 +1277,309 @@ const KagazLights = (() => {
       dress();
       paintDay(daylight);
       look();
+      dlg.addEventListener("close", () => { held = false; if (redraw) render(); });
+    });
+  }
+
+  // ---------- modes ----------
+
+  // Looks with a name, for chosen lights: a white, a colour, or colours the
+  // lights move through by themselves. Tapped on and off; off puts each light
+  // back as it was. What a mode holds is the app side's (lights/modes.rs).
+  let modes = null; // { modes, on: mode id -> light ids, moved }
+  const modeBusy = new Map(); // mode id -> what is being done
+  const modeOn = (m) => ((modes && modes.on[m.id]) || []).filter((id) => lights.some((l) => l.id === id));
+  const modeOf = (l) => (modes && modes.modes.find((m) => (modes.on[m.id] || []).includes(l.id))) || null;
+  const modeMoves = (l) => { const m = modeOf(l); return !!m && m.look.kind === "moving"; };
+  const modeColours = (look) => (look.kind === "white" ? [white(look.cool)] : look.kind === "colour" ? [colour(look.colour)] : look.colours.map(colour));
+  const modePicture = (look) => { const c = modeColours(look); return c.length === 1 ? c[0] : `conic-gradient(${[...c, c[0]].join(", ")})`; };
+
+  function modeWords(m) {
+    if (modeBusy.has(m.id)) return modeBusy.get(m.id);
+    const on = modeOn(m).length, of = m.lights.filter((id) => lights.some((l) => l.id === id)).length;
+    if (on) return `On \u00b7 ${on < of ? `${on} of ${of}` : some(on)}`;
+    return of ? some(of) : "Choose lights";
+  }
+  function missedWords(ids) {
+    const names = lights.filter((l) => ids.includes(l.id)).map((l) => l.name);
+    if (!names.length) return "";
+    const all = names.length > 3 ? `${names.length} lights` : names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+    return `${all} could not be reached.`;
+  }
+  function drawModes() {
+    const box = $("lights-modes");
+    const show = !!modes && dayable().length > 0;
+    box.classList.toggle("hidden", !show);
+    if (!show) return;
+    const tiles = modes.modes.map((m) => {
+      const on = modeOn(m).length > 0;
+      const t = el("div", "light-mode" + (on ? " on" : ""));
+      const main = el("button", "light-mode-main");
+      main.type = "button";
+      main.dataset.mode = m.id;
+      main.setAttribute("aria-pressed", String(on));
+      main.disabled = modeBusy.size > 0;
+      const dot = el("span", "light-mode-dot"), text = el("span", "light-words");
+      dot.style.background = modePicture(m.look);
+      text.append(el("strong", "light-name", m.name), el("span", "muted small", modeWords(m)));
+      main.append(dot, text);
+      main.addEventListener("click", () => (on || m.lights.length ? setMode(m, !on) : modeSheet(m, true)));
+      const more = el("button", "icon light-mode-more");
+      more.type = "button";
+      more.title = `Change ${m.name}`;
+      more.setAttribute("aria-label", `Change ${m.name}`);
+      more.appendChild(icon("more"));
+      more.disabled = modeBusy.size > 0;
+      more.addEventListener("click", () => modeSheet(m, false));
+      t.append(main, more);
+      return t;
+    });
+    const add = el("button", "light-mode light-mode-new");
+    add.type = "button";
+    add.dataset.mode = "new";
+    add.append(icon("plus"), el("span", "", "New mode"));
+    add.addEventListener("click", () => modeSheet(null, true));
+    // Drawn anew under the keyboard, which stays where it was.
+    const list = box.querySelector(".light-mode-tiles"), at = list.contains(document.activeElement) && document.activeElement.dataset.mode;
+    list.replaceChildren(...tiles, add);
+    if (at) [...list.querySelectorAll("[data-mode]")].find((b) => b.dataset.mode === at)?.focus();
+    const moved = modes.moved.length;
+    const stays = moved ? `Kagaz has to stay open for ${moved === 1 ? "a light" : `${moved} lights`} to keep moving.` : "";
+    const note = box.querySelector("p");
+    note.textContent = [note.dataset.trouble, stays].filter(Boolean).join(" ");
+  }
+  function setModes(v) {
+    const how = () => JSON.stringify([modes && modes.modes, lights.map((l) => (modeOf(l) || {}).id)]);
+    const was = how();
+    modes = v;
+    drawModes();
+    if (how() !== was) lights.forEach((l) => paint(l));
+  }
+  async function askModes() {
+    if (modeBusy.size) return;
+    try { const v = await invoke("lights_modes"); if (!modeBusy.size) setModes(v); } catch (_) {}
+  }
+  // Whatever changes lights through a mode: its tile says so meanwhile.
+  async function changeModes(id, words, run) {
+    const note = $("lights-modes").querySelector("p");
+    delete note.dataset.trouble;
+    modeBusy.set(id, words);
+    drawModes();
+    try {
+      const got = await run();
+      for (const l of lights) if (modeOf(l) || Object.values(got.modes.on).some((ids) => ids.includes(l.id))) l.last_state = null; // as saved, below
+      take(got.view);
+      note.dataset.trouble = missedWords(got.missed);
+      modeBusy.delete(id);
+      setModes(got.modes);
+      render();
+    } finally {
+      modeBusy.delete(id);
+      drawModes();
+    }
+  }
+  async function setMode(m, on) {
+    try {
+      await changeModes(m.id, on ? "Turning on\u2026" : "Turning off\u2026", () => invoke("lights_mode_set", { id: m.id, on }));
+    } catch (e) {
+      $("lights-modes").querySelector("p").dataset.trouble = String(e);
+      drawModes();
+    }
+    askShows();
+  }
+
+  // What is being made, from a mode or from nothing, and back.
+  const MOST_COLOURS = 6;
+  function modePick(m) {
+    const look = m ? m.look : { kind: "colour", colour: { hue: 28, strength: 90 } };
+    const all = dayable().map((l) => l.id), had = m ? m.lights.filter((id) => all.includes(id)) : [];
+    return {
+      id: m ? m.id : "", name: m ? m.name : "", brightness: m ? m.brightness : 60, kind: look.kind,
+      lights: new Set(had.length ? had : all), gone: m ? m.lights.filter((id) => !all.includes(id)) : [],
+      cool: look.kind === "white" ? look.cool : 35,
+      colour: look.kind === "colour" ? { ...look.colour } : { hue: 28, strength: 90 },
+      colours: look.kind === "moving" ? look.colours.map((c) => ({ ...c })) : [315, 265, 215, 170].map((hue) => ({ hue, strength: 90 })),
+      speed: look.kind === "moving" ? look.speed : 40, together: look.kind === "moving" ? look.together : false,
+    };
+  }
+  function modeMade(p) {
+    const look = p.kind === "white" ? { kind: "white", cool: p.cool } : p.kind === "colour" ? { kind: "colour", colour: p.colour } : { kind: "moving", colours: p.colours, speed: p.speed, together: p.together };
+    return { id: p.id, name: p.name.trim(), brightness: p.brightness, lights: [...p.lights, ...p.gone], look };
+  }
+
+  // `start`: it is being set up to be turned on.
+  function modeSheet(m, start) {
+    KagazAsk.ask((dlg, finish) => {
+      dlg.classList.add("sheet", "tv-sheet", "light-sheet", "light-day-sheet", "light-mode-sheet");
+      const p = modePick(m), on = !!m && modeOn(m).length > 0;
+      const body = el("div", "light-controls");
+      const block = (name, ...parts) => sheetBlock(body, name, ...parts);
+
+      const name = el("input", "light-mode-name");
+      name.type = "text";
+      name.maxLength = 40;
+      name.value = p.name;
+      name.placeholder = "Film night, Reading\u2026";
+      name.setAttribute("aria-label", "Name");
+      name.addEventListener("input", () => { p.name = name.value; dress(); });
+      block("Name", name);
+
+      const kind = sheetTabs("Look", [["white", "White"], ["colour", "Colour"], ["moving", "Moving"]], p, "kind", () => dress());
+      const whites = el("div", "light-picks");
+      for (const [v, words] of WHITES) {
+        const b = el("button", "light-pick-white"), dot = el("span", "light-dot");
+        b.type = "button";
+        dot.style.background = white(v);
+        b.append(dot, el("span", "", words));
+        b._is = () => Math.abs(p.cool - v) <= 2;
+        b.addEventListener("click", () => { p.cool = v; dress(); });
+        whites.appendChild(b);
+      }
+      const cool = slider("light-cool", "Warm to cool", 0, 100, (v) => { p.cool = v; dress(); });
+      const whiteBox = el("div", "light-block");
+      whiteBox.append(whites, cool);
+
+      // The moving colours in their order; the sliders change the chosen one.
+      let at = 0;
+      const row = el("div", "light-mode-colours"), moveNote = el("p", "small muted light-music-note");
+      row.setAttribute("role", "group");
+      row.setAttribute("aria-label", "Its colours, in order");
+      const ready = el("div", "light-picks light-palettes");
+      for (const [id, words, l] of PALETTES.filter(([, , l]) => l)) {
+        const b = el("button", "light-pick-white"), strip = el("span", "light-palette");
+        b.type = "button";
+        strip.style.background = hues(l);
+        b.append(strip, el("span", "", words));
+        b._is = () => JSON.stringify(p.colours.map((c) => c.hue)) === JSON.stringify(l);
+        b.addEventListener("click", () => { p.colours = l.map((hue) => ({ hue, strength: 90 })); at = 0; dress(); });
+        b.dataset.palette = id;
+        ready.appendChild(b);
+      }
+      const now = () => (p.kind === "moving" ? p.colours[at] : p.colour);
+      const say = (c) => { Object.assign(now(), c); dress(); };
+      const swatches = el("div", "light-picks light-swatches");
+      for (const [hue, strength] of COLOURS) {
+        const b = el("button", "light-swatch");
+        b.type = "button";
+        b.title = hueName(hue);
+        b.setAttribute("aria-label", hueName(hue));
+        b.style.backgroundColor = colour({ hue, strength });
+        b._is = () => now().hue === hue && Math.abs(now().strength - strength) <= 2;
+        b.addEventListener("click", () => say({ hue, strength }));
+        swatches.appendChild(b);
+      }
+      const hue = slider("light-hue", "Colour", 0, 359, (v) => say({ hue: v }));
+      const strong = slider("light-strong", "Strength of the colour", 0, 100, (v) => say({ strength: v }));
+      const remove = el("button", "link light-mode-drop", "Remove this colour");
+      remove.type = "button";
+      remove.addEventListener("click", () => { p.colours.splice(at, 1); at = Math.max(0, at - 1); dress(); });
+      const colourBox = el("div", "light-block");
+      const order = el("span", "light-label", "Its colours, in order"), one = el("span", "light-label", "Change the chosen one");
+      colourBox.append(ready, order, row, one, swatches, hue, el("span", "light-label", "Strength"), strong, remove);
+      function dressColours() {
+        const dots = p.colours.map((c, i) => {
+          const b = el("button", "light-swatch");
+          b.type = "button";
+          b.setAttribute("aria-label", `Colour ${i + 1}: ${hueName(c.hue)}`);
+          b.setAttribute("aria-pressed", String(i === at));
+          b.style.backgroundColor = colour(c);
+          b.addEventListener("click", () => { at = i; dress(); row.children[i].focus(); });
+          return b;
+        });
+        if (p.colours.length < MOST_COLOURS) {
+          const b = el("button", "light-swatch light-mode-add");
+          b.type = "button";
+          b.title = "Add a colour";
+          b.setAttribute("aria-label", "Add a colour");
+          b.appendChild(icon("plus"));
+          b.addEventListener("click", () => { p.colours.push({ hue: (p.colours[p.colours.length - 1].hue + 60) % 360, strength: 90 }); at = p.colours.length - 1; dress(); row.children[at].focus(); });
+          dots.push(b);
+        }
+        row.replaceChildren(...dots);
+      }
+      block("Look", kind, whiteBox, colourBox);
+
+      const speed = slider("light-shift light-mode-speed", "Speed", 1, 100, (v) => { p.speed = v; }), ends = el("p", "small muted light-curve-times");
+      ends.append(el("span", "", "Slow"), el("span", "", "Lively"));
+      const speedBox = block("Speed", speed, ends);
+      const same = { it: p.together ? "same" : "own" };
+      const together = sheetTabs("The lights", [["own", "Each its own colour"], ["same", "All the same"]], same, "it", () => { p.together = same.it === "same"; dress(); });
+      moveNote.textContent = "Colours fade into each other and never flash. Most lights move by themselves, so this goes on with Kagaz closed.";
+      const togetherBox = block("Lights", together, moveNote);
+
+      const bright = slider("light-bright", "Brightness", 1, 100, (v) => { p.brightness = v; dress(); });
+      const percent = el("span", "small muted"), brightBox = block("Brightness", bright);
+      brightBox.firstChild.append(" ", percent);
+      const which = lightPicker(dayable(), p.lights, () => dress());
+      block("Which lights", which.box);
+
+      const note = el("p", "small");
+      note.setAttribute("role", "status");
+      const actions = el("div", "actions");
+      const close = el("button", "", "Cancel");
+      close.type = "button";
+      close.addEventListener("click", () => finish(null));
+      const save = el("button", start ? "" : "accent", "Save"), go = el("button", "accent", "Turn on");
+      save.type = go.type = "button";
+      const keep = async (turnOn, b) => {
+        b.disabled = true;
+        note.textContent = turnOn || on ? "Telling your lights\u2026" : "";
+        note.classList.remove("cap-warn");
+        try {
+          await changeModes(p.id || "new", "Saving\u2026", () => invoke("lights_mode_save", { mode: modeMade(p), start: turnOn }));
+          finish(null);
+          askShows();
+        } catch (e) {
+          note.textContent = String(e);
+          note.classList.add("cap-warn");
+          dress();
+        }
+      };
+      save.addEventListener("click", () => keep(false, save));
+      go.addEventListener("click", () => keep(true, go));
+      if (m) {
+        const drop = el("button", "danger-text", "Delete");
+        drop.type = "button";
+        drop.style.marginRight = "auto";
+        drop.addEventListener("click", async () => {
+          finish(null);
+          if (!(await KagazAsk.confirm(`Delete ${m.name}?`, "Delete", on ? "Its lights go back to how they were." : "Your lights stay as they are."))) return;
+          try { await changeModes(m.id, "Deleting\u2026", () => invoke("lights_mode_remove", { id: m.id })); } catch (e) { $("lights-modes").querySelector("p").dataset.trouble = String(e); drawModes(); }
+        });
+        actions.append(drop);
+      }
+      actions.append(close, save);
+      if (start) actions.append(go);
+      const foot = el("div", "light-music-foot");
+      foot.append(note, actions);
+      const title = el("h3", "ask-title", m ? m.name : "New mode");
+      // So a phone's keyboard does not cover what there is to choose.
+      if (m || PHONE) { title.tabIndex = -1; title.autofocus = true; }
+      dlg.append(title, el("p", "small muted light-music-intro", "One tap gives these lights this look. Turned off, each goes back to how it was."), body, foot);
+
+      function dress() {
+        kind._dress();
+        together._dress();
+        const moving = p.kind === "moving", c = now();
+        whiteBox.hidden = p.kind !== "white";
+        colourBox.hidden = !whiteBox.hidden;
+        ready.hidden = row.hidden = order.hidden = one.hidden = speedBox.hidden = togetherBox.hidden = !moving;
+        remove.hidden = !moving || p.colours.length < 3;
+        if (moving) dressColours();
+        for (const b of [...whites.children, ...ready.children, ...swatches.children]) b.setAttribute("aria-pressed", String(b._is()));
+        setSlider(cool, p.cool);
+        setSlider(hue, c.hue);
+        setSlider(strong, c.strength);
+        strong.style.setProperty("--full", `hsl(${c.hue} 100% 58%)`);
+        setSlider(speed, p.speed);
+        setSlider(bright, p.brightness);
+        bright.style.setProperty("--glow", p.kind === "white" ? white(p.cool) : colour(c));
+        percent.textContent = `${p.brightness}%`;
+        which.dress();
+        save.disabled = !p.name.trim();
+        go.disabled = save.disabled || !p.lights.size;
+      }
+      dress();
       dlg.addEventListener("close", () => { held = false; if (redraw) render(); });
     });
   }
@@ -2198,6 +2516,7 @@ const KagazLights = (() => {
     clearTimeout(timer);
     if (!visible()) return;
     if (!held) await Promise.all(lights.filter((l) => connected.has(l.id) && (away.get(l.id) || {}).why !== "key").map((l) => read(l)));
+    if (modes && Object.keys(modes.on).length) askModes(); // one may be changed elsewhere
     later();
   }
   document.addEventListener("visibilitychange", () => {
@@ -2250,7 +2569,7 @@ const KagazLights = (() => {
     } catch (e) {
       $("lights-note").dataset.trouble = String(e);
     }
-    await Promise.all([loadSchedules(), askDaylight()]);
+    await Promise.all([loadSchedules(), askDaylight(), askModes()]);
     render();
     askShows();
     refresh();
@@ -2301,7 +2620,7 @@ const KagazLights = (() => {
       const known = connected.has(id) && !!s;
       return {
         on: known && s.on && !w, can: connected.has(id) && !(w && w.why === "key"), busy: !!(line && line.busy),
-        why: w ? w.why : "", tint: known && s.on && !w ? glow(s) : "", words: w || !known || inShow(l) ? standing(l) : words(s),
+        why: w ? w.why : "", tint: known && s.on && !w ? shown(l) : "", words: w || !known || inShow(l) || modeMoves(l) ? standing(l) : words(s),
       };
     },
     take,

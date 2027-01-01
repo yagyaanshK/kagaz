@@ -29,6 +29,8 @@ mod seat;
 pub use seat::{Place, Standing};
 /// Lights that follow the sun.
 pub mod daylight;
+/// Looks with a name, still or moving.
+pub mod modes;
 pub mod store;
 /// Folding an account's current lights into the saved stores (the shared
 /// reconcile behind the one-off sign-in and the app's background sync).
@@ -84,6 +86,9 @@ pub struct State {
     /// Hue 0 to 359 and strength 0 to 100; None: no colours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour: Option<Colour>,
+    /// The scene it plays by itself, while it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +110,8 @@ pub enum Command {
     /// A tone of the day, all at once; a light that is off stays off unless
     /// `wake`.
     Daylight { tone: daylight::Tone, wake: bool },
+    /// A mode's look, all at once, or back from it.
+    Look(modes::Shade),
 }
 
 /// The two numberings Tuya lights use: the present one (20 and up) and
@@ -194,7 +201,47 @@ pub fn state(p: &Points) -> Option<State> {
         brightness,
         cool,
         colour: colour.map(|(hue, s, _)| Colour { hue: hue % 360, strength: (s.min(1000) / 10) as u8 }),
+        scene: p.get("25").and_then(Value::as_str).filter(|_| mode == Mode::Scene).map(str::to_string),
     })
+}
+
+/// A mode's look. Unlike other orders it switches a light on only if it says so.
+fn look(now: &Points, n: &Numbers, s: &State, shade: &modes::Shade) -> Result<Points, Trouble> {
+    use modes::What;
+    let mut out = Points::new();
+    if let Some(on) = shade.on {
+        out.insert(n.on.into(), json!(on));
+    }
+    let has_modes = now.contains_key(n.mode);
+    let mut mode = |name: &str| {
+        if has_modes {
+            out.insert(n.mode.into(), json!(name));
+        }
+    };
+    let bright = shade.brightness.or(s.brightness).unwrap_or(100).clamp(1, 100);
+    match &shade.what {
+        What::Scene { scene } => {
+            if !has_modes || n.rgb || !now.contains_key("25") {
+                return Err(Trouble::Other("this light does not move by itself".into()));
+            }
+            mode("scene");
+            out.insert("25".into(), json!(scene));
+        }
+        What::Colour { colour: c } if s.colour.is_some() => {
+            mode("colour");
+            out.insert(n.colour.into(), json!(n.colour_text(c.hue % 360, c.strength.min(100) as u32 * 10, bright as u32 * 10)));
+        }
+        What::Colour { .. } | What::White { .. } => {
+            mode("white");
+            if now.contains_key(n.bright) {
+                out.insert(n.bright.into(), json!(n.raw(bright)));
+            }
+            if let (What::White { cool: Some(cool) }, Some(_)) = (&shade.what, s.cool) {
+                out.insert(n.cool.into(), json!(((*cool).min(100) as u32 * n.most + 50) / 100));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What to tell a light that reports `now`. Anything but switching it off
@@ -209,6 +256,9 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
         out.insert(n.on.into(), json!(on));
         return Ok(out);
     }
+    if let Command::Look(shade) = command {
+        return look(now, &n, &s, shade);
+    }
     if !s.on && matches!(command, Command::Daylight { wake: false, .. }) {
         return Ok(out);
     }
@@ -218,7 +268,7 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
     let last = now.get(n.colour).and_then(Value::as_str).and_then(|t| n.colour(t));
     let has_modes = now.contains_key(n.mode);
     match command {
-        Command::Read | Command::Power(_) => {}
+        Command::Read | Command::Power(_) | Command::Look(_) => {}
         Command::Daylight { tone, .. } => {
             let mode = |out: &mut Points, m: Mode, name: &str| {
                 if s.mode != m && has_modes {

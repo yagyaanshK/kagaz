@@ -1534,6 +1534,39 @@ dialog .light-music-row input[type="time"] { flex: none; width: auto; min-height
 .light-music-row.light-day-room { font-weight: 600; }
 dialog.light-day-sheet label.light-music-row.light-day-inside { padding-left: 16px; }
 
+/* Modes: a tile each, pressed while it is on, with its editor behind the dots. */
+.light-modes { margin-bottom: 20px; }
+.light-modes.hidden { display: none; }
+.light-modes h3 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+.light-modes > p { margin: 8px 0 0; }
+.light-modes > p:empty { display: none; }
+.light-mode-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.light-mode { display: flex; align-items: center; min-width: 0; min-height: 60px; border: 1px solid var(--tile-line, transparent); border-radius: var(--r-card); background: var(--tile-bg); box-shadow: var(--card-shadow, none); }
+.light-mode.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+#main .light-modes .light-mode-main { display: flex; flex: 1 1 0; align-items: center; gap: 12px; min-width: 0; min-height: 58px; padding: 8px 0 8px 14px; border: none; border-radius: inherit; background: none; box-shadow: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.light-mode .light-words { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; }
+.light-mode .light-words > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.light-mode .light-words > .light-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
+.light-mode-dot { flex: none; width: 28px; height: 28px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2); }
+.light-mode .light-mode-more { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 36px; min-width: 36px; height: 36px; min-height: 36px; margin-right: 6px; padding: 0; border: none; background: none; box-shadow: none; color: var(--muted); }
+.light-mode-more svg, .light-mode-new svg, .light-mode-add svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+button.light-mode-new { justify-content: center; gap: 8px; border: 1px dashed var(--line); background: none; box-shadow: none; color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
+[data-os="android"] .light-mode .light-mode-more, [data-os="ios"] .light-mode .light-mode-more { width: 48px; min-width: 48px; height: 48px; min-height: 48px; margin-right: 0; }
+@media (max-width: 599px) {
+  .light-mode-tiles { grid-template-columns: 1fr 1fr; }
+  #main .light-modes .light-mode-main { gap: 10px; padding-left: 12px; }
+}
+@media (max-width: 379px) { .light-mode-tiles { grid-template-columns: 1fr; } }
+dialog.light-mode-sheet { overflow-x: hidden; }
+.light-mode-sheet .ask-title { outline: none; }
+.light-mode-sheet .light-mode-name { width: 100%; margin: 0; }
+.light-mode-colours { display: flex; flex-wrap: wrap; gap: 10px; }
+.light-mode-colours .light-swatch { flex: none; width: 40px; min-width: 40px; height: 40px; min-height: 40px; padding: 0; border: none; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2); }
+.light-mode-colours .light-swatch[aria-pressed="true"] { padding: 3px; border: 2px solid var(--text); background-clip: content-box; box-shadow: none; }
+.light-mode-colours .light-mode-add { display: inline-flex; align-items: center; justify-content: center; border: 1px dashed var(--line); background: none; box-shadow: none; color: var(--text); }
+.light-mode-drop { align-self: flex-start; }
+[data-os="android"] .light-mode-colours .light-swatch, [data-os="ios"] .light-mode-colours .light-swatch { width: 48px; min-width: 48px; height: 48px; min-height: 48px; }
+
 /* Schedules: the list and the editor. */
 .light-sched-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px; }
 .light-sched-empty { margin: 8px 0; line-height: 1.45; }

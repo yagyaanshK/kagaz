@@ -10,6 +10,9 @@
 //! person does or looks at on the page, for schedules and for Daylight.
 //! Shows stay on the home network.
 
+/// Looks with a name.
+pub mod modes;
+
 use super::blocking;
 use super::attempt::Attempt;
 use kagaz_core::accounts::{Account, Accounts};
@@ -916,8 +919,13 @@ fn not_through(e: &str) -> Failed {
 /// A light was told something: from now on it is to be so, and not as it was
 /// before a show that was cut off.
 fn chosen(id: &str, command: &Command) {
-    if *command != Command::Read {
-        Looks::default_place().forget(id);
+    if *command == Command::Read {
+        return;
+    }
+    Looks::default_place().forget(id);
+    // Nor is it in its mode any more, unless that is who told it.
+    if !matches!(command, Command::Look(_) | Command::Daylight { .. }) {
+        modes::left(id);
     }
 }
 
@@ -937,10 +945,18 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
         if let (Command::Read, Some(s)) = (command, &light.last_state) {
             return Ok(s.clone());
         }
+        // The next colour of a mode's light does not take it out.
+        if matches!(command, Command::Look(s) if s.on.is_none()) {
+            return Err(other("this light is in a show".into()));
+        }
         m.release(id);
     }
     let slot = slot(id);
     let mut talk = slot.lock().unwrap_or_else(|e| e.into_inner());
+    // Someone changed it while its mode waited here: that is what counts.
+    if matches!(command, Command::Look(_)) && !modes::has(id) {
+        return Err(other("this light was changed meanwhile".into()));
+    }
     // A kept connection may have been closed by the light meanwhile: then
     // once more on a new one.
     if let Some(t) = talk.as_mut() {
@@ -1304,6 +1320,7 @@ pub fn light_forget(id: String) -> Result<View, String> {
         m.release(&id);
     }
     daylight_change(|d| d.lights.retain(|l| l != &id))?;
+    modes::forget(&id)?;
     {
         let _list = LIST.lock().map_err(|e| e.to_string())?;
         let at = Keys::default_path();
@@ -1494,6 +1511,7 @@ fn run_due(app: &AppHandle) {
 pub fn start_schedules(app: AppHandle) {
     std::thread::spawn(move || loop {
         bring_back();
+        modes::tend();
         run_due(&app);
         follow_all(&app);
         std::thread::sleep(Duration::from_secs(60));
@@ -1558,7 +1576,7 @@ fn by_hand<T>(id: &str, command: &Command, f: &mut Follow, say: impl FnOnce(&Com
         });
     };
     match command {
-        Command::Read | Command::Daylight { .. } => None,
+        Command::Read | Command::Daylight { .. } | Command::Look(_) => None,
         Command::Power(false) => {
             paused(None);
             None
@@ -1600,8 +1618,9 @@ fn look_afar(looked: &mut HashMap<String, i64>, id: &str, now: i64) -> bool {
 fn follow_one(id: &str, d: &Daylight, day: &Day, now: i64) -> bool {
     let Some(follow) = followed(id) else { return false };
     let mut f = follow.lock().unwrap_or_else(|e| e.into_inner());
-    // A show puts it back as it was before, which may be hours ago.
-    if show_now().is_some_and(|m| m.has(id)) || RETURNING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == id) {
+    // In a mode it keeps that. A show puts it back as it was before, which
+    // may be hours ago.
+    if modes::has(id) || show_now().is_some_and(|m| m.has(id)) || RETURNING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == id) {
         f.lost();
         return false;
     }
@@ -1833,7 +1852,7 @@ mod tests {
 
     #[test]
     fn how_a_light_was_reached_is_beside_how_it_is() {
-        let state = super::State { on: true, mode: super::lights::Mode::White, brightness: Some(80), cool: None, colour: None };
+        let state = super::State { on: true, mode: super::lights::Mode::White, brightness: Some(80), cool: None, colour: None, scene: None };
         let said = |through| serde_json::to_value(super::Told { state: state.clone(), through }).unwrap();
         assert_eq!(said(Some("Wipro")), serde_json::json!({ "on": true, "mode": "white", "brightness": 80, "through": "Wipro" }));
         assert_eq!(said(None), serde_json::json!({ "on": true, "mode": "white", "brightness": 80 }));

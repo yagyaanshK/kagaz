@@ -567,6 +567,11 @@ the weekdays you choose. Sunrise and sunset come from a place you give once
 Schedules run while Kagaz is open, on the lights' Wi-Fi or through their
 signed-in Wipro account: there is no always-on server.
 
+**Modes**, at the top of the page, are looks with a name: Night, Day, Party, or
+your own. Each has its lights, a brightness, and a white, a colour, or several
+colours the lights slowly move through by themselves. One tap turns a mode on,
+another puts the lights back as they were.
+
 **Daylight**, at the top of the page on a computer, lets the lights you choose
 follow the sun: soft at sunrise, cool and bright at noon, warm by sunset, then
 dimmer until your bedtime and a faint amber through the night. They can come on

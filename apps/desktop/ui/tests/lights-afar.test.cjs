@@ -12,7 +12,7 @@ function fixture(answer) {
   const no = () => false;
   const context = {
     lines: new Map(), away: new Map(), through: new Map(), connected: new Set(['lamp']), held: false,
-    inMusic: no, inTheatre: no, returning: no, follows: no, paint() {}, later() {}, askDaylight() {}, words: (s) => (s.on ? `On ${s.brightness}%` : 'Off'),
+    inMusic: no, inTheatre: no, returning: no, follows: no, modeOf: () => null, modeMoves: no, askModes() {}, paint() {}, later() {}, askDaylight() {}, words: (s) => (s.on ? `On ${s.brightness}%` : 'Off'),
     invoke: async (_, args) => { sent.push(args.command); return answer(args.command); },
   };
   const api = vm.runInNewContext(part('  function standing(l) {', '  const usable =') + part('  function expect(s, c) {', '  // ---------- parts') + '\n({ tell, standing, hold: (v) => { held = v; } });', context);

@@ -337,8 +337,8 @@ mod tests {
     }
     fn showing(t: Tone) -> State {
         match t.amber {
-            Some(c) => State { on: true, mode: Mode::Colour, brightness: Some(t.brightness), cool: Some(0), colour: Some(c) },
-            None => State { on: true, mode: Mode::White, brightness: Some(t.brightness), cool: Some(t.cool), colour: Some(Colour { hue: 200, strength: 100 }) },
+            Some(c) => State { on: true, mode: Mode::Colour, brightness: Some(t.brightness), cool: Some(0), colour: Some(c), scene: None },
+            None => State { on: true, mode: Mode::White, brightness: Some(t.brightness), cool: Some(t.cool), colour: Some(Colour { hue: 200, strength: 100 }), scene: None },
         }
     }
     fn chosen() -> Daylight {
@@ -381,7 +381,7 @@ mod tests {
         // Still telling the one before: ours.
         assert!(matches!(f.next(&showing(a), t0 + 610, &d, &c, false).0, Do::Set(_)));
         // Something else once: wait. Twice: someone's.
-        let blue = State { on: true, mode: Mode::Colour, brightness: Some(50), cool: Some(0), colour: Some(Colour { hue: 240, strength: 100 }) };
+        let blue = State { on: true, mode: Mode::Colour, brightness: Some(50), cool: Some(0), colour: Some(Colour { hue: 240, strength: 100 }), scene: None };
         assert_eq!(f.next(&blue, t0 + 660, &d, &c, false).0, Do::Nothing);
         assert_eq!(f.next(&blue, t0 + 720, &d, &c, false).0, Do::Pause);
         assert_eq!(f.next(&blue, t0 + 780, &d, &c, true), (Do::Nothing, false));

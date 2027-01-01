@@ -28,7 +28,7 @@ impl CloudState {
             _ => return Err("Alexa has not returned this light's current state. Try again.".into()),
         };
         let brightness = self.brightness.filter(|v| v.is_finite() && (0.0..=100.0).contains(v)).map(|v| v.round().clamp(1.0, 100.0) as u8);
-        Ok(State { on, mode: Mode::White, brightness, cool: None, colour: None })
+        Ok(State { on, mode: Mode::White, brightness, cool: None, colour: None, scene: None })
     }
 }
 

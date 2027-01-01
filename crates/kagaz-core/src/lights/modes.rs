@@ -1,0 +1,430 @@
+//! Looks the person gives a name: "Night", "Party". A mode has its lights, a
+//! brightness, and a white, a colour, or several colours the lights move
+//! through. Turned off, each light goes back to how it was before.
+//!
+//! A light moves by itself: Tuya lights play a scene, colours with a speed,
+//! and go on with Kagaz closed. Which scene it was given is in its data point
+//! 25 ([`scene`]). One that does not take it is moved by Kagaz
+//! ([`Mode::at`]), for as long as that runs.
+//!
+//! Nothing flashes, as coloured light that does can bring on seizures: a
+//! colour always fades into the next, [`QUICKEST`] apart at least, and the
+//! brightness stays as it is.
+
+use super::store::{read, write, StoreError};
+use super::{Colour, Mode as Kind, State};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The most colours a light's own scene holds is 8; more than 6 cannot be
+/// told apart in a room.
+pub const COLOURS: usize = 6;
+/// Seconds from one colour to the next, at the slowest and the quickest.
+const SLOWEST: f64 = 10.0;
+const QUICKEST: f64 = 2.5;
+
+/// What a light shows in a mode, or is put back to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shade {
+    /// None: as it is now; a light that is off is not to come on by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum What {
+    /// From warm (0) to cool (100); None: the one white it has.
+    White {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cool: Option<u8>,
+    },
+    Colour { colour: Colour },
+    /// A scene the light plays by itself, as its data point 25 has it.
+    Scene { scene: String },
+}
+
+impl Shade {
+    /// What puts a light back to how it says it is now.
+    pub fn of(s: &State) -> Shade {
+        let what = match (s.mode, s.colour, &s.scene) {
+            (Kind::Colour, Some(c), _) => What::Colour { colour: c },
+            (Kind::Scene, _, Some(t)) => What::Scene { scene: t.clone() },
+            _ => What::White { cool: s.cool },
+        };
+        Shade { on: Some(s.on), brightness: s.brightness, what }
+    }
+}
+
+/// How a mode looks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Look {
+    White { cool: u8 },
+    Colour { colour: Colour },
+    /// From each colour to the next, and round again.
+    Moving {
+        colours: Vec<Colour>,
+        /// 1 to 100.
+        speed: u8,
+        /// All lights the same colour; if not, each begins at another.
+        together: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mode {
+    pub id: String,
+    pub name: String,
+    pub brightness: u8,
+    /// The ids of its lights.
+    #[serde(default)]
+    pub lights: Vec<String>,
+    pub look: Look,
+}
+
+fn mix(a: Colour, b: Colour, x: f64) -> Colour {
+    // The short way round the circle.
+    let way = (b.hue as f64 - a.hue as f64 + 540.0).rem_euclid(360.0) - 180.0;
+    Colour {
+        hue: (a.hue as f64 + way * x).round().rem_euclid(360.0) as u16 % 360,
+        strength: (a.strength as f64 + (b.strength as f64 - a.strength as f64) * x).round() as u8,
+    }
+}
+
+/// A scene as data point 25 has it: its number, then for each colour how
+/// soon the next comes and how long it fades (0 to 100, more is quicker),
+/// how it changes (2: fading), hue, strength and brightness, and the white's
+/// brightness and tint.
+fn scene(colours: &[Colour], speed: u8, brightness: u8) -> String {
+    let pace = pace(speed);
+    let each = colours.iter().map(|c| format!("{pace:02x}{pace:02x}02{:04x}{:04x}{:04x}00000000", c.hue % 360, c.strength.min(100) as u16 * 10, brightness.clamp(1, 100) as u16 * 10));
+    format!("08{}", each.collect::<String>())
+}
+/// The light's own number for a speed of 1 to 100. It goes to 100, which is
+/// too quick for a home.
+fn pace(speed: u8) -> u8 {
+    5 + ((speed.clamp(1, 100) as u32 - 1) * 75 / 99) as u8
+}
+
+impl Mode {
+    /// Within range, whatever was asked.
+    pub fn tidy(mut self) -> Result<Mode, String> {
+        self.name = self.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+        if self.name.is_empty() {
+            return Err("give the mode a name".into());
+        }
+        self.brightness = self.brightness.clamp(1, 100);
+        self.lights.sort();
+        self.lights.dedup();
+        let whole = |c: &mut Colour| *c = Colour { hue: c.hue % 360, strength: c.strength.min(100) };
+        match &mut self.look {
+            Look::White { cool } => *cool = (*cool).min(100),
+            Look::Colour { colour } => whole(colour),
+            Look::Moving { colours, speed, .. } => {
+                if colours.len() < 2 {
+                    return Err("choose at least two colours to move through".into());
+                }
+                colours.truncate(COLOURS);
+                colours.iter_mut().for_each(whole);
+                *speed = (*speed).clamp(1, 100);
+            }
+        }
+        Ok(self)
+    }
+
+    /// The colours in the order the light that is its `n`th goes through them.
+    fn turned(&self, n: usize) -> Vec<Colour> {
+        let Look::Moving { colours, together, .. } = &self.look else { return vec![] };
+        let mut all = colours.clone();
+        if !together && !all.is_empty() {
+            let by = n % all.len();
+            all.rotate_left(by);
+        }
+        all
+    }
+
+    /// What its `n`th light is told; a moving one, to move by itself.
+    pub fn shade(&self, n: usize) -> Shade {
+        let what = match &self.look {
+            Look::White { cool } => What::White { cool: Some(*cool) },
+            Look::Colour { colour } => What::Colour { colour: *colour },
+            Look::Moving { speed, .. } => What::Scene { scene: scene(&self.turned(n), *speed, self.brightness) },
+        };
+        Shade { on: Some(true), brightness: Some(self.brightness), what }
+    }
+
+    /// The colour of its `n`th light `seconds` after the start, for one that
+    /// does not move by itself. None: this look does not move.
+    pub fn at(&self, n: usize, seconds: f64) -> Option<Shade> {
+        let Look::Moving { speed, .. } = &self.look else { return None };
+        let all = self.turned(n);
+        let each = SLOWEST - (speed.clamp(&1, &100) - 1) as f64 / 99.0 * (SLOWEST - QUICKEST);
+        let along = (seconds / each).rem_euclid(all.len().max(1) as f64);
+        let (a, b) = (*all.get(along as usize)?, *all.get((along as usize + 1) % all.len())?);
+        Some(Shade { on: None, brightness: Some(self.brightness), what: What::Colour { colour: mix(a, b, along.fract()) } })
+    }
+
+    /// Whether a light that says `s` is as this mode left it. If not, someone
+    /// changed it since, and it is theirs.
+    pub fn shown_by(&self, s: &State) -> bool {
+        let near = |a: u16, b: u16, by: u16| a.abs_diff(b) <= by || 360 - a.abs_diff(b) <= by;
+        s.on && match (&self.look, s.mode) {
+            (Look::Moving { .. }, Kind::Scene | Kind::Colour) => true,
+            (Look::Colour { colour: c }, Kind::Colour) => s.colour.is_some_and(|x| near(x.hue, c.hue, 4) && x.strength.abs_diff(c.strength) <= 5),
+            // A light without colours shows its white for them.
+            (Look::Colour { .. } | Look::Moving { .. }, Kind::White) => s.colour.is_none(),
+            (Look::White { cool }, Kind::White) => s.cool.is_none_or(|x| x.abs_diff(*cool) <= 4),
+            _ => false,
+        }
+    }
+}
+
+/// A light a mode has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// The mode's id.
+    pub mode: String,
+    /// Which of the mode's lights it is.
+    pub n: usize,
+    /// It does not move by itself: Kagaz moves it.
+    #[serde(default)]
+    pub moved: bool,
+    /// The mode was turned off, but the light could not be reached: since
+    /// when, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaving: Option<i64>,
+    /// How it was before.
+    pub was: Shade,
+}
+
+/// The modes, and the lights that are in one, in `<config>/light-modes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Modes {
+    #[serde(default)]
+    pub modes: Vec<Mode>,
+    /// By the light's id.
+    #[serde(default)]
+    pub held: BTreeMap<String, Held>,
+}
+
+/// To begin with: none has lights yet, so none does anything.
+impl Default for Modes {
+    fn default() -> Modes {
+        let c = |hue, strength| Colour { hue, strength };
+        let mode = |id: &str, name: &str, brightness, look| Mode { id: id.into(), name: name.into(), brightness, lights: vec![], look };
+        Modes {
+            modes: vec![
+                mode("night", "Night", 10, Look::Colour { colour: c(28, 100) }),
+                mode("day", "Day", 100, Look::White { cool: 80 }),
+                mode("party", "Party", 80, Look::Moving { colours: vec![c(315, 90), c(265, 90), c(215, 100), c(170, 90), c(40, 100)], speed: 55, together: false }),
+            ],
+            held: BTreeMap::new(),
+        }
+    }
+}
+
+impl Modes {
+    pub fn default_path() -> PathBuf {
+        crate::paths::config_dir().join("light-modes.toml")
+    }
+    pub fn load(path: &Path) -> Result<Modes, StoreError> {
+        read(path)
+    }
+    pub fn save(&self, path: &Path) -> Result<(), StoreError> {
+        write(path, self)
+    }
+    pub fn find(&self, id: &str) -> Option<&Mode> {
+        self.modes.iter().find(|m| m.id == id)
+    }
+    /// Adds it, or replaces the one of its id where that stands.
+    pub fn put(&mut self, mode: Mode) -> Result<(), String> {
+        if self.modes.iter().any(|m| m.id != mode.id && m.name.to_lowercase() == mode.name.to_lowercase()) {
+            return Err(format!("there is already a mode called \u{201c}{}\u{201d}", mode.name));
+        }
+        match self.modes.iter_mut().find(|m| m.id == mode.id) {
+            Some(m) => *m = mode,
+            None => self.modes.push(mode),
+        }
+        Ok(())
+    }
+    /// The mode takes its `n`th light, which says `s`. How it was before is
+    /// kept: from before the mode it was in until now, if it still shows that.
+    pub fn take(&mut self, mode: &Mode, n: usize, light: &str, s: &State) {
+        let before = self.held.remove(light).filter(|h| h.leaving.is_some() || self.find(&h.mode).is_some_and(|m| m.shown_by(s)) || h.mode == mode.id && mode.shown_by(s));
+        let was = before.map_or_else(|| Shade::of(s), |h| h.was);
+        self.held.insert(light.into(), Held { mode: mode.id.clone(), n, moved: false, leaving: None, was });
+    }
+    /// The lights that are in the mode now.
+    pub fn of(&self, mode: &str) -> Vec<String> {
+        self.held.iter().filter(|(_, h)| h.mode == mode && h.leaving.is_none()).map(|(id, _)| id.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wire::{stand_in, Points, Version};
+    use super::super::{orders, state, Command, Talk};
+    use super::*;
+    use serde_json::{json, Value};
+
+    const KEY: [u8; 16] = *b"0123456789abcdef";
+    fn points(v: &Value) -> Points {
+        v.as_object().unwrap().clone()
+    }
+    fn new_one() -> Value {
+        json!({ "20": true, "21": "white", "22": 505, "23": 400, "24": "000a03e803e8", "25": "020e0d0000000000000003e803e8" })
+    }
+    fn text(v: Version) -> &'static str {
+        if v == Version::V33 { "3.3" } else { "3.5" }
+    }
+    fn party() -> Mode {
+        Modes::default().modes.remove(2)
+    }
+
+    #[test]
+    fn a_moving_mode_is_a_scene_the_light_can_play() {
+        let What::Scene { scene: s } = party().shade(0).what else { panic!() };
+        // Its number, then 13 bytes for each colour.
+        assert_eq!(s.len(), 2 + 5 * 26);
+        assert_eq!(&s[..28], "082d2d02013b0384032000000000");
+        let What::Scene { scene: next } = party().shade(1).what else { panic!() };
+        assert_eq!((&next[2..28], next.len()), (&s[28..54], s.len()));
+        // Never at the light's own full speed, and always fading.
+        let fast = Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 1 }; 2], speed: 100, together: true }, ..party() };
+        let What::Scene { scene: s } = fast.shade(3).what else { panic!() };
+        assert_eq!(&s[2..8], "505002");
+        assert_eq!(fast.shade(3), fast.shade(0));
+    }
+
+    #[test]
+    fn moved_by_kagaz_it_only_fades_and_never_fast() {
+        for speed in [1, 55, 100] {
+            let m = Mode { look: Look::Moving { colours: vec![Colour { hue: 350, strength: 100 }, Colour { hue: 170, strength: 80 }, Colour { hue: 20, strength: 90 }], speed, together: true }, ..party() };
+            let mut last = None::<Colour>;
+            for i in 0..600 {
+                let s = m.at(0, i as f64 / 10.0).unwrap();
+                assert_eq!((s.on, s.brightness), (None, Some(80)));
+                let What::Colour { colour: c } = s.what else { panic!() };
+                if let Some(l) = last {
+                    let d = c.hue.abs_diff(l.hue);
+                    assert!(d.min(360 - d) <= 8, "{l:?} {c:?}");
+                }
+                last = Some(c);
+            }
+        }
+        // Each light begins at the next colour; together, all at the same.
+        let m = party();
+        assert_ne!(m.at(0, 0.0), m.at(1, 0.0));
+        assert_eq!(m.at(0, 0.0), m.at(5, 0.0));
+        assert!(Modes::default().modes[0].at(0, 1.0).is_none());
+    }
+
+    #[test]
+    fn a_light_goes_into_each_mode_and_back_to_how_it_was() {
+        for v in [Version::V33, Version::V35] {
+            for was in [
+                new_one(),
+                json!({ "20": false, "21": "white", "22": 505, "23": 400, "24": "000a03e803e8", "25": "00" }),
+                json!({ "20": true, "21": "colour", "22": 505, "23": 400, "24": "00f0032001f4", "25": "00" }),
+                json!({ "20": true, "21": "scene", "22": 505, "23": 400, "24": "00f0032001f4", "25": "020e0d0000000000000003e803e8" }),
+                json!({ "1": true, "2": "white", "3": 140, "4": 100, "5": "ff0000000003e8ff" }),
+            ] {
+                let b = stand_in::bulb(v, KEY, was.clone());
+                let mut t = Talk::open_at(b.at, "a", text(v), &KEY).unwrap();
+                let first = t.send(&Command::Read).unwrap();
+                for m in Modes::default().modes {
+                    let s = match t.send(&Command::Look(m.shade(0))) {
+                        Ok(s) => s,
+                        // The old kind has no such scene: it is moved.
+                        Err(e) => {
+                            assert!(was.get("1").is_some() && m.id == "party", "{e}");
+                            t.send(&Command::Look(Shade { on: Some(true), ..m.at(0, 0.0).unwrap() })).unwrap()
+                        }
+                    };
+                    assert!(m.shown_by(&s) && m.shown_by(&t.send(&Command::Read).unwrap()), "{} {s:?}", m.name);
+                    assert!(!m.shown_by(&State { on: false, ..s }));
+                }
+                t.send(&Command::Look(Shade::of(&first))).unwrap();
+                let now = t.send(&Command::Read).unwrap();
+                assert_eq!((now.on, now.mode, &now.scene), (first.on, first.mode, &first.scene));
+                // A scene has its own.
+                assert!(now.mode == Kind::Scene || now.brightness == first.brightness);
+                match now.mode {
+                    Kind::Colour => assert_eq!(now.colour, first.colour),
+                    Kind::White => assert_eq!(now.cool, first.cool),
+                    Kind::Scene => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_told_its_next_colour_is_not_switched_on_by_it() {
+        let mut off = points(&new_one());
+        off.insert("20".into(), json!(false));
+        let o = orders(&off, &Command::Look(party().at(0, 1.0).unwrap())).unwrap();
+        assert!(!o.contains_key("20") && o.contains_key("24"));
+        // One that is off goes back to off in one word, so it does not light up.
+        let back = orders(&points(&new_one()), &Command::Look(Shade::of(&state(&off).unwrap()))).unwrap();
+        assert_eq!((&back["20"], &back["22"]), (&json!(false), &json!(510)));
+    }
+
+    #[test]
+    fn a_light_without_colours_shows_its_white() {
+        let plain = points(&json!({ "20": true, "21": "white", "22": 1000 }));
+        let m = &Modes::default().modes[0];
+        let o = orders(&plain, &Command::Look(m.shade(0))).unwrap();
+        assert_eq!(o.keys().collect::<Vec<_>>(), ["20", "21", "22"]);
+        let mut now = plain.clone();
+        now.extend(o);
+        assert!(m.shown_by(&state(&now).unwrap()));
+        assert!(orders(&plain, &Command::Look(party().shade(0))).is_err());
+    }
+
+    #[test]
+    fn how_it_was_lasts_through_several_modes_unless_someone_changed_it() {
+        let mut all = Modes::default();
+        let [night, _, party]: [Mode; 3] = all.modes.clone().try_into().unwrap();
+        let (before, was) = (state(&points(&new_one())).unwrap(), |m: &Modes| m.held["a"].was.clone());
+        let as_night = State { mode: Kind::Colour, colour: Some(Colour { hue: 28, strength: 100 }), ..before.clone() };
+        all.take(&night, 0, "a", &before);
+        all.take(&party, 0, "a", &as_night);
+        assert_eq!((was(&all), all.of("night").len(), all.of("party")), (Shade::of(&before), 0, vec!["a".to_string()]));
+        // Someone chose blue since: that is how it was.
+        let blue = State { mode: Kind::White, cool: Some(90), ..before.clone() };
+        all.take(&night, 0, "a", &blue);
+        assert_eq!(was(&all), Shade::of(&blue));
+    }
+
+    #[test]
+    fn what_is_kept_is_read_again_and_put_in_range() {
+        let dir = std::env::temp_dir().join(format!("kagaz-modes-{}", super::super::wire::random::<8>().iter().map(|b| format!("{b:02x}")).collect::<String>()));
+        let at = dir.join("light-modes.toml");
+        let mut all = Modes::load(&at).unwrap();
+        assert_eq!(all, Modes::default());
+        let mine = Mode { id: "x".into(), name: "  Film   night ".into(), brightness: 0, lights: vec!["b".into(), "a".into(), "a".into()], look: Look::Moving { colours: vec![Colour { hue: 400, strength: 200 }; 9], speed: 0, together: true } }.tidy().unwrap();
+        assert_eq!((mine.name.as_str(), mine.brightness, mine.lights.len()), ("Film night", 1, 2));
+        assert!(matches!(&mine.look, Look::Moving { colours, speed: 1, .. } if colours.len() == COLOURS && colours[0] == Colour { hue: 40, strength: 100 }));
+        all.put(mine.clone()).unwrap();
+        for s in [new_one(), json!({ "20": true, "21": "scene", "24": "000a03e803e8", "25": "00" })] {
+            all.take(&mine, 1, "a", &state(&points(&s)).unwrap());
+            all.save(&at).unwrap();
+            assert_eq!(Modes::load(&at).unwrap(), all);
+        }
+        // All deleted stays so.
+        all.modes.clear();
+        all.held.clear();
+        all.save(&at).unwrap();
+        assert!(Modes::load(&at).unwrap().modes.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Refused: no name, one colour, the name of another.
+        assert!(Mode { name: " ".into(), ..mine.clone() }.tidy().is_err());
+        assert!(Mode { look: Look::Moving { colours: vec![Colour { hue: 1, strength: 1 }], speed: 5, together: true }, ..mine.clone() }.tidy().is_err());
+        assert!(Modes::default().put(Mode { name: "night".into(), ..mine }).is_err());
+    }
+}

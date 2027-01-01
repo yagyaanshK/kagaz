@@ -322,6 +322,35 @@ is signed in; one that cannot be reached either way is passed over. The lights
 of a room are told at the same time. Clock times are those of the computer: in
 another time zone they come at another time at home, sunrise and sunset do not.
 
+## Modes
+
+Looks with a name (`lights/modes.rs`), as tiles at the top of the Lights page: a
+tap turns one on, another puts its lights back as they were. Night, Day and Party
+are there to begin with, without lights until they are chosen; any can be changed
+or deleted, and new ones made. They are kept on this device only.
+
+- **A mode** has its lights, a brightness, and a white, a colour, or two to six
+  colours the lights move through, at a speed, each light its own colour or all
+  the same.
+- **Moving** is done by the lights: each is given a scene (data point 25) and
+  plays it, with Kagaz closed too. Lights of a room may drift apart with time.
+  Kagaz looks whether the light took it; if not, it moves that light itself, in
+  steps of half a second, for as long as it runs, and the page says so.
+- **Nothing flashes.** Colours always fade into each other, at most at 80 of the
+  light's own 100 for speed (2.5 seconds a colour when Kagaz moves them), and the
+  brightness stays as it is.
+- **Several at once**, in different rooms. A light that goes from one mode into
+  another is still put back to how it was before the first.
+- **A light changed by hand**, by a schedule, or in another app leaves its mode
+  and is not put back. Daylight leaves a light alone while it is in a mode. Music
+  and Theatre take it, and give it back to its mode.
+- **Out of reach** when its mode is turned off, a light goes back once it is there
+  again, within a day, while Kagaz runs. On this network or through its Wipro
+  account; Alexa's lights take no part.
+
+The modes, and how each light in one was before, are in
+`<config>/light-modes.toml`.
+
 ## Daylight
 
 Lights that follow the sun (`lights/daylight.rs`), set up from the Lights page:
@@ -500,6 +529,10 @@ changing a light holds for both (`lights/seat.rs`).
 
 ## What has been tried
 
+- Modes with pretend lights only: one that plays scenes, one that was off, one
+  that takes no scene and is moved by Kagaz, one out of reach; on, changed while
+  on, one mode over another, and off. The scene's layout is from published
+  examples; its speed and look have not been seen on a real bulb yet.
 - Theatre on a hidden test desktop's real screen, one half red and one blue: two
   pretend bulbs took a side each, went to the soft glow when nothing moved, and
   were put back when the desktop said that the sharing had stopped
