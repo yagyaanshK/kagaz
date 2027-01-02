@@ -87,7 +87,8 @@ pub struct State {
     /// Hue 0 to 359 and strength 0 to 100; None: no colours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour: Option<Colour>,
-    /// The scene it plays by itself, while it does.
+    /// The scene it plays by itself in [`Mode::Scene`]. It keeps one scene,
+    /// also while it shows something else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
 }
@@ -113,6 +114,9 @@ pub enum Command {
     Daylight { tone: daylight::Tone, wake: bool },
     /// A mode's look, all at once, or back from it.
     Look(modes::Shade),
+    /// Keeps this scene again in place of one Kagaz gave it, and goes on
+    /// showing what it shows; not while it plays one.
+    Keep(String),
 }
 
 /// The two numberings Tuya lights use: the present one (20 and up) and
@@ -202,7 +206,7 @@ pub fn state(p: &Points) -> Option<State> {
         brightness,
         cool,
         colour: colour.map(|(hue, s, _)| Colour { hue: hue % 360, strength: (s.min(1000) / 10) as u8 }),
-        scene: p.get("25").and_then(Value::as_str).filter(|_| mode == Mode::Scene).map(str::to_string),
+        scene: p.get("25").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string),
     })
 }
 
@@ -260,6 +264,23 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
     if let Command::Look(shade) = command {
         return look(now, &n, &s, shade);
     }
+    if let Command::Keep(scene) = command {
+        if s.mode == Mode::Scene && s.on || !now.contains_key("25") {
+            return Ok(out);
+        }
+        let shown: &[&str] = match s.mode {
+            Mode::White => &[n.mode, n.bright, n.cool],
+            Mode::Colour => &[n.mode, n.colour],
+            Mode::Scene => &[],
+        };
+        out.extend(shown.iter().filter_map(|k| Some((k.to_string(), now.get(*k)?.clone()))));
+        // One that is off is told to stay so; none is switched on.
+        if !s.on {
+            out.insert(n.on.into(), json!(false));
+        }
+        out.insert("25".into(), json!(scene));
+        return Ok(out);
+    }
     if !s.on && matches!(command, Command::Daylight { wake: false, .. }) {
         return Ok(out);
     }
@@ -269,7 +290,7 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
     let last = now.get(n.colour).and_then(Value::as_str).and_then(|t| n.colour(t));
     let has_modes = now.contains_key(n.mode);
     match command {
-        Command::Read | Command::Power(_) | Command::Look(_) => {}
+        Command::Read | Command::Power(_) | Command::Look(_) | Command::Keep(_) => {}
         Command::Daylight { tone, .. } => {
             let mode = |out: &mut Points, m: Mode, name: &str| {
                 if s.mode != m && has_modes {
@@ -321,6 +342,12 @@ fn orders(now: &Points, command: &Command) -> Result<Points, Trouble> {
     Ok(out)
 }
 
+/// What to say right after `order`: a light given a scene to keep may begin to
+/// play it, so it is told once more what it is to show.
+fn then(command: &Command, mut order: Points) -> Option<Points> {
+    (matches!(command, Command::Keep(_)) && order.remove("25").is_some() && !order.is_empty()).then_some(order)
+}
+
 /// A light one can talk to: its connection, kept for the next command.
 pub struct Talk {
     link: Link,
@@ -359,6 +386,9 @@ impl Talk {
                 // ago: a bar would jump back under the finger.
                 o => {
                     let mut all = self.link.tell(&o)?;
+                    if let Some(again) = then(command, o.clone()) {
+                        all = self.link.tell(&again)?;
+                    }
                     all.extend(o);
                     all
                 }

@@ -169,6 +169,9 @@ impl Afar {
                 door.publish(&login, id, &order).map_err(other)?
             }
         };
+        if let Some(again) = super::then(command, order.clone()) {
+            door.publish(&login, id, &again).map_err(other)?;
+        }
         let mut h = self.held();
         h.note(id, &order, clock);
         h.look_at = Some(Instant::now() + TAKEN);
@@ -527,6 +530,13 @@ mod tests {
         // A light that cannot be reached is not told anything.
         assert_eq!(tell(&server, &afar, "unplugged", Command::Power(true)), Err(Trouble::Away));
         assert_eq!(server.count(PUBLISH), 2);
+        // Given its own scene to keep, it is told once more what it shows.
+        server.dps.borrow_mut()["25"] = json!("080f0f02");
+        afar.held().look_at = None;
+        tell(&server, &afar, "lamp", Command::Read).unwrap();
+        let s = tell(&server, &afar, "lamp", Command::Keep("000e0d".into())).unwrap();
+        assert_eq!((s.mode, s.brightness, s.scene.as_deref()), (Mode::White, Some(50), Some("000e0d")));
+        assert_eq!((server.count(PUBLISH), server.dps.borrow()["25"].clone()), (4, json!("000e0d")));
     }
 
     #[test]

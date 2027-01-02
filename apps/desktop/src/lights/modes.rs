@@ -5,7 +5,7 @@
 //! it leaves its mode and is not put back.
 
 use super::*;
-use kagaz_core::lights::modes::{Held, Look as ModeLook, Mode, Modes, Shade};
+use kagaz_core::lights::modes::{Held, Look as ModeLook, Mode, Modes, Shade, What};
 
 /// Read once. Not held while a light is spoken to.
 static MODES: Mutex<Option<Modes>> = Mutex::new(None);
@@ -52,6 +52,7 @@ pub(super) fn left(id: &str) {
 pub(super) fn forget(id: &str) -> Result<(), String> {
     with(|m| {
         m.held.remove(id);
+        m.own.remove(id);
         m.modes.iter_mut().for_each(|m| m.lights.retain(|l| l != id));
     })
 }
@@ -147,7 +148,12 @@ fn put_back(id: &str, here_only: bool) {
                 return Ok(None);
             }
         }
-        say(&Command::Look(h.was.clone())).map(Some)
+        let s = say(&Command::Look(h.was.clone()))?;
+        // And the scene it kept. Not taken now, it is given again ([`give_back`]).
+        if let (Ok(Some(own)), false) = (with(|m| m.own.get(id).cloned()), matches!(h.was.what, What::Scene { .. })) {
+            let _ = say(&Command::Keep(own.scene));
+        }
+        Ok(Some(s))
     };
     match back() {
         Err(true) => return,
@@ -201,7 +207,37 @@ pub(super) fn tend() {
         let _busy = held(&BUSY);
         put_all_back(&late, true);
     }
+    give_back();
     keep_moving();
+}
+
+/// Lights that still keep a scene of Kagaz's and are out of its mode, by
+/// whoever changed them, get their own again. On this network only: what an
+/// account says of a light can be long past.
+fn give_back() {
+    static REST: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    let Ok(all) = with(|m| m.own.keys().cloned().collect::<Vec<_>>()) else { return };
+    let busy = |id: &String| show_now().is_some_and(|s| s.has(id)) || held(&RETURNING).contains(id) || held(&REST).as_ref().and_then(|r| r.get(id)).is_some_and(|t| t.elapsed() < Duration::from_secs(600));
+    let all: Vec<String> = all.into_iter().filter(|id| !busy(id)).collect();
+    if all.is_empty() {
+        return;
+    }
+    let _busy = held(&BUSY);
+    std::thread::scope(|s| {
+        for id in &all {
+            s.spawn(move || match tell(id, &Command::Read) {
+                Ok(s) => {
+                    held(&REST).get_or_insert_default().remove(id);
+                    if let Ok(Some(scene)) = with(|m| m.due(id, &s)) {
+                        let _ = tell(id, &Command::Keep(scene));
+                    }
+                }
+                Err(_) => {
+                    held(&REST).get_or_insert_default().insert(id.clone(), Instant::now());
+                }
+            });
+        }
+    });
 }
 
 /// What Kagaz knows of a light it moves.

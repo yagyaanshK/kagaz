@@ -7,6 +7,10 @@
 //! 25 ([`scene`]). One that does not take it is moved by Kagaz
 //! ([`Mode::at`]), for as long as that runs.
 //!
+//! A light keeps one scene only. What it kept before ([`Own`]) may be what an
+//! Alexa routine or its own app plays by a word, so it is given back: when the
+//! mode is turned off, and when someone takes the light out of it.
+//!
 //! How often the colour changes and how long it fades are the person's to
 //! choose, over all the light can do. Fast coloured light can bring on
 //! seizures: the page says so where they choose it, and what a mode begins with
@@ -188,6 +192,14 @@ impl Mode {
         Some(Shade { on: None, brightness: Some(self.brightness), what: What::Colour { colour: mix(a, b, x) } })
     }
 
+    /// Whether the scene is one this mode gives, whichever colour it begins
+    /// with and however fast.
+    fn made(&self, scene: &str) -> bool {
+        let Look::Moving { colours, .. } = &self.look else { return false };
+        let has = hues_in(scene);
+        scene.starts_with("08") && has.len() == colours.len() && colours.iter().all(|c| has.contains(&c.hue))
+    }
+
     /// Whether a light that says `s` is as this mode left it. If not, someone
     /// changed it since, and it is theirs.
     pub fn shown_by(&self, s: &State) -> bool {
@@ -215,6 +227,17 @@ impl Mode {
     }
 }
 
+/// The scene a light kept before Kagaz gave it one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Own {
+    pub scene: String,
+    /// The last one Kagaz gave it.
+    pub gave: String,
+    /// How often it was given its own back.
+    #[serde(default)]
+    pub tries: u8,
+}
+
 /// A light a mode has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
@@ -229,6 +252,9 @@ pub struct Held {
     /// when, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaving: Option<i64>,
+    /// It showed something else at the last look.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strange: bool,
     /// How it was before.
     pub was: Shade,
 }
@@ -241,6 +267,9 @@ pub struct Modes {
     /// By the light's id.
     #[serde(default)]
     pub held: BTreeMap<String, Held>,
+    /// Scenes to give back, by the light's id.
+    #[serde(default)]
+    pub own: BTreeMap<String, Own>,
 }
 
 /// To begin with: none has lights yet, so none does anything.
@@ -255,6 +284,7 @@ impl Default for Modes {
                 mode("party", "Party", 80, Look::Moving { colours: vec![c(315, 90), c(265, 90), c(215, 100), c(170, 90), c(40, 100)], speed: 55, fade: 55, together: false }),
             ],
             held: BTreeMap::new(),
+            own: BTreeMap::new(),
         }
     }
 }
@@ -288,7 +318,52 @@ impl Modes {
     pub fn take(&mut self, mode: &Mode, n: usize, light: &str, s: &State) {
         let before = self.held.remove(light).filter(|h| h.leaving.is_some() || self.find(&h.mode).is_some_and(|m| m.shown_by(s)) || h.mode == mode.id && mode.shown_by(s));
         let was = before.map_or_else(|| Shade::of(s), |h| h.was);
-        self.held.insert(light.into(), Held { mode: mode.id.clone(), n, moved: false, leaving: None, was });
+        self.held.insert(light.into(), Held { mode: mode.id.clone(), n, moved: false, leaving: None, strange: false, was });
+        if let (What::Scene { scene: gave }, Some(has)) = (mode.shade(n).what, &s.scene) {
+            if !self.ours(light, has) && !mode.made(has) {
+                self.own.insert(light.into(), Own { scene: has.clone(), gave, tries: 0 });
+            } else if let Some(own) = self.own.get_mut(light) {
+                (own.gave, own.tries) = (gave, 0);
+            }
+        }
+    }
+    /// Whether the light has this scene from Kagaz.
+    fn ours(&self, light: &str, scene: &str) -> bool {
+        self.own.get(light).is_some_and(|o| o.gave == scene) || self.modes.iter().any(|m| m.made(scene))
+    }
+    /// The scene to give back to a light that says `s`, if it is time. Asked
+    /// now and then: one that shows something else than its moving mode twice
+    /// has left it.
+    pub fn due(&mut self, light: &str, s: &State) -> Option<String> {
+        self.own.get(light)?;
+        if let Some(h) = self.held.get(light) {
+            let (leaving, before) = (h.leaving.is_some(), h.strange);
+            let moving = self.find(&h.mode).filter(|m| matches!(m.look, Look::Moving { .. }));
+            let strange = moving.is_some_and(|m| !m.shown_by(s));
+            if leaving || moving.is_some() && !(strange && before) {
+                self.held.get_mut(light)?.strange = strange;
+                return None;
+            }
+            if strange {
+                self.held.remove(light);
+            }
+        }
+        // It has it again, or someone gave it another.
+        if !s.scene.as_ref().is_some_and(|t| self.ours(light, t)) {
+            self.own.remove(light);
+            return None;
+        }
+        if s.on && s.mode == Kind::Scene {
+            return None;
+        }
+        let own = self.own.get_mut(light)?;
+        own.tries += 1;
+        let scene = own.scene.clone();
+        // One that does not take it is not asked for ever.
+        if own.tries >= 3 {
+            self.own.remove(light);
+        }
+        Some(scene)
     }
     /// The lights that are in the mode now.
     pub fn of(&self, mode: &str) -> Vec<String> {
@@ -399,6 +474,14 @@ mod tests {
                     assert!(!m.shown_by(&State { on: false, ..s }));
                 }
                 t.send(&Command::Look(Shade::of(&first))).unwrap();
+                if let Some(own) = first.scene.clone().filter(|_| first.mode != Kind::Scene) {
+                    t.send(&Command::Keep(own)).unwrap();
+                    // It may play what it is given: what it is to show is the last word.
+                    let told = b.told.lock().unwrap();
+                    let [.., with, last] = &told[..] else { panic!() };
+                    assert!(with.contains_key("25") && !last.contains_key("25"));
+                    assert_eq!((&last["21"], last.get("20")), (&was["21"], (!first.on).then_some(&json!(false))));
+                }
                 let now = t.send(&Command::Read).unwrap();
                 assert_eq!((now.on, now.mode, &now.scene), (first.on, first.mode, &first.scene));
                 // A scene has its own.
@@ -448,6 +531,77 @@ mod tests {
         let blue = State { mode: Kind::White, cool: Some(90), ..before.clone() };
         all.take(&night, 0, "a", &blue);
         assert_eq!(was(&all), Shade::of(&blue));
+    }
+
+    /// What an Alexa routine plays by a word is that one scene.
+    #[test]
+    fn the_scene_a_light_kept_is_given_back() {
+        const NIGHT: &str = "000e0d0000000000000000c80000";
+        let fresh = || {
+            let mut all = Modes::default();
+            all.modes.push(Mode { id: "m".into(), name: "Slow".into(), look: Look::Moving { colours: vec![Colour { hue: 30, strength: 90 }, Colour { hue: 8, strength: 90 }], speed: 1, fade: 1, together: true }, ..party() });
+            all
+        };
+        let white = State { scene: Some(NIGHT.into()), ..state(&points(&new_one())).unwrap() };
+        let plays = |m: &Mode| match m.shade(0).what { What::Scene { scene } => State { mode: Kind::Scene, scene: Some(scene), ..white.clone() }, _ => panic!() };
+        let mut all = fresh();
+        let (day, party, slow) = (all.modes[1].clone(), all.modes[2].clone(), all.modes[3].clone());
+        // Nothing to give back where no scene was given.
+        all.take(&day, 0, "a", &white);
+        assert!(all.own.is_empty());
+        // From one moving mode to the next it is still the light's own.
+        all.take(&party, 0, "a", &white);
+        all.take(&slow, 0, "a", &plays(&party));
+        assert_eq!((all.own["a"].scene.as_str(), Some(&all.own["a"].gave)), (NIGHT, plays(&slow).scene.as_ref()));
+        // While it moves it is left alone; an old answer changes nothing.
+        for s in [&plays(&slow), &white, &plays(&slow), &white, &plays(&slow)] {
+            assert_eq!(all.due("a", s), None);
+        }
+        assert!(all.own.contains_key("a") && all.held.contains_key("a"));
+        // Alexa made it white: out of the mode, and it is given back.
+        let theirs = State { scene: plays(&slow).scene, ..white.clone() };
+        assert_eq!((all.due("a", &theirs), all.due("a", &theirs)), (None, Some(NIGHT.into())));
+        assert!(!all.held.contains_key("a"));
+        // Until it says so, a few times at most.
+        let mut deaf = all.clone();
+        assert_eq!((0..5).filter(|_| deaf.due("a", &theirs).is_some()).count(), 2);
+        assert_eq!((all.due("a", &white), all.own.is_empty()), (None, true));
+        // Switched off while it moved, or put into a mode that stands still.
+        for (then, s) in [(None, State { on: false, ..plays(&party) }), (Some(&day), theirs.clone())] {
+            let mut all = fresh();
+            all.take(&party, 0, "a", &white);
+            match then {
+                Some(m) => all.take(m, 0, "a", &plays(&party)),
+                None => assert_eq!(all.due("a", &s), None),
+            }
+            let s = State { scene: plays(&party).scene, ..s };
+            assert_eq!(all.due("a", &s), Some(NIGHT.into()));
+            assert_eq!(all.held.contains_key("a"), then.is_some());
+        }
+        // Someone gave it a scene of theirs: that stays.
+        let mut all = fresh();
+        all.take(&party, 0, "a", &white);
+        let other = State { mode: Kind::Scene, scene: Some("020e0d0000000000000003e803e8".into()), ..white.clone() };
+        assert_eq!((all.due("a", &other), all.due("a", &other), all.own.is_empty()), (None, None, true));
+        // Kagaz's own scene, from before this was kept, is not taken for the light's.
+        all.take(&party, 0, "b", &plays(&party));
+        assert!(all.own.is_empty());
+    }
+
+    #[test]
+    fn a_light_given_its_scene_to_keep_shows_what_it_showed() {
+        let keep = Command::Keep("00".into());
+        let told = |more: Value| {
+            let mut p = points(&new_one());
+            p.extend(points(&more));
+            orders(&p, &keep).unwrap()
+        };
+        assert_eq!(told(json!({})), points(&json!({ "21": "white", "22": 505, "23": 400, "25": "00" })));
+        assert_eq!(told(json!({ "21": "colour" })), points(&json!({ "21": "colour", "24": "000a03e803e8", "25": "00" })));
+        assert_eq!(told(json!({ "20": false, "21": "scene" })), points(&json!({ "20": false, "25": "00" })));
+        // Not one that plays, nor one that has none.
+        assert!(told(json!({ "21": "scene" })).is_empty());
+        assert!(orders(&points(&json!({ "20": true, "21": "white", "22": 1000 })), &keep).unwrap().is_empty());
     }
 
     #[test]

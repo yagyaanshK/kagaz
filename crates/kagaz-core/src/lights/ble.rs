@@ -810,7 +810,12 @@ impl BleTalk {
         let now = if *command == Command::Read {
             now
         } else {
-            self.session.tell(&super::orders(&now, command)?)?
+            let order = super::orders(&now, command)?;
+            let told = self.session.tell(&order)?;
+            match super::then(command, order) {
+                Some(again) => self.session.tell(&again)?,
+                None => told,
+            }
         };
         let s = super::state(&now)
             .ok_or_else(|| Trouble::Other("this is not a light Kagaz knows how to control".into()))?;

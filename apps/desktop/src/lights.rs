@@ -950,7 +950,7 @@ fn not_through(e: &str) -> Failed {
 /// A light was told something: from now on it is to be so, and not as it was
 /// before a show that was cut off.
 fn chosen(id: &str, command: &Command) {
-    if *command == Command::Read {
+    if matches!(command, Command::Read | Command::Keep(_)) {
         return;
     }
     Looks::default_place().forget(id);
@@ -977,7 +977,7 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
             return Ok(s.clone());
         }
         // The next colour of a mode's light does not take it out.
-        if matches!(command, Command::Look(s) if s.on.is_none()) {
+        if matches!(command, Command::Look(s) if s.on.is_none()) || matches!(command, Command::Keep(_)) {
             return Err(other("this light is in a show".into()));
         }
         m.release(id);
@@ -1608,7 +1608,7 @@ fn by_hand<T>(id: &str, command: &Command, f: &mut Follow, say: impl FnOnce(&Com
         });
     };
     match command {
-        Command::Read | Command::Daylight { .. } | Command::Look(_) => None,
+        Command::Read | Command::Daylight { .. } | Command::Look(_) | Command::Keep(_) => None,
         Command::Power(false) => {
             paused(None);
             None

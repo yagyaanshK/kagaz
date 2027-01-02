@@ -363,6 +363,13 @@ or deleted, and new ones made. They are kept on this device only.
   and is not put back; one that moves, when it plays a scene of other colours or
   shows a colour or white of its own. Daylight leaves a light alone while it is in a mode. Music
   and Theatre take it, and give it back to its mode.
+- **The light's own scene.** A light keeps one scene, which a moving mode writes
+  over. An Alexa routine such as "night mode", or a tap in the Wipro app, may only
+  say "play your scene". Kagaz therefore keeps the one the light had and gives it
+  back when the mode is turned off; and, on the same network and while Kagaz runs,
+  within about two minutes after someone else took the light out of the mode or
+  switched it off. The light is then told once more what it shows, since it may
+  begin to play what it is given. Up to 1.20.0 the scene was lost.
 - **Out of reach** when its mode is turned off, a light goes back once it is there
   again, within a day, while Kagaz runs. On this network or through its Wipro
   account; Alexa's lights take no part.
@@ -577,6 +584,8 @@ changing a light holds for both (`lights/seat.rs`).
 
 ## What has been tried
 
+- Giving a light its own scene back: with pretend lights only. Whether a real
+  bulb flickers at it is not known.
 - Modes with pretend lights only: one that plays scenes, one that was off, one
   that takes no scene and is moved by Kagaz, one out of reach; on, changed while
   on, one mode over another, and off. The scene's layout is from published
