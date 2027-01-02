@@ -390,6 +390,17 @@ pub async fn lights_alexa_check(attempt: String) -> Result<Option<Connected>, St
     blocking(move || super::alexa::check(&attempt)?.map(|(account, rows)| take_alexa(&account, rows)).transpose()).await
 }
 
+/// The routines of a signed-in Alexa account, only read.
+#[tauri::command]
+pub async fn lights_alexa_routines(id: String) -> Result<Vec<super::alexa::Routine>, String> {
+    blocking(move || {
+        let all = Accounts::load(&Lights::accounts_path()).map_err(|e| e.to_string())?;
+        let account = all.find(&id).filter(|a| a.brand == super::alexa::BRAND && !a.folded).ok_or("Connect with Alexa again to see its routines.")?;
+        super::alexa::routines(account)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn lights_alexa_cancel(attempt: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || super::alexa::cancel(&attempt)).await;
@@ -876,9 +887,6 @@ fn reach(id: &str, command: &Command) -> Result<Told, Failed> {
         match tell(id, command) {
             Ok(state) => {
                 not_here(|n| n.remove(id));
-                if let Ok(account) = &way {
-                    afar(&account.id()).met(id);
-                }
                 return Ok(Told { state, through: None });
             }
             // At another place its address can be another light's.
@@ -996,6 +1004,7 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
             done => {
                 if done.is_ok() {
                     chosen(id, command);
+                    met(&light, t);
                 }
                 return done;
             }
@@ -1004,8 +1013,17 @@ fn tell(id: &str, command: &Command) -> Result<State, Trouble> {
     let mut t = Talk::open(&light, &key)?;
     let state = t.send(command)?;
     chosen(id, command);
+    met(&light, &t);
     *talk = Some(t);
     Ok(state)
+}
+
+/// What it said here is what counts later on another network, where its
+/// account may list it as it was long before.
+fn met(light: &lights::Light, talk: &Talk) {
+    if let (false, Some(points)) = (light.account.is_empty(), talk.points()) {
+        afar(&light.account).met(&light.id, points);
+    }
 }
 
 // ---------- shows: music and theatre ----------

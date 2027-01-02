@@ -13,6 +13,7 @@ try:
     import aiohttp
     from aiohttp import web
     import alexapy
+    import lights_alexa
 except ImportError:
     raise unittest.SkipTest("Install the optional Alexa requirements")
 
@@ -36,6 +37,9 @@ class FakeAdapter:
 
     async def read(self, rows):
         return [{} if self.fail_read else {"power": "ON", "brightness": 35} for _ in rows]
+
+    async def routines(self):
+        return [{"name": "Night", "on": True, "says": ["night mode"], "starts": [], "steps": []}]
 
     async def write(self, row, action, brightness):
         self.writes.append((row["entity"], action, brightness))
@@ -123,6 +127,47 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["phase"], "idle")
         self.assertEqual(reply["lights"], [])
         self.assertIsNone(reply["secret"])
+
+
+    async def test_routines_are_only_read_and_only_when_signed_in(self):
+        with self.assertRaises(helper.ProviderError):
+            await self.service.request({"op": "routines"})
+        await self.authorize()
+        reply = await self.service.request({"op": "routines"})
+        self.assertEqual(reply["routines"][0]["says"], ["night mode"])
+        self.assertEqual(reply["secret"], "synthetic-session-token")
+        self.assertEqual(self.adapter.writes, [])
+
+
+class RoutineTests(unittest.TestCase):
+    def test_a_routine_is_told_in_words_without_ids(self):
+        node = lambda kind, payload: {"@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode", "type": kind, "operationPayload": payload}
+        lamp, scene = "11111111-2222-3333-4444-555555555555", "AAA_Synthetic1234567890#scene"
+        endpoints = [
+            {"id": "amzn1.alexa.endpoint." + lamp, "friendlyName": "Study", "legacyAppliance": {"entityId": lamp, "applianceTypes": ["LIGHT"]}},
+            {"legacyAppliance": {"applianceId": scene, "friendlyName": "Night scene", "applianceTypes": ["SCENE_TRIGGER"]}},
+            {"friendlyName": None, "legacyAppliance": None}, None]
+        routine = {
+            "automationId": "amzn1.alexa.automation.synthetic", "name": "Night", "status": "ENABLED",
+            "triggers": [{"type": "CustomUtterance", "payload": {"customerId": "SYNTHETICOWNER1", "locale": "en-IN", "utterance": "night mode", "utterances": ["night mode", "good night"]}},
+                         {"type": "Alexa.Trigger.Alarms.NotificationStopped", "payload": {}}],
+            "sequence": {"@type": "com.amazon.alexa.behaviors.model.Sequence", "startNode": {"nodesToExecute": [
+                node("Alexa.Operation.SmartHome", {"target": lamp, "customerId": "SYNTHETICOWNER1", "operations": [
+                    {"type": "setColorTemperature", "colorTemperatureName": "warm_white"}, {"type": "setBrightness", "brightness": "20%"}]}),
+                {"nodesToExecute": [node("Alexa.SmartHome.Batch", {"targets": [scene, "0000-unknown-1234567890"], "operations": [{"type": "activate"}]})]},
+                node("Alexa.Speak", {"textToSpeak": "private words", "deviceSerialNumber": "SYNTHETICSERIAL1"})]}},
+        }
+        rows = lights_alexa.routine_rows([routine, "odd", {"sequence": "{"}, {"name": 5, "status": "DISABLED", "sequence": json.dumps(routine["sequence"])}], endpoints)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual((rows[0]["name"], rows[0]["on"], rows[0]["says"], rows[0]["starts"]), ("Night", True, ["night mode", "good night"], ["notification stopped"]))
+        first, batch, speak = rows[0]["steps"]
+        self.assertEqual((first["who"], first["does"]), (["Study"], ["set color temperature: warm white", "set brightness: 20%"]))
+        self.assertEqual((batch["who"], batch["does"]), (["Night scene", "something Kagaz cannot name"], ["activate"]))
+        self.assertEqual((speak["home"], speak["who"], speak["does"]), (False, [], []))
+        self.assertEqual((rows[1]["steps"], rows[2]["on"], len(rows[2]["steps"])), ([], False, 3))
+        shown = json.dumps(rows)
+        for hidden in ("SYNTHETIC", "amzn1", "private words", lamp, scene, "unknown-123"):
+            self.assertNotIn(hidden, shown)
 
 
 class MemoryTests(unittest.IsolatedAsyncioTestCase):

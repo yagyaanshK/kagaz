@@ -78,8 +78,8 @@ The light then says "via Wipro".
 - **What counts as how it is.** Lights do what they are told and do not always
   tell Wipro of it, whose list then shows an old state for minutes or hours (seen
   on real bulbs, 2027-01-02). Wipro says when it heard each value, so Kagaz keeps
-  what it last told the light, in `light-told.toml`, and takes Wipro's word only
-  where that is newer. A change made in another app that the light did not tell
+  what it last told the light, and what the light last said itself on its own
+  network, in `light-told.toml`, and takes Wipro's word only where that is newer. A change made in another app that the light did not tell
   Wipro of cannot be known this way.
   Asking the light to report, by an order with empty values as the app's own code
   has it, was accepted by Wipro and brought no report from a real bulb.
@@ -250,6 +250,12 @@ opens browser sign-in again; **Sign out** removes the saved session and stops
 its helper. The lights stay listed, folded away, and their original pairing
 is unchanged. Lights removed from Kagaz stay removed during account refresh.
 
+**What your routines do**, in the account's window, lists the routines that do
+something in the home: what starts each and what it tells which device, as Alexa
+has it. Kagaz only reads them. It shows no ids, and nothing of routines that
+only talk or play. A step that runs a scene of another app does not say what is
+in that scene. Not yet seen with a real account.
+
 This first integration provides the physically verified controls: **on/off
 and brightness**. Colour, colour temperature, Daylight and light shows are
 not exposed for Alexa-only endpoints. Ubuntu is the initial target; the
@@ -369,7 +375,7 @@ or deleted, and new ones made. They are kept on this device only.
   back when the mode is turned off; and, on the same network and while Kagaz runs,
   within about two minutes after someone else took the light out of the mode or
   switched it off. The light is then told once more what it shows, since it may
-  begin to play what it is given. Up to 1.20.0 the scene was lost.
+  begin to play what it is given. Builds before 1.21.0 that have modes lose it.
 - **Out of reach** when its mode is turned off, a light goes back once it is there
   again, within a day, while Kagaz runs. On this network or through its Wipro
   account; Alexa's lights take no part.

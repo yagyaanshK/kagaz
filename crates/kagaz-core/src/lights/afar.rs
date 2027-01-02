@@ -34,6 +34,8 @@ const TAKEN: Duration = Duration::from_secs(4);
 /// What a light reports so soon after it was told something else, in the
 /// server's milliseconds, is still from before.
 const LATE: i64 = 2000;
+/// How often a direct reading that stays the same is kept in the file.
+const FILED: Duration = Duration::from_secs(5 * 60);
 /// After no internet, after a first refusal, and at the most.
 const OFFLINE_WAIT: Duration = Duration::from_secs(10);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -69,7 +71,8 @@ pub struct Afar {
     file: Option<PathBuf>,
 }
 
-/// What a light was last had told of one thing, and when by the server's clock.
+/// What a light was last told of one thing, or said of it on its own network,
+/// and when by the server's clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Told {
     value: Value,
@@ -92,6 +95,8 @@ struct Held {
     raw: Vec<Seen>,
     clock: i64,
     told: Notes,
+    /// When each light's were last written to the file.
+    filed: HashMap<String, Instant>,
     looked: Option<Instant>,
     /// When to look again before showing how a light is.
     look_at: Option<Instant>,
@@ -215,11 +220,28 @@ impl Afar {
         seen.points.iter().filter(|(k, _)| seen.times.get(*k).is_some_and(|t| *t > from)).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// The light was spoken to on its own network: what it was told through
-    /// here is no longer the latest.
-    pub fn met(&self, id: &str) {
-        let told = self.held().told.remove(id);
-        if told.is_some() {
+    /// The light itself said on its own network that it is so. The server may
+    /// go on listing what it was long before: lights seldom report there.
+    pub fn met(&self, id: &str, points: &Points) {
+        let Some(n) = super::Numbers::of(points) else { return };
+        let what = [n.on, n.mode, n.bright, n.cool, n.colour, "25"];
+        let now: Points = what.iter().filter_map(|k| Some((k.to_string(), points.get(*k)?.clone()))).collect();
+        let keep = {
+            let mut h = self.held();
+            let at = h.now();
+            let before = h.told.remove(id).unwrap_or_default();
+            h.note(id, &now, at);
+            // For a light looked at every few seconds the file can be a little
+            // behind, not wrong.
+            let filed = h.filed.get(id).is_some_and(|t| t.elapsed() < FILED);
+            let same = before.len() == now.len() && now.iter().all(|(k, v)| before.get(k).is_some_and(|t| t.value == *v));
+            let keep = !(same && filed);
+            if keep {
+                h.filed.insert(id.into(), Instant::now());
+            }
+            keep
+        };
+        if keep {
             self.keep(id);
         }
     }
@@ -316,6 +338,14 @@ impl Door<'_> {
 }
 
 impl Held {
+    /// The server's clock now; this computer's before it was ever asked.
+    fn now(&self) -> i64 {
+        match self.looked {
+            Some(t) => self.clock + t.elapsed().as_millis() as i64,
+            None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
+        }
+    }
+
     fn note(&mut self, id: &str, order: &Points, clock: i64) {
         self.told.entry(id.into()).or_default().extend(order.iter().map(|(k, v)| (k.clone(), Told { value: v.clone(), at: clock })));
     }
@@ -347,6 +377,8 @@ impl Held {
         self.seen = self.raw.clone();
         for s in &mut self.seen {
             let Some(told) = self.told.get_mut(&s.id) else { continue };
+            // Noted with a clock that was ahead: it was now at the latest.
+            told.values_mut().for_each(|t| t.at = t.at.min(self.clock));
             told.retain(|k, t| s.times.get(k).is_some_and(|at| *at <= t.at + LATE));
             s.points.extend(told.iter().map(|(k, t)| (k.clone(), t.value.clone())));
         }
@@ -569,10 +601,27 @@ mod tests {
         heard(START + 300_000);
         assert!(look(&afar).on);
         assert!(afar.held().told["lamp"].is_empty());
-        // So does what was done on its own network.
+        // What it says itself on its own network outlasts the old list too.
         tell(&server, &afar, "lamp", Command::Power(false)).unwrap();
-        afar.met("lamp");
-        assert!(look(&afar).on);
+        let itself = json!({ "20": true, "21": "colour", "22": 1000, "23": 0, "24": "00f0032001f4", "25": "00", "34": true });
+        afar.met("lamp", itself.as_object().unwrap());
+        assert_eq!((look(&afar).on, look(&afar).mode, look(&afar).brightness), (true, Mode::Colour, Some(50)));
+        assert!(!afar.held().told["lamp"].contains_key("34"));
+        // Also when Kagaz begins there, with the clock an hour ahead, and is
+        // opened again at another place.
+        let fresh = Afar::kept_in(dir.join("told.toml"));
+        fresh.met("lamp", itself.as_object().unwrap());
+        fresh.held().told.get_mut("lamp").unwrap().values_mut().for_each(|t| t.at = START + 4_200_000);
+        fresh.keep("lamp");
+        let afar = Afar::kept_in(dir.join("told.toml"));
+        assert_eq!(look(&afar).mode, Mode::Colour);
+        // Until the server hears something newer.
+        server.clock.set(START + 900_000);
+        heard(START + 800_000);
+        assert_eq!(look(&afar).mode, Mode::White);
+        heard(START + 300_000);
+        server.clock.set(START + 600_000);
+        look(&afar);
         // News is what it heard lately.
         assert!(afar.news("lamp", Duration::from_secs(60)).is_empty());
         assert_eq!(afar.news("lamp", Duration::from_secs(600)).len(), 5);

@@ -161,6 +161,9 @@ class Service:
                 self.rows = await self.adapter.authorize()
                 self.states = await self.adapter.read(self.rows)
                 return self.result()
+            if op == "routines":
+                self.require_ready()
+                return {"routines": await self.adapter.routines(), "secret": self.adapter.snapshot()}
             if op == "send":
                 self.require_ready()
                 entity, action, brightness = data.get("entity"), data.get("action"), data.get("brightness")

@@ -155,6 +155,28 @@ test('closing while Alexa starts cancels the late sign-in instead of opening a b
   assert.equal(f.last('lights_alexa_cancel').args.attempt, 'late-attempt');
 });
 
+test('the Alexa routines that touch the home are shown in words, and only read', async () => {
+  const alexa = { id: 'alexa:test@example.test', login: 'test@example.test', label: '', room: '', folded: false, brand: 'alexa' };
+  const lamp = { what: 'smart home', home: true, who: ['Study'], does: ['set brightness: 20%'] };
+  let answer = [
+    { name: 'Night', on: true, says: ['night mode'], starts: [], steps: [lamp, { what: 'speak', home: false, who: [], does: [] }] },
+    { name: 'News', on: true, says: ['news'], starts: [], steps: [{ what: 'flash briefing', home: false, who: [], does: [] }] },
+  ];
+  const f = fixture({ accounts: [alexa], answers: { lights_alexa_routines: () => answer } });
+  f.row('Alexa · test@example.test'); f.row('What your routines do'); await tick();
+  assert.equal(f.last('lights_alexa_routines').args.id, alexa.id);
+  assert.match(f.text(), /Night.*“night mode”.*Study: set brightness: 20%/s);
+  assert.doesNotMatch(f.text(), /flash briefing|speak/);
+  assert.match(f.text(), /1 more do nothing|1 more does nothing/);
+  f.click('Back'); answer = [answer[1]];
+  f.row('What your routines do'); await tick();
+  assert.match(f.text(), /scene in the Wipro app/);
+  // Another account has no such thing.
+  const g = fixture({ accounts: [{ ...alexa, id: 'wipro:test@example.test', brand: 'wipro' }] });
+  g.row('test@example.test');
+  assert.doesNotMatch(g.text(), /routines/);
+});
+
 // ---------- several accounts ----------
 
 const home = { id: 'wipro:home@example.test', login: 'home@example.test', label: 'Home', room: 'Hall', folded: false };

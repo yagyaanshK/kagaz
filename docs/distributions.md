@@ -75,6 +75,10 @@ Alexa-linked bulbs, without changing their original pairings. The Ubuntu
 build carries its Alexa helper; Windows and Android support come later.
 The separate browser prototype's on/off and brightness have been physically
 verified; the integrated build remains a candidate until tested in Kagaz.
+**1.21.0** has modes, Music that keeps to the beat with a safety switch, and
+Music and Theatre through the account. A light's last direct reading outlasts
+Wipro's old list on another network, a moving mode gives a light its own scene
+back, and the Alexa account shows what its routines do.
 A new build is a **candidate**, even when its
 compile and local tests pass. Only a successful device check can make it
 **confirmed working**, independently for each artifact/platform.

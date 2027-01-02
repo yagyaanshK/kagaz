@@ -2293,6 +2293,7 @@ pub fn run() {
             lights::lights_qr_start,
             lights::lights_alexa_start,
             lights::lights_alexa_check,
+            lights::lights_alexa_routines,
             lights::lights_alexa_cancel,
             lights::lights_qr_check,
             lights::lights_qr_stop,

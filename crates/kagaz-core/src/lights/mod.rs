@@ -369,6 +369,11 @@ impl Talk {
         self.link.idle()
     }
 
+    /// All it last said of itself, with what it was told since.
+    pub fn points(&self) -> Option<&Points> {
+        self.now.as_ref()
+    }
+
     /// Carries out `command`; how the light then says it is.
     pub fn send(&mut self, command: &Command) -> Result<State, Trouble> {
         let now = match (command, self.now.take()) {

@@ -32,6 +32,26 @@ impl CloudState {
     }
 }
 
+/// An Alexa routine in words: what it waits for and what it does.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Routine {
+    pub name: String,
+    pub on: bool,
+    /// What one says to start it, and what else does.
+    pub says: Vec<String>,
+    pub starts: Vec<String>,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Step {
+    pub what: String,
+    /// It is about something in the home, not music or talk.
+    pub home: bool,
+    pub who: Vec<String>,
+    pub does: Vec<String>,
+}
+
 /// Separate namespaces avoid collisions with LAN IDs and other accounts.
 pub fn light_id(account: &str, entity: &str) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -274,6 +294,12 @@ mod desktop {
         rows(&session(account)?.lock().map_err(|_| BROKEN)?.request(json!({"op":"discover"}))?)
     }
 
+    /// Only asks; runs and changes none.
+    pub fn routines(account: &Account) -> Result<Vec<Routine>, String> {
+        let reply = session(account)?.lock().map_err(|_| BROKEN)?.request(json!({"op":"routines"}))?;
+        serde_json::from_value(reply.get("routines").cloned().ok_or(BROKEN)?).map_err(|_| BROKEN.into())
+    }
+
     pub fn send(account: &Account, id: &str, command: &Command) -> Result<State, String> {
         let mut data = action(command)?;
         data["op"] = json!("send"); data["entity"] = json!(entity(&account.id(), id)?);
@@ -338,7 +364,7 @@ mod desktop {
 }
 
 #[cfg(target_os = "linux")]
-pub use desktop::{begin, cancel, check, discover, forget, send, shutdown};
+pub use desktop::{begin, cancel, check, discover, forget, routines, send, shutdown};
 
 #[cfg(not(target_os = "linux"))]
 mod unavailable {
@@ -348,6 +374,7 @@ mod unavailable {
     pub fn cancel(_: &str) {}
     pub fn check(_: &str) -> Result<Option<(Account, Vec<Light>)>, String> { Err(UNAVAILABLE.into()) }
     pub fn discover(_: &Account) -> Result<Vec<Light>, String> { Err(UNAVAILABLE.into()) }
+    pub fn routines(_: &Account) -> Result<Vec<Routine>, String> { Err(UNAVAILABLE.into()) }
     pub fn forget(_: &str) -> Result<(), String> { Err(UNAVAILABLE.into()) }
     pub fn send(_: &Account, _: &str, _: &Command) -> Result<State, String> { Err(UNAVAILABLE.into()) }
     pub fn shutdown() {}

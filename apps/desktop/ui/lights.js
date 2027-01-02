@@ -2328,6 +2328,7 @@ const KagazLights = (() => {
         const { list, row } = rows();
         row("tag", "Name", a.label || "Shown by its email", () => nameAccount(a));
         if (a.folded || wrong || a.brand === "alexa") row("enter", a.folded || wrong ? "Sign in again" : "Reconnect Alexa", a.brand === "alexa" ? "In your browser" : "With its password", () => a.brand === "alexa" ? alexaSignIn(a) : wiproSignIn(a));
+        if (a.brand === "alexa" && !a.folded) row("clock", "What your routines do", "Night mode and others, as Alexa has them", () => routinesPage(a));
         if (!a.folded) row("leave", "Sign out", "Keeps its lights, folded away", () => signOut(a));
         parts.push(list);
         const gone = a.folded ? [] : removed.filter((l) => l.account === a.id);
@@ -2336,6 +2337,34 @@ const KagazLights = (() => {
           for (const l of gone) row("plus", l.name, l.room ? `Add it back to ${l.room}` : "Add it back", () => bringBack(a, l));
         }
         page(accountName(a), parts, [press("", "Back", () => chooseConnect()), press("accent", "Done", () => finish(null))]);
+      }
+
+      // The routines that do something in the home, as Alexa has them: to see
+      // why a light did what it did. Nothing is run.
+      function routinesPage(a) {
+        const back = () => press("", "Back", () => accountPage(a.id));
+        const mine = page("Your Alexa routines", [el("p", "small muted", "Kagaz only reads them. Nothing is run or changed.")], [back()]);
+        tellNote("Asking Alexa…", false, true);
+        invoke("lights_alexa_routines", { id: a.id }).then((all) => {
+          if (mine !== step) return;
+          const home = all.filter((r) => r.steps.some((s) => s.home));
+          const parts = [el("p", "small muted", home.length
+            ? `Kagaz only reads them. Nothing is run or changed.${all.length > home.length ? ` ${all.length - home.length} more ${all.length - home.length === 1 ? "does" : "do"} nothing in your home.` : ""}`
+            : all.length ? "None of your routines does something in your home. “Night mode” may be a scene in the Wipro app." : "Alexa has no routines in this account.")];
+          const list = el("ul", "light-routines");
+          for (const r of home) {
+            const item = el("li");
+            item.appendChild(el("strong", "", r.name || r.says[0] || "Without a name"));
+            const when = [...r.says.map((s) => `“${s}”`), ...r.starts].join(", ");
+            item.appendChild(el("p", "small muted", `${r.on ? "" : "Turned off · "}${when ? `Starts with ${when}` : "Started in the Alexa app"}`));
+            const does = el("ul");
+            for (const s of r.steps.filter((x) => x.home)) does.appendChild(el("li", "", `${s.who.join(", ") || "Your home"}: ${s.does.join("; ") || s.what}`));
+            item.appendChild(does);
+            list.appendChild(item);
+          }
+          if (home.length) parts.push(list);
+          page("Your Alexa routines", parts, [back()]);
+        }, (e) => { if (mine === step) tellNote(String(e), true); });
       }
 
       // A change to an account, then its page as it is now.
